@@ -132,9 +132,9 @@ function usage(value) {
     output_tokens_details: { reasoning_tokens: value.reasoning || 0 } };
 }
 
-function outputItem(block, id, custom, toolMap, codec, model, final, showReasoning, phase = 'commentary') {
+function outputItem(block, id, custom, toolMap, codec, model, final, showReasoning, phase = 'commentary', incompleteThinking = false) {
   if (block.type === 'text') return { id, type: 'message', role: 'assistant', phase, status: final ? 'completed' : 'in_progress', content: final ? [{ type: 'output_text', text: block.text, annotations: [] }] : [] };
-  if (block.type === 'thinking') return { id, type: 'reasoning', summary: final && showReasoning && !block.redacted ? [{ type: 'summary_text', text: block.thinking }] : [], ...(final ? { encrypted_content: codec.seal(block, model) } : {}) };
+  if (block.type === 'thinking') return { id, type: 'reasoning', summary: final && showReasoning && !block.redacted ? [{ type: 'summary_text', text: block.thinking }] : [], ...(final && !incompleteThinking ? { encrypted_content: codec.seal(block, model) } : {}) };
   if (block.type !== 'toolCall') throw new Error(`Unsupported provider block: ${block.type}`);
   // Codex answers an unknown name with an "unsupported call" tool result, so the
   // model can correct the name in the same turn. Never guess a declared tool.
@@ -183,7 +183,7 @@ async function serveClaude({ request, history, response: res, controller, resetI
     const start = (index, block) => {
       if (blocks.has(index)) return blocks.get(index);
       const prefix = block.type === 'thinking' ? 'rs' : block.type === 'text' ? 'msg' : custom.has(block.name) ? 'ctc' : 'fc';
-      const state = { id: `${prefix}_${randomUUID()}`, output_index: blocks.size, ended: false, customInput: '' };
+      const state = { id: `${prefix}_${randomUUID()}`, output_index: blocks.size, block, ended: false, customInput: '' };
       blocks.set(index, state);
       emit('response.output_item.added', { output_index: state.output_index, item: outputItem(block, state.id, custom, toolMap, codec, request.model, false, showReasoning) });
       if (block.type === 'text') emit('response.content_part.added', { item_id: state.id, output_index: state.output_index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
@@ -199,11 +199,11 @@ async function serveClaude({ request, history, response: res, controller, resetI
       if (delta) emit('response.custom_tool_call_input.delta', { item_id: state.id, output_index: state.output_index, delta });
       state.customInput = input;
     };
-    const finish = (index, block, phase = 'commentary', refusalExplanation) => {
+    const finish = (index, block, phase = 'commentary', refusalExplanation, incompleteThinking = false) => {
       const state = start(index, block);
       if (state.ended) return;
       state.ended = true;
-      const item = outputItem(block, state.id, custom, toolMap, codec, request.model, true, showReasoning, phase);
+      const item = outputItem(block, state.id, custom, toolMap, codec, request.model, true, showReasoning, phase, incompleteThinking);
       const fields = { item_id: state.id, output_index: state.output_index };
       if (block.type === 'text') {
         emit('response.output_text.done', { ...fields, content_index: 0, text: block.text });
@@ -237,9 +237,17 @@ async function serveClaude({ request, history, response: res, controller, resetI
         if (event.type === 'error') {
           if (trackOrigins && event.error.rawStopReason === 'refusal') {
             startStream();
-            const refusedBlocks = event.error.content ?? [];
             const explanation = event.error.errorMessage || 'The model declined the request.';
-            const textIndex = refusedBlocks.findLastIndex(block => block.type === 'text' && block.text);
+            const refusedBlocks = [...(event.error.content ?? [])];
+            for (const [index, state] of blocks) {
+              const block = refusedBlocks[index] ?? state.block;
+              refusedBlocks[index] = block;
+              if (state.ended) continue;
+              if (block.type === 'thinking') finish(index, block, 'commentary', undefined, true);
+              else if (block.type === 'text') refusedBlocks[index] = { ...block, text: block.text || explanation };
+              else throw new Error('Claude refused during an incomplete tool call.');
+            }
+            const textIndex = refusedBlocks.findLastIndex(block => block?.type === 'text' && block.text);
             if (textIndex < 0) finish(refusedBlocks.length, { type: 'text', text: explanation }, 'final_answer', explanation);
             else refusedBlocks.forEach((block, index) => {
               if (block.type !== 'text' || !block.text) return;
@@ -278,6 +286,7 @@ async function serveClaude({ request, history, response: res, controller, resetI
         if (!block) throw new Error('Provider event has no content block.');
         startStream();
         const state = start(event.contentIndex, block);
+        state.block = block;
         const fields = { item_id: state.id, output_index: state.output_index };
         if (event.type === 'text_delta') emit('response.output_text.delta', { ...fields, content_index: 0, delta: event.delta });
         if (event.type === 'thinking_delta' && showReasoning) emit('response.reasoning_summary_text.delta', { ...fields, summary_index: 0, delta: event.delta });
