@@ -1,0 +1,71 @@
+{
+  "userVersion": 1,
+  "objects": [
+    {
+      "type": "index",
+      "name": "idx_steps_status",
+      "tbl_name": "steps",
+      "sql": "CREATE INDEX `idx_steps_status` ON `steps`(`status`)"
+    },
+    {
+      "type": "index",
+      "name": "idx_steps_step_type",
+      "tbl_name": "steps",
+      "sql": "CREATE INDEX `idx_steps_step_type` ON `steps`(`step_type`)"
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_trajectory_meta_1",
+      "tbl_name": "trajectory_meta",
+      "sql": null
+    },
+    {
+      "type": "index",
+      "name": "sqlite_autoindex_trajectory_metadata_blob_1",
+      "tbl_name": "trajectory_metadata_blob",
+      "sql": null
+    },
+    {
+      "type": "table",
+      "name": "battle_mode_infos",
+      "tbl_name": "battle_mode_infos",
+      "sql": "CREATE TABLE `battle_mode_infos` (`idx` integer,`data` blob,PRIMARY KEY (`idx`))"
+    },
+    {
+      "type": "table",
+      "name": "executor_metadata",
+      "tbl_name": "executor_metadata",
+      "sql": "CREATE TABLE `executor_metadata` (`idx` integer,`data` blob,PRIMARY KEY (`idx`))"
+    },
+    {
+      "type": "table",
+      "name": "gen_metadata",
+      "tbl_name": "gen_metadata",
+      "sql": "CREATE TABLE `gen_metadata` (`idx` integer,`data` blob,`size` integer NOT NULL DEFAULT 0,PRIMARY KEY (`idx`))"
+    },
+    {
+      "type": "table",
+      "name": "parent_references",
+      "tbl_name": "parent_references",
+      "sql": "CREATE TABLE `parent_references` (`idx` integer,`data` blob,PRIMARY KEY (`idx`))"
+    },
+    {
+      "type": "table",
+      "name": "steps",
+      "tbl_name": "steps",
+      "sql": "CREATE TABLE `steps` (`idx` integer,`step_type` integer NOT NULL DEFAULT 0,`status` integer NOT NULL DEFAULT 0,`has_subtrajectory` numeric NOT NULL DEFAULT false,`metadata` blob,`error_details` blob,`permissions` blob,`task_details` blob,`render_info` blob,`step_payload` blob,`step_format` integer NOT NULL DEFAULT 0,PRIMARY KEY (`idx`))"
+    },
+    {
+      "type": "table",
+      "name": "trajectory_meta",
+      "tbl_name": "trajectory_meta",
+      "sql": "CREATE TABLE `trajectory_meta` (`trajectory_id` text,`cascade_id` text,`trajectory_type` integer,`source` integer,PRIMARY KEY (`trajectory_id`))"
+    },
+    {
+      "type": "table",
+      "name": "trajectory_metadata_blob",
+      "tbl_name": "trajectory_metadata_blob",
+      "sql": "CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT \"main\",`data` blob,PRIMARY KEY (`id`))"
+    }
+  ]
+}

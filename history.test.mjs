@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { fromResponses, fromAnthropic, fromTranscript, restoreSource, toOpenAI, toAnthropic } from './history.mjs';
-import { createCodec } from './bridge.mjs';
+import { createCodec } from './proxy/bridge.mjs';
 
 const model = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages' };
 const codec = createCodec(randomBytes(32));
@@ -259,4 +259,22 @@ test('unsupported content is retained canonically and rejected by an incompatibl
   assert.deepEqual(restoreSource(canonical), source);
   assert.throws(() => toOpenAI(canonical), /without losing information/);
   assert.throws(() => toAnthropic(canonical, model), /Unsupported message content/);
+});
+
+test('Gemini replies carry their model label when projected for Claude or OpenAI', () => {
+  const canonical = serialize(fromResponses([{ role: 'user', content: 'what model are you' },
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'I am Gemini.' }] }]));
+  canonical.entries.splice(1, 0, { kind: 'origin', provider: 'google', model: 'gemini/gemini-4-neon' });
+  const label = '[Reply written by gemini/gemini-4-neon, a different model in this thread:]';
+  assert.deepEqual(toOpenAI(canonical)[1].content.map(part => part.text), [label, 'I am Gemini.']);
+  assert.deepEqual(toAnthropic(canonical, model)[1].content.map(part => part.text), [label, 'I am Gemini.']);
+});
+
+test('a foreign refusal alone leaves no attribution message', () => {
+  const canonical = fromResponses([{ role: 'user', content: 'question' },
+    { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'declined' }] }]);
+  canonical.entries[1].refusal.provider = 'google';
+  canonical.entries.splice(1, 0, { kind: 'origin', provider: 'google', model: 'gemini/test' });
+  assert.deepEqual(toAnthropic(canonical, model).map(message => message.role), ['user']);
+  assert.deepEqual(toOpenAI(canonical).map(message => message.role), ['user']);
 });

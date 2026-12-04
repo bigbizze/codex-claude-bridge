@@ -1,0 +1,151 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { on, once } from 'node:events';
+import { catalog, createBridge, createCodec } from './proxy/bridge.mjs';
+import { socketClient, testClient } from './test-support/codex-client.mjs';
+import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
+import { readState } from './session/sync.mjs';
+import { databasePath } from './adapters/agy/store.mjs';
+
+test('stock app-server client selects Gemini, gets a live turn and resumes its saved items', {
+  skip: process.env.CODEX_AGY_LIVE !== '1' || process.env.CODEX_BRIDGE_AGY_IMPORT === '0', timeout: 180000,
+}, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'bridge-gemini-live-'));
+  const env = { ...process.env, CODEX_BRIDGE_GEMINI: '1', CODEX_HOME: cwd, OPENAI_API_KEY: 'local-fixture',
+    CODEX_PI_STATE_KEY_FILE: join(cwd, 'key'), CODEX_PI_BRIDGE_TOKEN: 'fixture' };
+  const gemini = await discoverGemini();
+  const claude = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages', input: ['text'], reasoning: true, contextWindow: 1000000 };
+  const claudeId = 'anthropic/claude-test';
+  const calls = [];
+  const word = randomBytes(5).toString('hex');
+  const bridge = createBridge({ token: 'fixture', codec: createCodec(randomBytes(32)), ledgerDir: join(cwd, 'threads'),
+    registry: { getAvailable: () => [claude], async *streamSimple(_model, context) {
+      calls.push(context);
+      yield { type: 'done', reason: 'stop', message: { content: [{ type: 'text', text: 'The fixture code is ' + word }],
+        usage: { input: 10, output: 8, cacheRead: 0, cacheWrite: 0, totalTokens: 18 } } };
+    } } });
+  bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
+  t.after(() => bridge.close());
+  const captureUrl = 'http://127.0.0.1:' + bridge.server.address().port;
+  const models = join(cwd, 'models.json');
+  writeFileSync(models, JSON.stringify(withGeminiModels(catalog([claude]), gemini.families)));
+  writeFileSync(join(cwd, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }), { mode: 0o600 });
+  const args = ['--no-daemon', '-c', 'model_provider="pi_claude"', '-c', 'model_providers.pi_claude.name="Pi Claude"',
+    '-c', 'model_providers.pi_claude.base_url=' + JSON.stringify(captureUrl + '/v1'), '-c', 'model_providers.pi_claude.wire_api="responses"',
+    '-c', 'model_providers.pi_claude.env_http_headers={"x-codex-bridge-token"="CODEX_PI_BRIDGE_TOKEN"}',
+    '-c', 'model_providers.pi_claude.supports_websockets=false', '-c', 'model=' + JSON.stringify(claudeId),
+    '-c', 'web_search="disabled"', '-c', 'model_catalog_json=' + JSON.stringify(models)];
+  const options = { cwd, env, gemini, captureUrl };
+  let client = await testClient(args, options);
+  t.after(() => client.close());
+  await client.initialize();
+  const { data } = await client.call('model/list');
+  const model = 'gemini/gemini-4-neon';
+  assert.ok(data.some(item => item.model === model));
+  const shared = env.CODEX_BRIDGE_SHARED_TEST === '1';
+  const { thread } = await client.call('thread/start', { cwd, historyMode: 'paginated',
+    ...(shared && { sandbox: 'danger-full-access', approvalPolicy: 'never' }) });
+  const threadId = thread.id;
+  t.after(() => {
+    for (const segment of readState(join(cwd, 'threads'), threadId).segments) {
+      if (!segment.agyConversationId) continue;
+      for (const suffix of ['', '-wal','-shm']) rmSync(databasePath(homedir(), segment.agyConversationId) + suffix, { force: true });
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  async function prompt(text) {
+    const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(110000) });
+    try {
+    const result = await client.call('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }] });
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      assert.notEqual(message.method, 'item/commandExecution/requestApproval');
+      if (message.method === 'item/tool/requestUserInput') throw new Error(message.params.questions[0].question);
+      if (message.method === 'turn/completed') {
+        const terminal = message.params.turn;
+        assert.equal(terminal.id, result.turn.id);
+        assert.equal(terminal.status, 'completed', JSON.stringify(terminal.error));
+        return terminal;
+      }
+    }
+    } finally { await updates.return(); }
+  }
+  await prompt('Give me the fixture code.');
+  await client.call('thread/settings/update', { threadId, model, effort: 'low' });
+  let terminal;
+  if (shared) {
+    const fork = await client.call('thread/fork', { threadId });
+    await client.call('thread/settings/update', { threadId: fork.thread.id, model, effort: 'low' });
+    await assert.rejects(client.call('turn/start', {
+      threadId: fork.thread.id, approvalsReviewer: 'auto_review', approvalPolicy: 'on-request',
+      input: [{ type: 'text', text: 'Must stop before dispatch' }],
+    }), /cannot use automatic approval review/);
+    const service = client;
+    t.after(() => service.close());
+    const socket = join(cwd, 'shared.sock');
+    const observer = await socketClient(socket);
+    t.after(() => observer.close());
+    await observer.initialize();
+    const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(90000) });
+    const signal = AbortSignal.timeout(90000);
+    try {
+      const { turn } = await client.call('turn/start', { threadId, input: [{ type: 'text',
+        text: 'First use your terminal to run sleep 3. Then reply with only the fixture code from the previous assistant message.' }] });
+      for await (const [line] of updates) {
+        const message = JSON.parse(line);
+        if (message.method === 'turn/completed') assert.fail('Gemini completed before the disconnect test');
+        if (message.method === 'item/started' && message.params.item.type === 'dynamicToolCall') break;
+      }
+      await assert.rejects(client.call('thread/compact/start', { threadId }), /active Gemini turn/);
+      await assert.rejects(observer.call('thread/resume', { threadId, sandbox: 'read-only' }), /without overrides/);
+      await assert.rejects(observer.call('thread/resume', {
+        threadId: fork.thread.id, path: thread.path, sandbox: 'read-only',
+      }), /does not match/);
+      const replay = on(observer.lines, 'line', { signal });
+      try {
+        await observer.call('thread/resume', { threadId });
+        for await (const [line] of replay) {
+          const message = JSON.parse(line);
+          if (message.method === 'item/started' && message.params.item.type === 'dynamicToolCall') {
+            assert.equal(message.params.turnId, turn.id);
+            break;
+          }
+          if (message.method === 'turn/completed') assert.fail('Missing active tool on late attach');
+        }
+      } finally { await replay.return(); }
+      await Promise.all([client.disconnect(), observer.close()]);
+      function saved() {
+        return readState(join(cwd, 'threads'), threadId).segments.flatMap(s => s.display ?? [])
+          .find(record => record.turn.id === turn.id)?.turn;
+      }
+      while (!(terminal = saved())) await sleep(100, undefined, { signal });
+    } finally { await updates.return(); }
+    client = await socketClient(socket);
+  } else {
+    terminal = await prompt('Reply with the fixture code from the previous assistant message. Do not use tools.');
+    await client.close();
+    client = await testClient(args, options);
+  }
+  assert.ok(terminal.items.some(item => item.type === 'agentMessage' && item.text.includes(word)));
+  assert.equal(calls.length, 1);
+  await client.initialize();
+  const resumed = await client.call('thread/resume', { threadId, excludeTurns: true, initialTurnsPage: { limit: 1 } });
+  assert.equal(resumed.model, model);
+  assert.equal(resumed.initialTurnsPage.data[0].id, terminal.id);
+  const items = await client.call('thread/items/list', { threadId, turnId: terminal.id });
+  assert.deepEqual(items.data.map(e => e.item.id), terminal.items.map(i => i.id));
+  assert.ok(!readFileSync(thread.path,'utf8').includes('"model":"gemini/'));
+  await client.call('thread/settings/update', { threadId, model: claudeId, effort: 'low' });
+  await prompt('Read the previous turn.');
+  assert.equal(calls.length, 2);
+  assert.match(JSON.stringify(calls[1].messages), /previous assistant message/);
+  if (shared) {
+    const replies = calls[1].messages.filter(m => m.role === 'assistant').flatMap(m => m.content);
+    assert.equal(replies.filter(part => part.type === 'text' && part.text.trim() === word).length, 1);
+  }
+});

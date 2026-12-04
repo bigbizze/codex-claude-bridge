@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+export { fromAgyRows } from './adapters/agy/export.mjs';
 
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const clone = value => structuredClone(value);
@@ -28,6 +29,7 @@ function content(value, format) {
   return value.map(part => {
     const native = { format, value: clone(part) };
     if (['text', 'input_text', 'output_text'].includes(part.type)) return { kind: 'text', text: part.text, native };
+    if (format === 'responses' && part.type === 'refusal') return { kind: 'refusal', text: part.refusal, native };
     if (part.type === 'input_image') return { kind: 'image', url: part.image_url, detail: part.detail, native };
     if (part.type === 'image' && part.source?.type === 'base64') return { kind: 'image', url: `data:${part.source.media_type};base64,${part.source.data}` };
     if (part.type === 'image' && part.source?.type === 'url') return { kind: 'image', url: part.source.url };
@@ -44,6 +46,7 @@ export function fromResponses(input, { codec } = {}) {
     let entry;
     if (item.type === 'message' || (!item.type && item.role)) {
       entry = { kind: 'message', role: item.role, content: content(item.content, 'responses') };
+      if (item.role === 'assistant' && entry.content.some(part => part.kind === 'refusal')) entry.refusal = { provider: 'openai' };
     } else if (item.type === 'additional_tools') {
       if (!Array.isArray(item.tools)) throw new Error('Additional tools must be an array.');
       entry = { kind: 'tool_definitions', role: item.role, tools: clone(item.tools) };
@@ -118,15 +121,28 @@ function responseContent(parts, role) {
       : part.kind === 'image' && native?.type === 'input_image' && native.image_url === part.url;
     const fields = compatible ? extensions(native, ['type', 'text', 'image_url', 'detail', 'source']) : {};
     if (part.kind === 'text') return { ...fields, type: role === 'assistant' ? 'output_text' : 'input_text', text: part.text };
+    if (part.kind === 'refusal') return { ...native, type: 'refusal', refusal: part.text };
     if (part.kind === 'image') return { ...fields, type: 'input_image', image_url: part.url, ...(part.detail ? { detail: part.detail } : {}) };
     if (part.format === 'responses') return clone(part.value);
     throw new Error(`Cannot project ${part.value?.type || part.kind} content to OpenAI without losing information.`);
   });
 }
 
+// Gemini replies reach Claude and OpenAI models as plain assistant text. Without
+// a label they read them as their own words, so "I am Gemini" becomes a mistake
+// to correct, for example in a compaction summary.
+function attributedContent(entry, origin) {
+  if (origin?.provider !== 'google' || entry.role !== 'assistant' || !entry.content.length) return entry.content;
+  const label = `[Reply written by ${origin.model || 'a Gemini model'}, a different model in this thread:]`;
+  return [{ kind: 'text', text: label }, ...entry.content];
+}
+
 export function toOpenAI(canonical) {
   assertRequest(canonical);
+  let origin;
   return canonical.entries.flatMap(entry => {
+    if (entry.kind === 'origin') { origin = entry; return []; }
+    if (entry.refusal && entry.refusal.provider !== 'openai') return [];
     const native = canonical.source.format === 'responses' ? original(canonical, entry) : null;
     if (entry.kind === 'goal_objective') return [{ ...clone(native), output: typeof native?.output === 'string' && entry.content.every(part => part.kind === 'text')
       ? entry.content.map(part => part.text).join('') : responseContent(entry.content, 'user') }];
@@ -141,7 +157,7 @@ export function toOpenAI(canonical) {
       return text ? [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `Historical reasoning summary:\n${text}` }] }] : [];
     }
     if (entry.kind === 'message') return [{ ...extensions(native, ['type', 'role', 'content']), type: 'message', role: entry.role,
-      content: responseContent(entry.content, entry.role) }];
+      content: responseContent(attributedContent(entry, origin), entry.role) }];
     if (entry.kind === 'agent_message') return [{ ...extensions(native, ['type', 'author', 'recipient', 'content']), type: 'agent_message',
       ...(entry.author !== null ? { author: entry.author } : {}), ...(entry.recipient !== null ? { recipient: entry.recipient } : {}),
       content: responseContent(entry.content, 'user') }];
@@ -192,7 +208,7 @@ function agentMessageText(parts) {
   }).join('');
 }
 
-export function toAnthropic(canonical, model, { codec, toolName = name => name } = {}) {
+export function toAnthropic(canonical, model, { codec, toolName = name => name, timestamp = 0 } = {}) {
   assertRequest(canonical);
   const messages = [];
   const toolNames = new Map();
@@ -200,13 +216,23 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name }
   const resultsByOwner = new Map();
   const answeredCalls = new Set();
   const assistant = () => {
-    if (messages.at(-1)?.role !== 'assistant') messages.push({ role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, usage: emptyUsage(), stopReason: 'stop', timestamp: Date.now() });
+    if (messages.at(-1)?.role !== 'assistant') messages.push({ role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, usage: emptyUsage(), stopReason: 'stop', timestamp });
     return messages.at(-1);
   };
-  for (const entry of canonical.entries) {
+  let origin;
+  for (let entry of canonical.entries) {
+    if (entry.kind === 'origin') { origin = entry; continue; }
+    if (entry.kind === 'message' && entry.role === 'assistant') {
+      const parts = entry.content.filter(part => part.kind !== 'refusal');
+      if (parts.length !== entry.content.length) {
+        if (!parts.length) continue;
+        entry = { ...entry, content: parts };
+      } else if (entry.refusal && entry.refusal.provider !== 'anthropic') continue;
+      entry = { ...entry, content: attributedContent(entry, origin) };
+    }
     if (entry.kind === 'tool_definitions') continue;
     if (entry.kind === 'goal_objective') {
-      messages.push({ role: 'user', content: [{ type: 'text', text: 'Goal objective update:' }, ...piContent(entry.content)], timestamp: Date.now() });
+      messages.push({ role: 'user', content: [{ type: 'text', text: 'Goal objective update:' }, ...piContent(entry.content)], timestamp });
       continue;
     }
     if (entry.kind === 'reasoning') {
@@ -246,11 +272,11 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name }
       // another for each later notify() under the same call ID. Claude accepts
       // one result per call, so later outputs become user text in arrival order.
       if (answeredCalls.has(entry.callId)) {
-        messages.push({ role: 'user', content: [{ type: 'text', text: `Later output from tool call ${entry.callId} (${name}):` }, ...piContent(entry.content)], timestamp: Date.now() });
+        messages.push({ role: 'user', content: [{ type: 'text', text: `Later output from tool call ${entry.callId} (${name}):` }, ...piContent(entry.content)], timestamp });
         continue;
       }
       answeredCalls.add(entry.callId);
-      const result = { role: 'toolResult', toolCallId: entry.callId, toolName: name, content: piContent(entry.content), isError: entry.isError, timestamp: Date.now() };
+      const result = { role: 'toolResult', toolCallId: entry.callId, toolName: name, content: piContent(entry.content), isError: entry.isError, timestamp };
       const owner = toolOwners.get(entry.callId);
       if (!resultsByOwner.has(owner)) resultsByOwner.set(owner, []);
       resultsByOwner.get(owner).push(result);
@@ -262,11 +288,11 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name }
         assistant().content.push(...body);
       } else if (['system', 'developer'].includes(entry.role)) {
         if (body.some(part => part.type !== 'text')) throw new Error('System messages must be text.');
-        messages.push({ role: 'system', content: body, timestamp: Date.now() });
-      } else if (entry.role === 'user') messages.push({ role: 'user', content: body, timestamp: Date.now() });
+        messages.push({ role: 'system', content: body, timestamp });
+      } else if (entry.role === 'user') messages.push({ role: 'user', content: body, timestamp });
       else throw new Error(`Unsupported message role: ${entry.role}`);
     } else if (entry.kind === 'agent_message') {
-      messages.push({ role: 'user', content: [{ type: 'text', text: agentMessageText(entry.content) }], timestamp: Date.now() });
+      messages.push({ role: 'user', content: [{ type: 'text', text: agentMessageText(entry.content) }], timestamp });
     } else throw new Error(`Unsupported input item: ${entry.artifactType || entry.kind}`);
   }
   // Codex can save user steering or later assistant messages before an in-flight

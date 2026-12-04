@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import https from 'node:https';
 import { execFileSync } from 'node:child_process';
-import { createBackend, mergeUsage } from './backend.mjs';
+import { createBackend, mergeUsage } from './proxy/backend.mjs';
 import { createLocalCertificates } from './certs.mjs';
 
 const chatgpt = { plan_type: 'pro', rate_limit: { allowed: true, primary_window: { used_percent: 19 } },

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLimitWait, sleepUntil, openaiResetAt } from './limits.mjs';
+import { createLimitWait, sleepUntil, openaiResetAt } from './proxy/limits.mjs';
 
 const policy = { anthropic: true, openai: false, maxWaitMs: 6 * 3600000, marginMs: 30000, maxCycles: 3 };
 const quiet = () => {};

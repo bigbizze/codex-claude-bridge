@@ -1,0 +1,70 @@
+import { statuses, stepTypes } from './descriptors.mjs';
+
+export const unknownOutcome = 'The tool outcome is unknown.';
+const done = statuses.CORTEX_STEP_STATUS_DONE;
+const error = statuses.CORTEX_STEP_STATUS_ERROR;
+
+function textOf(parts) {
+  if (!parts.every(part => part.kind === 'text' && typeof part.text === 'string')) {
+    throw new Error('Antigravity import requires text content');
+  }
+  return parts.map(part => part.text).join('');
+}
+
+function toolCall(entry) {
+  const args = entry.arguments.encoding === 'text' ? { input: entry.arguments.value } : JSON.parse(entry.arguments.value);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected tool argument object');
+  const name = entry.namespace && entry.namespace !== 'functions' ? entry.namespace + '.' + entry.name : entry.name;
+  return { id: entry.callId, name, argumentsJson: JSON.stringify(args) };
+}
+
+export function planImport(history) {
+  if (history?.scope !== 'request' || history.version !== 1) throw new Error('Expected active canonical history');
+  const steps = [];
+  const replay = [];
+  const calls = new Map();
+  const answered = new Set();
+  let origin, assistantSpoke = false;
+  function result(call, text, failed) {
+    const args = JSON.parse(call.argumentsJson);
+    steps.push({ type: stepTypes.CORTEX_STEP_TYPE_GENERIC, status: failed ? error : done, metadata: { toolCall: call },
+      generic: { args: Object.entries(args).map(([key, value]) => ({ key, value: typeof value === 'string' ? value : JSON.stringify(value) })),
+        result: { result: text } } });
+    replay.push({ kind: 'tool', id: call.id, name: call.name, args, status: failed ? 'failed' : 'completed', ...(!failed && { text }) });
+    answered.add(call.id);
+  }
+  const resultIds = new Set(history.entries.filter(entry => entry.kind === 'tool_result').map(entry => entry.callId));
+  for (const entry of history.entries) {
+    if (entry.kind === 'origin') { origin = entry.provider; continue; }
+    if (entry.kind === 'reasoning') continue;
+    if (entry.kind === 'message') {
+      if (!['user', 'assistant'].includes(entry.role)) throw new Error('Unsupported Antigravity message role: ' + entry.role);
+      const ownRefusal = entry.role === 'assistant' && (entry.refusal?.provider ?? origin) === 'google';
+      const parts = ownRefusal
+        ? entry.content.map(part => part.kind === 'refusal' ? { kind: 'text', text: part.text } : part)
+        : entry.content.filter(part => part.kind !== 'refusal');
+      if (!ownRefusal && entry.role === 'assistant' &&
+        ((!parts.length && parts.length !== entry.content.length) || (entry.refusal && parts.length === entry.content.length))) continue;
+      const text = textOf(parts);
+      if (!text) throw new Error('Cannot replay an empty message');
+      const user = entry.role === 'user';
+      steps.push(user ? { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done, userInput: { userResponse: text, items: [{ text }] } }
+        : { type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE, status: done, plannerResponse: { response: text } });
+      // ACP separates successive assistant messages in a user turn with a blank line.
+      replay.push({ kind: entry.role, text: !user && assistantSpoke ? '\n\n' + text : text });
+      assistantSpoke = !user;
+    } else if (entry.kind === 'tool_call') {
+      const call = toolCall(entry);
+      if (!call.id || !call.name || calls.has(call.id)) throw new Error('Invalid or duplicate tool call');
+      calls.set(call.id, call);
+      steps.push({ type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE, status: done, plannerResponse: { toolCalls: [call] } });
+      if (!resultIds.has(call.id)) result(call, unknownOutcome, true);
+    } else if (entry.kind === 'tool_result') {
+      const call = calls.get(entry.callId);
+      if (!call || answered.has(entry.callId)) throw new Error('Unpaired or duplicate tool result');
+      const text = textOf(entry.content);
+      result(call, entry.isError && !text ? unknownOutcome : text, entry.isError);
+    } else throw new Error('Unsupported Antigravity import entry: ' + entry.kind);
+  }
+  return { steps, replay };
+}

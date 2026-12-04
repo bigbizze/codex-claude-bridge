@@ -1,6 +1,6 @@
 {
   "name": "codex-claude-bridge",
-  "description": "Run Codex with Claude through an authenticated local Pi Responses bridge",
+  "description": "Run OpenAI, Claude and Antigravity Gemini in the stock Codex TUI",
   "license": "MIT AND Apache-2.0",
   "private": true,
   "type": "module",
@@ -9,5 +9,6 @@
     "check": "node launch.mjs --check",
     "test": "node --test *.test.mjs"
   },
-  "engines": { "node": ">=22" }
+  "dependencies": { "@bufbuild/protobuf": "^2.15.0", "ws": "^8.23.1" },
+  "engines": { "node": ">=22.16" }
 }

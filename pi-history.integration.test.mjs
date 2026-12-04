@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { createCodec, translate } from './bridge.mjs';
+import { createCodec, translate } from './proxy/bridge.mjs';
 
 test('Pi sends a Codex goal objective as user context without an unmatched tool result', {
   skip: !process.env.PI_ANTHROPIC_MODULE,

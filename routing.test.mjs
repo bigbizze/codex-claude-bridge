@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { createBridge, createCodec, translate } from './bridge.mjs';
-import { openaiRequest } from './routing.mjs';
+import { createBridge, createCodec, translate } from './proxy/bridge.mjs';
+import { openaiRequest } from './proxy/routing.mjs';
 
 const model = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages' };
 const modelId = 'anthropic/claude-test';

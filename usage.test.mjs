@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseClaudeUsage, parseOpenAIUsage, nextReset, codexRateLimit, createUsage } from './usage.mjs';
+import { parseClaudeUsage, parseOpenAIUsage, nextReset, codexRateLimit, createUsage } from './proxy/usage.mjs';
 
 // Shapes recorded from the live endpoints on 2026-11-02, with unused fields removed.
 const claude = {

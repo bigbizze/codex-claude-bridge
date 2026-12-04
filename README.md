@@ -1,16 +1,16 @@
 # Codex Claude Bridge
 
-Run Codex with Anthropic models authenticated through Pi and OpenAI models
-using your Codex login. Switch between them with `/model` in the same session. This is an
-independent integration, not an official OpenAI or Anthropic product.
-Defaults: `anthropic/claude-opus-5-5`, medium reasoning effort.
+Use Claude, OpenAI and Gemini in the stock Codex TUI. Choose a model with
+`/model` and continue in the same thread. Claude uses your Pi login, OpenAI
+uses your Codex login, and Gemini runs through the official Antigravity CLI.
+The default model is `anthropic/claude-opus-5-5` with medium reasoning effort.
 
 ## Installation
 
-Requirements: Node.js 22 or newer, the `codex` and `pi` CLIs on `PATH`, and
+Requirements: Node.js 22.16 or newer, the `codex` and `pi` CLIs on `PATH`, and
 Anthropic access configured in Pi, and OpenAI access configured with `codex login`.
 `openssl` is optional. It is necessary only to show Claude limits in `/status`.
-The combined model picker and routing are tested with Codex 0.167.0 and Pi 1.5.2.
+The combined model picker and routing are tested with Codex 0.173.0 and Pi 1.7.0.
 Use Pi 1.3.0 or newer. Pi's catalog service sends older Pi versions an older
 Anthropic model list, so newer models such as `claude-fable-5-2` are missing
 from `/model` even after `pi update --models`.
@@ -18,7 +18,7 @@ from `/model` even after `pi update --models`.
 Install those CLI versions if they are not already available:
 
 ```bash
-npm install -g @openai/codex@0.167.0 @earendil-works/pi-coding-agent@1.5.2
+npm install -g @openai/codex@0.173.0 @earendil-works/pi-coding-agent@1.7.0
 ```
 
 For Pi's managed install, run `pi update`, then `pi update --models`.
@@ -30,7 +30,7 @@ git clone https://github.com/bigbizze/codex-claude-bridge.git
 cd codex-claude-bridge
 ```
 
-This project has no npm dependencies, so it does not need `npm install`.
+Run `npm ci` to install the bridge dependencies.
 Start `pi` and run `/login anthropic` to configure authentication, then exit Pi.
 Credentials stay in Pi's auth store; do not copy them into this checkout.
 
@@ -65,11 +65,58 @@ codex-claude -c model_reasoning_effort='"max"'
 codex-claude --check
 ```
 
-`--check` starts the bridge and asks Codex to parse both model catalogs. It makes no model inference request. `CODEX_CLAUDE_MODEL` selects another authenticated `anthropic/` starting model. Normal Codex sandbox and approval settings still apply.
+`--check` starts the bridge and asks Codex to parse both model catalogs. It makes no model inference request. `CODEX_CLAUDE_MODEL` selects another authenticated `anthropic/` starting model. Codex sandbox and approval settings apply to OpenAI and Claude turns.
 
 The effort picker includes extra high (`xhigh`) and `max` when Pi's model metadata
 maps those values to native provider levels. Claude Opus 5.5 supports both.
 Medium remains the default. Restart the bridge to load an updated picker.
+
+## Gemini in the same thread
+
+Sign in with the official `agy` CLI. Start `codex-claude` in a terminal and
+open `/model`. The picker shows the Gemini 4 families and effort levels
+advertised by your installation. Model availability for your account is
+checked by Antigravity when you send a prompt. The mixed-session route was
+tested with Codex 0.173.0 and agy 1.5.23 on Linux.
+
+Earlier Codex turns are imported into a new Gemini conversation by default.
+To turn store import off:
+
+```sh
+CODEX_BRIDGE_AGY_IMPORT=0 codex-claude
+```
+
+With import off you can start a fresh Gemini conversation. When earlier
+history cannot be imported, choose whether to start Gemini with no earlier
+history or cancel. The bridge keeps the original thread. Completed Gemini
+turns are saved in agy and added to Codex history so OpenAI and Claude can
+use them. Resume through the bridge to see the merged timeline. A new
+Gemini-first thread is named after its first prompt so Codex can save it before a turn.
+Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
+
+Antigravity runs its own tools under its own permissions. Codex displays tool
+activity and permission requests. With `--yolo` or an approval policy of
+`never`, the bridge denies Gemini tool requests that require approval and shows
+a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
+directory. The launcher removes that directory on exit. Press Esc to interrupt. Finish the active
+turn before changing providers. Fork and revert are unavailable in mixed
+threads. While Gemini is selected, `/compact` waits for an active Gemini turn to
+finish syncing. The thread’s backing Claude or OpenAI model then summarizes the
+history. Switch to Claude or OpenAI before using `/review`.
+
+Google expressly permits wrapping the unmodified runtime with a third-party
+UI over ACP. The bridge leaves Google credentials and live tool execution
+inside agy. The published terms do not expressly address creating a new
+private conversation database for history import. Import is on by default; set `CODEX_BRIDGE_AGY_IMPORT=0` to turn it off. A
+successful schema check establishes technical compatibility. [Antigravity terms](https://antigravity.google/terms/)
+
+Run `node adapters/agy/check.mjs` after an update. The guard checks the
+executable, schema, used protobuf fields and replay in a temporary home.
+The bridge creates a new database per import and resumes it by ID. It checks the
+stored tool calls and results even when agy omits a result from its ACP replay. If the
+saved schema differs, it refuses to resume. To verify the actual model input
+with a disposable conversation and one Gemini turn, run
+`node adapters/agy/check.mjs --live`. [Prompt for an agent handling an agy update](docs/update-agy.md)
 
 ## Switch providers
 
@@ -81,14 +128,12 @@ choices come from the installed Codex binary's bundled catalog. Upgrade Codex
 and restart the bridge to update that list.
 
 Picker names are the exact provider-prefixed slugs (`anthropic/claude-opus-5-5`,
-`openai/gpt-6-astra`). The order is latest Anthropic families (Fable, Opus,
-Sonnet, Haiku), latest OpenAI families in the newest available GPT generation
-(Astra, Sol, Terra, Luna where present), then unrecognized models grouped by
-provider (Anthropic, OpenAI), then known older Anthropic models and older
-OpenAI models. New names in either catalog are retained automatically, with
-unrecognized names in provider priority order ahead of known older models.
-Anthropic families use descending versions; older OpenAI models
-retain their native catalog priority. Latest entries are selected from available
+`openai/gpt-6-astra`). The picker starts with the latest available release of each
+pinned family, in this order: Claude Fable, Claude Opus, GPT Astra, Gemini
+Carbon, Gemini Neon. Other current families follow, then unrecognized names,
+then older releases. Missing families are skipped. Older Claude releases are
+sorted by family and version; older OpenAI releases keep their catalog priority.
+Latest entries are selected from available
 models, not a fixed list of releases. Hidden models remain hidden. The bridge
 strips `openai/` for upstream requests; existing sessions using unprefixed OpenAI
 slugs still work.
@@ -126,8 +171,7 @@ still present in the active history, including after a restart; no positional
 patch or separate sidecar is needed. Claude model associations are retained so
 Pi can normalize reasoning when changing between different Claude models.
 Normal Codex compaction can still replace old active context with a summary.
-The native session is not rewritten by the bridge, and the archival handoff's
-12 MiB limit does not apply to `/model` switching.
+Codex owns the native session file.
 
 The canonical format also imports Anthropic Messages and saved Claude Code and
 Codex transcripts while retaining all original fields and archive bytes. See
@@ -140,83 +184,13 @@ API key. It does not inherit a custom OpenAI proxy/base URL from Codex config.
 Keep launching mixed sessions through `codex-claude`; plain `codex resume` does
 not perform this request conversion.
 
-### Archival handoff commands
-
-The older commands below remain available when you want a separate continuation
-and a private archive. They are not needed for `/model` switching.
-
-Finish the current turn and exit its client, then use its session UUID:
-
-```bash
-codex-claude switch-to-codex <session-id>
-codex-claude switch-to-claude <session-id>
-```
-
-Each command creates a new continuation and opens it in the terminal. It keeps
-the source working directory and does not modify the source session or project
-files. Switch back using the new continuation's ID, not the old source ID, to
-include the intervening work. This is an explicit handoff, not an in-session
-`/model` provider switch.
-
-`switch-to-codex` uses normal Codex configuration for the provider, model, effort,
-authentication, and permissions. It does not start Pi or install the bridge's
-model catalog. `switch-to-claude` uses the bridge defaults: `CODEX_CLAUDE_MODEL`
-if set, otherwise Claude Opus 5.5, with medium effort. The source's model, effort,
-and permission settings are not copied to the destination. Neither command
-accepts model overrides; configure the destination before switching.
-
-The handoff builds a shared history from the saved conversation:
-
-- User messages, assistant answers, and inline images are preserved.
-- Readable reasoning summaries are preserved as historical text. Encrypted
-  reasoning stays in the archive and is not replayed, even when switching back.
-- Tool calls and results become historical text records. They retain the saved
-  arguments and readable results, but are not executable calls in the new thread.
-  Calls without results from explicitly aborted turns are retained with an
-  unknown-outcome notice; they do not block the handoff.
-- Destination instructions are loaded afresh. Source system/developer setup,
-  runtime settings, and opaque provider fields are archived, not imported.
-- Available messages from before compaction and readable compaction summaries
-  are retained. No model-generated summary or automatic truncation is performed.
-
-Each transfer writes a private directory under
-`${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/handoffs/` containing
-`source.jsonl` (the original bytes), `state.json` (the shared history), and
-`receipt.json` (source/destination IDs and the source hash). Directories use mode
-0700 and files use 0600. These files contain conversation data, possibly including
-sensitive tool output; protect them like your Codex history. They do not belong
-in this repository. A failed transfer can leave an archive and an incomplete new
-thread; the error identifies them, and that thread is not launched automatically.
-
-Handoffs require Codex App Server's experimental `thread/inject_items` method and
-are validated with Codex 0.159.0. They currently support standalone local JSONL
-histories, including the local paginated format. Forked histories, rollbacks,
-unfinished tool calls/turns, remote histories, audio, file-ID/remote images, and
-unknown item types fail explicitly. Close the source client first: a separate
-App Server cannot reliably detect an idle client that may write again later.
-The command also checks that the source bytes have not changed during transfer.
-
-The archive limit is 128 MiB; projected history is limited to 12 MiB. The target
-model's context limit still applies, and Codex may compact that target session.
-An archive cannot recover history that Codex removed before the handoff. Imported
-records are model-visible context; they may not appear as old turns in the TUI.
-
-Tests for the shared state and failure paths run with `node --test *.test.mjs`. To also test
-persistence, resume, and both request directions with the installed Codex and a
-loopback-only mock model endpoint (no account or paid inference):
-
-```bash
-CODEX_HANDOFF_INTEGRATION=1 node --test handoff.integration.test.mjs
-CODEX_ROUTING_INTEGRATION=1 node --test routing.integration.test.mjs launch.integration.test.mjs
-```
-
 ## Runtime
 
-Each launch starts one Pi RPC process with only this project's `extension.ts` enabled. That extension serves the Responses API directly on an OS-assigned loopback port. The Codex process receives a random per-launch token in a separate `x-codex-bridge-token` header, leaving its normal OpenAI authorization header intact. The bridge token is never forwarded to OpenAI. Ports and services are never shared between launches. The launcher stops its Pi process and removes its temporary catalogs when Codex exits.
+Each launch starts one Pi RPC process with only this project's `proxy/extension.ts` enabled. That extension serves the Responses API directly on an OS-assigned loopback port. The Codex process receives a random per-launch token in a separate `x-codex-bridge-token` header, leaving its normal OpenAI authorization header intact. The bridge token is never forwarded to OpenAI. Ports and services are never shared between launches. The launcher stops its Pi process and removes its temporary catalogs when Codex exits.
 
 Pi owns Anthropic authentication and token refresh. Claude requests use `ctx.modelRegistry.streamSimple()` with reasoning effort supplied directly. OpenAI requests and responses retain the native Responses protocol, including tool records and OpenAI reasoning state. Codex owns OpenAI authentication and refresh; the bridge does not read or write its credential store. There are no runtime npm dependencies in this project, no edits to installed packages, and no patch-package step.
 
-The launcher generates a Codex model catalog using Pi's model names, input modalities, reasoning support, and context limits. This avoids the model metadata fallback warning. `codex-instructions.md` preserves Codex's generic coding instructions, copied from OpenAI Codex tag `rust-v0.156.1`, `codex-rs/models-manager/prompt.md`. Its obsolete shell-based apply_patch example was replaced with the custom tool input format. See `LICENSE.codex` for the source license.
+The launcher generates a Codex model catalog using Pi's model names, input modalities, reasoning support, and context limits. This avoids the model metadata fallback warning. `proxy/codex-instructions.md` preserves Codex's generic coding instructions, copied from OpenAI Codex tag `rust-v0.156.1`, `codex-rs/models-manager/prompt.md`. Its obsolete shell-based apply_patch example was replaced with the custom tool input format. See `LICENSE.codex` for the source license.
 
 Thinking blocks and provider signatures are encrypted into Responses reasoning items so tool loops can continue after a restart. The encryption key is stored at `${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/reasoning.key` with mode 0600. Keep this key if you need to resume bridge sessions. Pi OAuth credentials remain in Pi's own auth store.
 
@@ -354,7 +328,7 @@ streaming starts. It does not repeat a response after streaming starts.
 This updates only the bridge, not Codex or Pi. If Git reports local changes or
 divergent history, resolve those before retrying; do not discard your changes.
 
-Validated with Codex 0.167.0, Pi 1.5.2, and Node 22.23.4. The Pi 0.87.1 to 1.5.2 upgrade did not require bridge changes.
+Validated with Codex 0.173.0, Pi 1.7.0, and Node 24.22.3. The Pi 0.87.1 to 1.5.2 upgrade did not require bridge changes.
 
 | Change | What to check |
 | --- | --- |
@@ -375,7 +349,7 @@ Run `npm test` for local protocol tests. Set `CODEX_PI_DEBUG=1` for provider com
 ## License
 
 The bridge code is licensed under MIT; see `LICENSE`.
-`codex-instructions.md` is derived from OpenAI Codex and retains its Apache-2.0
+`proxy/codex-instructions.md` is derived from OpenAI Codex and retains its Apache-2.0
 license; see `LICENSE.codex` and `NOTICE`. Its source and modification are
 described above. The package metadata identifies this combination as
 `MIT AND Apache-2.0`.

@@ -1,11 +1,10 @@
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createBridge, createCodec, catalog } from './bridge.mjs';
-import { mergeCatalogs } from './model-catalog.mjs';
+import { createBridge, createCodec } from './bridge.mjs';
 import { createUsage } from './usage.mjs';
 import { waitPolicy, parseDuration } from './limits.mjs';
 import { createBackend } from './backend.mjs';
-import { createWarnings } from './warnings.mjs';
+import { createWarnings } from '../warnings.mjs';
 
 const listen = (server: any) => new Promise<void>((resolve, reject) => {
   server.once('error', reject);
@@ -29,6 +28,7 @@ export default function (pi: any) {
     const usageReader = createUsage({ claudeToken: () => ctx.modelRegistry.getApiKeyForProvider('anthropic'),
       cacheFile: join(dirname(keyFile), 'claude-usage.json'), log, warn });
     bridge = createBridge({ registry: ctx.modelRegistry, token, codec: createCodec(readFileSync(keyFile)), usageReader, limitPolicy: waitPolicy(),
+      ledgerDir: join(dirname(keyFile), 'threads'), warn,
       openai: openaiCatalogFile ? { catalog: openaiCatalog } : undefined });
     await listen(bridge.server);
     let backendPort;
@@ -42,7 +42,7 @@ export default function (pi: any) {
     const address = bridge.server.address();
     const readyFile = process.env.CODEX_PI_READY_FILE!;
     writeFileSync(readyFile + '.tmp', JSON.stringify({ port: typeof address === 'object' && address?.port, backendPort,
-      catalog: mergeCatalogs(catalog(ctx.modelRegistry.getAvailable().filter((model: any) => model.provider === 'anthropic')), openaiCatalog) }), { mode: 0o600 });
+      catalog: bridge.models() }), { mode: 0o600 });
     renameSync(readyFile + '.tmp', readyFile);
   });
   pi.on('session_shutdown', async () => {
