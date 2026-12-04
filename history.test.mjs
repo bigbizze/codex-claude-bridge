@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { fromResponses, fromAnthropic, fromTranscript, restoreSource, toOpenAI, toAnthropic } from './history.mjs';
-import { createCodec } from './bridge.mjs';
+import { createCodec } from './proxy/bridge.mjs';
 
 const model = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages' };
 const codec = createCodec(randomBytes(32));

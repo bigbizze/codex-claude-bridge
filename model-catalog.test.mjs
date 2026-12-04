@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeCatalogs } from './model-catalog.mjs';
+import { mergeCatalogs } from './proxy/model-catalog.mjs';
 
 const catalog = slugs => ({ models: slugs.map((slug, priority) => ({ slug, priority, visibility: 'list' })) });
 

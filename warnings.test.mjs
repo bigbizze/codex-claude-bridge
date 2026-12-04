@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDiagnostics } from './warnings.mjs';
-import { createLimitWait } from './limits.mjs';
+import { createLimitWait } from './proxy/limits.mjs';
 
 test('limit waits announce the reset and retry without debug logging', async context => {
   context.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });

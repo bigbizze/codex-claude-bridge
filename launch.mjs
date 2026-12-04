@@ -8,6 +8,8 @@ import { createHandoff, parseSwitch } from './handoff.mjs';
 import { createLocalCertificates } from './certs.mjs';
 import { AppServer } from './app-server.mjs';
 import { createDiagnostics, readWarnings } from './warnings.mjs';
+import { shimLaunch } from './session/router.mjs';
+import { discoverGemini } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-5';
@@ -18,6 +20,7 @@ let codex;
 let closing;
 let handoffClient;
 let warningsFile;
+let closeShim;
 
 function child(command, args, options) {
   const process = spawn(command, args, options);
@@ -36,6 +39,7 @@ async function cleanup() {
   if (closing) return closing;
   closing = (async () => {
     if (handoffClient) await handoffClient.close();
+    if (closeShim) await closeShim();
     for (const entry of [...children].reverse()) {
       if (entry.process.exitCode !== null || entry.process.signalCode !== null) continue;
       entry.process.kill('SIGTERM');
@@ -50,7 +54,12 @@ async function cleanup() {
 function printWarnings(warnings) {
   if (warnings.length) console.error(`codex-claude-bridge warnings:\n${warnings.map(line => `  - ${line}`).join('\n')}`);
 }
-process.on('SIGTERM', () => { const warnings = readWarnings(warningsFile); cleanup().then(() => { printWarnings(warnings); process.exit(143); }); });
+for (const [signal, code] of [['SIGHUP', 129], ['SIGTERM', 143]]) {
+  process.on(signal, () => {
+    const warnings = readWarnings(warningsFile);
+    cleanup().then(() => { printWarnings(warnings); process.exit(code); });
+  });
+}
 process.on('SIGINT', () => { if (!codex) cleanup().then(() => process.exit(130)); });
 
 async function main() {
@@ -114,7 +123,7 @@ async function main() {
     catch (error) { console.error(`Claude limits will not show in /status: cannot create a local certificate (${error.code === 'ENOENT' ? 'openssl is not installed' : error.message}).`); }
   }
   if (certificates) Object.assign(env, { CODEX_PI_TLS_KEY: certificates.key, CODEX_PI_TLS_CERT: certificates.cert });
-  const pi = child('pi', ['--mode', 'rpc', '--no-session', '--no-extensions', '-e', join(here, 'extension.ts'),
+  const pi = child('pi', ['--mode', 'rpc', '--no-session', '--no-extensions', '-e', join(here, 'proxy', 'extension.ts'),
     '--no-skills', '--no-context-files', '--no-prompt-templates', '--no-themes', '--no-tools', '--model', model],
     { env, stdio: ['pipe', 'pipe', 'pipe'] });
   let errors = '';
@@ -168,7 +177,27 @@ async function main() {
     return await checkUsage(ready, token, config.slice(0, -2), env) ? 0 : 1;
   }
   const clientArgs = switching ? await handoff([...config.slice(0, -2), '-c', `model=${JSON.stringify(model)}`], env) : userArgs;
-  codex = child('codex', [...config, ...clientArgs], { env, stdio: 'inherit' });
+  const overrides = shimLaunch(clientArgs, !switching && process.env.CODEX_BRIDGE_GEMINI !== '0',
+    process.stdin.isTTY && process.stdout.isTTY, model);
+  let args = [...config, ...clientArgs];
+  const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
+  if (gemini?.families.length) {
+    const { listenShim } = await import('./session/shim.mjs');
+    const socket = join(runtimeDir, 'rpc.sock');
+    closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
+      { env, cwd: overrides.cwd, gemini, captureUrl: `http://127.0.0.1:${ready.port}` });
+    const client = [...overrides.client];
+    if (!clientArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
+      try {
+        const choice = JSON.parse(readFileSync(join(stateDir, 'gemini-default.json'), 'utf8'));
+        if (gemini.families.some(family => family.model === choice.model)) client[1] = choice.model;
+      } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    args = ['--remote', `unix://${socket}`, ...client];
+  } else if (overrides && process.env.CODEX_PI_DEBUG) {
+    console.error('agy acp initialization unavailable. Starting Codex directly.');
+  }
+  codex = child('codex', args, { env, stdio: 'inherit' });
   // If Pi fails during the session, terminate the client instead of leaving it retrying a dead port.
   pi.result.then(() => { if (!closing && codex.process.exitCode === null) codex.process.kill('SIGTERM'); });
   return codex.result;

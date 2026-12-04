@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
-import { createBridge, createCodec, catalog, translate } from './bridge.mjs';
+import { createBridge, createCodec, catalog, translate } from './proxy/bridge.mjs';
 
 const model = { id: 'claude-test', name: 'Test Claude', provider: 'anthropic', api: 'anthropic-messages', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 64000 };
 const modelId = 'anthropic/claude-test';

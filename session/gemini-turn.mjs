@@ -1,0 +1,140 @@
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { acpCheck } from '../adapters/agy/acp-check.mjs';
+import { assertResumable, exportConversation, importConversation } from '../adapters/agy/guard.mjs';
+import { applyUpdate, endTurn } from '../adapters/agy/events.mjs';
+import { captureHistory } from './capture.mjs';
+import { prepareSyncThread, readState, recoverSync, syncGeminiTurn, updateThreadState } from './sync.mjs';
+import { readLedger } from './ledger.mjs';
+import { syncKey } from '../adapters/codex/project.mjs';
+import { displayRecord } from './timeline.mjs';
+
+export async function recoverTerminal(ctx) {
+  await recoverSync(ctx);
+  const saved = readState(ctx.dir, ctx.threadId).terminal;
+  if (saved) await syncGeminiTurn(ctx, saved);
+}
+
+export function importableConversation(history, segments) {
+  // Backend A's tool definitions and developer instructions configure its
+  // own loop. Antigravity supplies both for its loop.
+  const entries = history.entries.filter(entry => entry.kind !== 'tool_definitions' &&
+    !(entry.kind === 'message' && ['developer','system'].includes(entry.role)));
+  const keys = history.source.value.map(item => {
+    try { return syncKey(item); } catch { return null; }
+  });
+  for (const { refusal } of segments.flatMap(segment => segment.display ?? [])) {
+    if (!refusal) continue;
+    const matches = [];
+    for (let i = 0; i <= keys.length - refusal.anchor.length; i++) {
+      if (refusal.anchor.every((key, n) => key === keys[i + n])) matches.push(i + refusal.anchor.length - 1);
+    }
+    if (!matches.length) continue;
+    if (matches.length > 1) throw new Error('Cannot locate the Gemini refusal unambiguously in active history');
+    const index = entries.findLastIndex(entry => entry.origin?.[0] === matches[0]);
+    if (index < 0) throw new Error('Gemini refusal anchor is unavailable');
+    entries.splice(index + 1, 0, { kind: 'message', role: 'assistant', content: refusal.content, refusal: { provider: 'google' } });
+  }
+  return { ...history, entries };
+}
+
+async function openSegment(ctx, backend, lastTurn, ask, signal) {
+  const state = readState(ctx.dir, ctx.threadId);
+  const segment = state.segments.findLast(entry => entry.agyConversationId);
+  const anchor = lastTurn?.id ?? null;
+  try {
+    if (segment && segment.afterCodexTurnId === anchor && segment.cwd === ctx.cwd &&
+      segment.ledgerRevision === (readLedger(ctx.dir, ctx.threadId).findLast(row => row.kind === 'item')?.chain ?? null)) {
+      await assertResumable(segment.agyConversationId, backend.facts);
+      const extra = await exportConversation(segment.agyConversationId, { ...backend.facts, fromStep: segment.syncedStepCount });
+      if (!extra.source.value.length) return { ...segment };
+    }
+    if (!lastTurn && !segment) return { importedStepCount: 0 };
+    if (!lastTurn) throw new Error('Codex has no native turn to sample for this segment');
+    const history = await captureHistory({ ...ctx, expectedTurnId: anchor });
+    signal.throwIfAborted();
+    const imported = await importConversation(importableConversation(history, state.segments), { ...backend.facts, cwd: ctx.cwd });
+    return { agyConversationId: imported.conversationId, importedStepCount: imported.importedStepCount };
+  } catch (error) {
+    signal.throwIfAborted();
+    const choice = await ask('history', error.message, ['Cancel', 'Start Gemini with no earlier history']);
+    if (choice !== 'Start Gemini with no earlier history') throw new Error('Gemini history import cancelled.');
+    return { importedStepCount: 0, startedEmpty: true };
+  }
+}
+
+export async function runGeminiTurn(ctx, backend, selection, initial, signal, emit, ask) {
+  let turn = initial, segment, lastTurn, error, stopReason, prompted = false;
+  const warnings = [];
+  function record(visible) {
+    return { agyConversationId: segment.agyConversationId, importedStepCount: segment.importedStepCount,
+      cwd: ctx.cwd, startedEmpty: segment.startedEmpty, afterCodexTurnId: lastTurn?.id ?? null, model: selection.model,
+      turnId: visible.id, turn: visible, warnings, refused: ['refusal','content_filter','refused'].includes(stopReason) };
+  }
+  function checkpoint() {
+    const interrupted = endTurn(turn, 'interrupted', undefined, Date.now()).turn;
+    updateThreadState(ctx.dir, ctx.threadId, { terminal: record(interrupted) });
+  }
+  function apply(result) {
+    turn = result.turn;
+    if (prompted && turn.status === 'inProgress' && result.events.length) checkpoint();
+    for (const event of result.events) emit(event.method, event.params);
+  }
+  try {
+    await recoverTerminal(ctx);
+    if (!turn.items[0].content.length || turn.items[0].content.some(part => part.type !== 'text')) throw new Error('Gemini accepts text prompts only.');
+    await prepareSyncThread(ctx);
+    const page = await ctx.call('thread/turns/list', { threadId: ctx.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
+    lastTurn = page.data[0];
+    if (lastTurn?.status === 'inProgress') throw new Error('Wait for the Codex turn to finish.');
+    const state = readState(ctx.dir, ctx.threadId);
+    if (!state.segments.length) {
+      warnings.push('Antigravity runs tools with its own permissions and sandbox settings.');
+      emit('warning', { message: warnings[0] });
+    }
+    segment = await openSegment(ctx, backend, lastTurn, ask, signal);
+    if (segment.startedEmpty) warnings.push('Started with no earlier history.');
+    signal.throwIfAborted();
+    await acpCheck(backend.facts, homedir(), ctx.cwd, async call => {
+      const cwd = ctx.cwd;
+      if (segment.agyConversationId) {
+        await assertResumable(segment.agyConversationId, backend.facts);
+        await call('session/load', { sessionId: segment.agyConversationId, cwd, mcpServers: [] });
+      } else segment.agyConversationId = (await call('session/new', { cwd, mcpServers: [] })).result.sessionId;
+      const sessionId = segment.agyConversationId;
+      await call('session/set_model', { sessionId, modelId: selection.acpModel });
+      signal.throwIfAborted();
+      prompted = true;
+      checkpoint();
+      const reply = await call('session/prompt', { sessionId, prompt: turn.items[0].content.map(({ text }) => ({ type: 'text', text })) }, {
+        signal, update: update => apply(applyUpdate(turn, update, randomUUID(), Date.now())),
+        permission: async request => {
+          const cancelled = { outcome: { outcome: 'cancelled' } };
+          if (ctx.approvalPolicy === 'never' || signal.aborted) return cancelled;
+          const deny = request.options.find(option => option.kind === 'reject_once');
+          const allow = request.options.find(option => option.kind === 'allow_once');
+          if (!deny || !allow) return cancelled;
+          const answer = await ask(request.toolCall.toolCallId, (request.toolCall.title || 'Antigravity tool permission') + '\n' +
+            JSON.stringify(request.toolCall.rawInput ?? {}), ['Deny once', 'Allow once']);
+          if (!answer || signal.aborted) return cancelled;
+          return { outcome: { outcome: 'selected', optionId: (answer === 'Allow once' ? allow : deny).optionId } };
+        },
+      });
+      stopReason = reply.result.stopReason;
+    }, false);
+  } catch (cause) { error = cause; }
+  apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
+  if (prompted) {
+    const saved = record(turn);
+    updateThreadState(ctx.dir, ctx.threadId, { terminal: saved });
+    try { await syncGeminiTurn(ctx, saved); }
+    catch (cause) { turn = { ...turn, status: 'failed', error: { message: 'Gemini history sync failed: ' + cause.message, codexErrorInfo: null, additionalDetails: null } }; }
+  } else {
+    const state = readState(ctx.dir, ctx.threadId);
+    if (!state.terminal && !state.segments.some(entry => entry.pendingSync)) {
+      updateThreadState(ctx.dir, ctx.threadId, { segments: [...state.segments, {
+        afterCodexTurnId: lastTurn?.id ?? null, display: [displayRecord(turn, selection.model, warnings)] }] });
+    }
+  }
+  return turn;
+}

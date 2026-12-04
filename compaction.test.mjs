@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { previousModelCompaction, selectedModelForTurn, createSelectedModelReader } from './compaction.mjs';
-import { createBridge, createCodec } from './bridge.mjs';
+import { previousModelCompaction, selectedModelForTurn, createSelectedModelReader } from './proxy/compaction.mjs';
+import { createBridge, createCodec } from './proxy/bridge.mjs';
 
 const threadId = '00000000-0000-0000-0000-000000000001';
 const turnId = '00000000-0000-0000-0000-000000000002';
