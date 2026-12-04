@@ -52,13 +52,17 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
     if (shared) {
+      const reviewer = params.approvalsReviewer ?? thread.settings.approvalsReviewer;
+      if (reviewer && reviewer !== 'user' && approvalPolicy !== 'never') {
+        throw new Error('Gemini cannot use automatic approval review');
+      }
       if (sandbox?.type !== 'dangerFullAccess' || params.permissions ||
           !['never', 'on-request'].includes(approvalPolicy)) {
         throw new Error('Gemini requires full filesystem access and a supported approval policy.');
       }
       shared.starting.add(threadId);
       try {
-        await prepareSyncThread({ path: thread.path, threadId, call }, threadName(params.input?.[0]?.text));
+        await prepareSyncThread({ path: thread.path, threadId, call }, threadName(turn.items[0].content.map(part => part.text).join(' ')));
         writer = await shared.openWriter(threadId);
         if (shared.closing) throw new Error('Shared service is shutting down');
       } finally {

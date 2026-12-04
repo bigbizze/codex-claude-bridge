@@ -79,6 +79,12 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   await client.call('thread/settings/update', { threadId, model, effort: 'low' });
   let terminal;
   if (shared) {
+    const fork = await client.call('thread/fork', { threadId });
+    await client.call('thread/settings/update', { threadId: fork.thread.id, model, effort: 'low' });
+    await assert.rejects(client.call('turn/start', {
+      threadId: fork.thread.id, approvalsReviewer: 'auto_review', approvalPolicy: 'on-request',
+      input: [{ type: 'text', text: 'Must stop before dispatch' }],
+    }), /cannot use automatic approval review/);
     const service = client;
     t.after(() => service.close());
     const socket = join(cwd, 'shared.sock');
@@ -97,6 +103,9 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
       }
       await assert.rejects(client.call('thread/compact/start', { threadId }), /active Gemini turn/);
       await assert.rejects(observer.call('thread/resume', { threadId, sandbox: 'read-only' }), /without overrides/);
+      await assert.rejects(observer.call('thread/resume', {
+        threadId: fork.thread.id, path: thread.path, sandbox: 'read-only',
+      }), /does not match/);
       const replay = on(observer.lines, 'line', { signal });
       try {
         await observer.call('thread/resume', { threadId });

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { changeHistory } from '../../session/ledger-events.mjs';
 import { displaySegments, pendingSegment, readState, syncInProgress } from '../../session/sync.mjs';
+import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
 import { pickerPage, timelineRequest } from './timeline.mjs';
 import { geminiRouting } from '../../session/gemini-router.mjs';
@@ -14,6 +15,25 @@ import { createWarnings } from '../../warnings.mjs';
 
 const historyWrites = new Set(['turn/start', 'turn/steer', 'review/start', 'thread/queue/start',
   'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items']);
+
+function userThread(params) {
+  return !params.ephemeral && !params.experimentalPredictionMode && (!params.threadSource || params.threadSource === 'user');
+}
+
+function launchParams(params, launch) {
+  if (!launch || !userThread(params)) return params;
+  const { approvalPolicy, approvalsReviewer } = launch.settings;
+  return { ...params, ...(launch.sandbox && { permissions: null, sandbox: launch.sandbox }),
+    ...(approvalPolicy && { approvalPolicy }), ...(approvalsReviewer && { approvalsReviewer }) };
+}
+
+function verifyPermissions(settings, result) {
+  if (settings && ((settings.approvalPolicy && settings.approvalPolicy !== result.approvalPolicy) ||
+      (settings.approvalsReviewer && settings.approvalsReviewer !== result.approvalsReviewer) ||
+      (settings.sandboxPolicy && settings.sandboxPolicy.type !== result.sandbox?.type))) {
+    throw new Error('Codex did not apply the requested permissions');
+  }
+}
 
 export function connectCodex(socket, command, args, options) {
   // The TUI owns the terminal, so backend log lines go to a file instead of drawing over it.
@@ -33,18 +53,17 @@ export function connectCodex(socket, command, args, options) {
   backend.on('error', error => { console.error(error.message); socket.terminate(); });
   backend.stdin.on('error', () => socket.terminate());
   backend.stdin.on('drain', () => socket.resume());
-  return routeCodex(socket, { ...options, writerGroup: backend.pid }, {
+  let stopping;
+  const routed = routeCodex(socket, { ...options, writerGroup: backend.pid }, {
     lines, exited, available: () => backend.exitCode === null && !backend.signalCode && !backend.stdin.destroyed,
     write: line => backend.stdin.write(line + '\n'),
     close() {
       lines.close();
       backend.stdin.end();
-      if (backend.kill()) {
-        const timer = setTimeout(() => backend.kill('SIGKILL'), 2000);
-        exited.then(() => clearTimeout(timer));
-      }
+      stopping = stopProcessGroup(backend.pid);
     },
   });
+  return routed.then(() => stopping);
 }
 
 export function routeCodex(socket, options, transport) {
@@ -78,9 +97,9 @@ export function routeCodex(socket, options, transport) {
   }
   function recover(threadId) {
     if (gemini?.isRunning(threadId)) throw new Error('Finish the active Gemini turn before recovering it');
-    gemini?.own(threadId);
     const path = paths.get(threadId);
     if (!path) throw new Error('Resume this Codex thread before recovering Gemini sync');
+    gemini?.own(threadId);
     return recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call, sharedServer: Boolean(options.shared), writerGroup: options.writerGroup });
   }
   const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message } });
@@ -95,10 +114,24 @@ export function routeCodex(socket, options, transport) {
   });
   async function dispatch(line, message) {
     if (socket.readyState !== socket.OPEN) return;
-    const { method, id, params } = message;
+    const { method, id } = message;
+    let params = message.params;
+    let openedId;
     let finishAttach;
     try {
       if (ledgerDir && method) {
+        if (options.shared && (method === 'thread/resume' || method === 'thread/fork')) {
+          if (!validId(params?.threadId) || params.history != null) {
+            throw new Error('The shared service requires a saved thread ID for resume and fork');
+          }
+          if (params.path) {
+            // Native Codex can choose the path over the ID. Keep the operation on the queued thread.
+            const { thread } = await call('thread/read', { threadId: params.threadId });
+            if (thread.path !== params.path) throw new Error('Rollout path does not match the requested thread');
+            const { path, ...byId } = params;
+            params = byId;
+          }
+        }
         if (options.shared && method === 'thread/settings/update' && gemini?.isRunning(params?.threadId)) {
           throw new Error('Finish or interrupt the active Gemini turn first');
         }
@@ -109,18 +142,12 @@ export function routeCodex(socket, options, transport) {
           const selection = method === 'thread/resume' && resumeModel && !params?.model ? { ...params, model: resumeModel } : params ?? {};
           const forwarded = gemini && selection.model?.startsWith('gemini/') ? { ...selection, model: null } : selection;
           const launch = options.launch;
-          const userThread = !forwarded.ephemeral && (!forwarded.threadSource || forwarded.threadSource === 'user');
-          const starting = method === 'thread/start' && userThread;
-          const settings = starting && launch && options.fullAccessDefault
-            ? { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...launch.settings }
-            : userThread && launch?.settings;
-          const active = method === 'thread/resume' && options.shared?.running.get(params?.threadId);
-          if (method === 'thread/resume' && options.shared?.running.size && !params?.threadId) {
-            throw new Error('Resume by thread ID while a Gemini turn is active');
-          }
+          const starting = method === 'thread/start' && userThread(forwarded);
+          const settings = userThread(forwarded) && launch?.settings;
+          const active = method === 'thread/resume' && options.shared?.running.get(params.threadId);
           if (active) {
             const readFields = ['threadId', 'excludeTurns', 'initialTurnsPage', 'historyMode', 'persistExtendedHistory'];
-            if ((settings?.sandboxPolicy && settings.sandboxPolicy.type !== active.sandbox?.type) ||
+            if (settings?.approvalsReviewer || (settings?.sandboxPolicy && settings.sandboxPolicy.type !== active.sandbox?.type) ||
                 (settings?.approvalPolicy && settings.approvalPolicy !== active.approvalPolicy) ||
                 Object.entries(selection).some(([key, value]) => value != null && !readFields.includes(key))) {
               throw new Error('Resume the active Gemini thread by ID without overrides');
@@ -128,21 +155,17 @@ export function routeCodex(socket, options, transport) {
           }
           const defaults = starting && options.fullAccessDefault
             ? { ...(!forwarded.permissions && !forwarded.sandbox && { sandbox: 'danger-full-access' }), ...(!forwarded.approvalPolicy && { approvalPolicy: 'never' }) } : {};
-          const base = await call(method, starting ? { ...forwarded, ...defaults,
-            ...(settings?.sandboxPolicy && { permissions: null, sandbox: launch.sandbox ?? 'danger-full-access' }),
-            ...(settings?.approvalPolicy && { approvalPolicy: settings.approvalPolicy }) } : forwarded);
-          if (!active && settings && (!base.thread.threadSource || base.thread.threadSource === 'user')) {
+          const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : forwarded);
+          openedId = base.thread.id;
+          if (!active && settings && userThread(base.thread)) {
             if (method === 'thread/resume' && Object.keys(settings).length) {
               const threadId = base.thread.id;
               await call('thread/settings/update', { threadId, ...settings });
               const updated = await call('thread/resume', { threadId, excludeTurns: true });
-              Object.assign(base, { approvalPolicy: updated.approvalPolicy, sandbox: updated.sandbox,
+              Object.assign(base, { approvalPolicy: updated.approvalPolicy, approvalsReviewer: updated.approvalsReviewer, sandbox: updated.sandbox,
                 activePermissionProfile: updated.activePermissionProfile });
             }
-            if ((settings.approvalPolicy && settings.approvalPolicy !== base.approvalPolicy) ||
-                (settings.sandboxPolicy && settings.sandboxPolicy.type !== base.sandbox?.type)) {
-              throw new Error('Codex did not apply the requested permissions');
-            }
+            verifyPermissions(settings, base);
           }
           const thread = base.thread;
           if (!options.shared && gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
@@ -174,17 +197,28 @@ export function routeCodex(socket, options, transport) {
           if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
           if (method === 'thread/fork' || method === 'thread/revert') {
             if (displaySegments(ledgerDir, params.threadId).length) throw new Error('Fork and revert are unavailable on a thread with Gemini turns');
-            const policy = method === 'thread/fork' && options.launch;
-            const forkParams = policy ? { ...params,
-              ...(policy.sandbox && { permissions: null, sandbox: policy.sandbox }),
-              ...(policy.settings.approvalPolicy && { approvalPolicy: policy.settings.approvalPolicy }) } : params;
-            send({ id, result: await changeHistory(ledgerDir, method, forkParams, call) }); return;
+            if (method === 'thread/revert') {
+              send({ id, result: await changeHistory(ledgerDir, method, params, call) }); return;
+            }
+            const forwarded = gemini && params.model?.startsWith('gemini/') ? { ...params, model: null } : params;
+            const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call);
+            if (socket.readyState !== socket.OPEN) return;
+            openedId = base.thread.id;
+            if (userThread(params)) verifyPermissions(options.launch?.settings, base);
+            paths.set(openedId, base.thread.path);
+            send({ id, result: gemini ? gemini.opened(method, params, base) : base }); return;
+          }
+          if (options.shared?.writers.has(params.threadId)) {
+            send({ id, result: await call(method, params) }); return;
           }
         }
       } else if (gemini && await gemini.handle(message)) return;
       if (!transport.write(line)) socket.pause();
     } catch (error) { fail(id, error); }
-    finally { finishAttach?.(false); }
+    finally {
+      finishAttach?.(false);
+      if (openedId) options.shared?.release(openedId);
+    }
   }
   socket.on('message', (data, binary) => {
     try {
@@ -201,7 +235,12 @@ export function routeCodex(socket, options, transport) {
       const previous = pending.get(key);
       const next = previous ? previous.then(() => dispatch(line, message)) : dispatch(line, message);
       pending.set(key, next);
-      next.finally(() => { if (pending.get(key) === next) pending.delete(key); });
+      next.finally(() => {
+        if (pending.get(key) === next) {
+          pending.delete(key);
+          options.shared?.release(key);
+        }
+      });
     } catch { disconnect(); }
   });
   void (async () => {

@@ -46,7 +46,7 @@ export function sharedGeminiRuntime(nativePath) {
   const running = new Map(), threads = new Map(), writers = new Map(), subscribers = new Map();
   const requests = new Map(), streams = new Map(), starting = new Set();
   function release(id) {
-    if (subscribers.get(id)?.size || running.has(id) || starting.has(id)) return;
+    if (pending.has(id) || subscribers.get(id)?.size || running.has(id) || starting.has(id)) return;
     writers.get(id)?.();
     writers.delete(id);
     threads.delete(id);

@@ -8,6 +8,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { launchPolicy } from './session/launch-policy.mjs';
+import { acquireWriter } from './session/writer.mjs';
+import { updateThreadState } from './session/sync.mjs';
+import { listenSharedService } from './session/shared-service.mjs';
 import { testClient, socketClient } from './test-support/codex-client.mjs';
 
 test('two clients share a loaded native thread when Gemini is disabled', {
@@ -37,7 +41,7 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   t.after(() => lease.close());
   await once(lease, 'open');
   const leased = once(lease, 'message');
-  lease.send(JSON.stringify({ sandbox: 'read-only', approval: 'on-request' }));
+  lease.send(JSON.stringify(launchPolicy(['-csandbox_mode="read-only"', '--config=approval_policy=on-request']).policy));
   const first = await socketClient(JSON.parse((await leased)[0]).socket);
   t.after(() => first.close());
   const second = await socketClient(socket, '/rpc');
@@ -53,7 +57,24 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   await first.call('thread/inject_items', { threadId: thread.id, items: [
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Shared service fixture' }] },
   ] });
-  restricted(await first.call('thread/fork', { threadId: thread.id, cwd: dir }));
+  restricted(await first.call('thread/fork', { threadId: thread.id, ephemeral: true, excludeTurns: true, experimentalPredictionMode: true }));
+  const fork = restricted(await first.call('thread/fork', { threadId: thread.id, cwd: dir }));
+  // Even with an empty model catalog, selection should reach the model check on the fork.
+  await assert.rejects(first.call('thread/settings/update', { threadId: fork.id, model: 'gemini/missing' }), /model is unavailable/);
+  await assert.rejects(second.call('thread/resume', { threadId: fork.id, path: thread.path, sandbox: 'danger-full-access' }), /does not match/);
+  restricted(await second.call('thread/resume', { threadId: fork.id, path: fork.path }));
+  const automatic = new WebSocket('ws+unix://' + socket + ':/launch');
+  t.after(() => automatic.close());
+  await once(automatic, 'open');
+  const address = once(automatic, 'message');
+  automatic.send(JSON.stringify(launchPolicy(['--approve-for-me']).policy));
+  const reviewer = await socketClient(JSON.parse((await address)[0]).socket);
+  t.after(() => reviewer.close());
+  await reviewer.initialize();
+  const reviewed = await reviewer.call('thread/start', { cwd: dir });
+  assert.equal(reviewed.approvalsReviewer, 'auto_review');
+  assert.equal(reviewed.sandbox.type, 'workspaceWrite');
+  assert.equal(reviewed.approvalPolicy, 'on-request');
   restricted(await second.call('thread/resume', { threadId: thread.id }));
   await first.call('thread/settings/update', { threadId: thread.id, model: 'openai/gpt-6.2-astra' });
   const read = () => second.call('thread/resume', { threadId: thread.id });
@@ -61,6 +82,14 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   await first.close();
   await second.call('thread/settings/update', { threadId: thread.id, model: 'anthropic/claude-opus-5-5' });
   assert.equal((await read()).model, 'anthropic/claude-opus-5-5');
+  const dirLedger = join(dir, 'state', 'codex-claude-bridge', 'threads');
+  // Neither open client is attached to this ID when recovery starts.
+  await reviewer.call('thread/name/set', { threadId: reviewed.thread.id, name: 'Recovery fixture' });
+  await reviewer.call('thread/unsubscribe', { threadId: reviewed.thread.id });
+  updateThreadState(dirLedger, reviewed.thread.id, { segments: [{ pendingSync: {} }] });
+  await assert.rejects(second.call('thread/resume', { threadId: reviewed.thread.id }));
+  const release = acquireWriter(dirLedger, reviewed.thread.id);
+  release();
 });
 
 test('a late subscriber can approve one command after the initiating client disconnects', {
@@ -117,4 +146,34 @@ test('a late subscriber can approve one command after the initiating client disc
   assert.equal((await resolved).params.requestId, pending.id);
   assert.equal((await completed).params.turn.status, 'completed');
   assert.equal(await readFile(join(dir, 'approved.txt'), 'utf8'), 'approved\n');
+});
+
+test('an invalid lease closes cleanly and service shutdown closes active leases', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-leases-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'app.sock');
+  const stop = await listenSharedService(path, join(dir, 'native.sock'));
+  const url = 'ws+unix://' + path + ':/launch';
+  const invalid = new WebSocket(url);
+  await once(invalid, 'open');
+  const rejected = once(invalid, 'close');
+  invalid.send('文'.repeat(100));
+  assert.equal((await rejected)[0], 1008);
+  const lease = new WebSocket(url);
+  await once(lease, 'open');
+  const granted = once(lease, 'message');
+  lease.send('{}');
+  const leasedPath = JSON.parse((await granted)[0]).socket;
+  assert.ok(Buffer.byteLength(leasedPath) <= Buffer.byteLength(join(dir, 'native.sock')));
+  const closed = once(lease, 'close');
+  await stop();
+  await closed;
+  await assert.rejects(once(new WebSocket(url), 'open'), /ENOENT|ECONNREFUSED/);
+});
+
+test('shared policy rejects unresolved profiles while stock commands retain their own configuration', () => {
+  assert.throws(() => launchPolicy(['-prestricted', 'resume']), /profile/);
+  assert.throws(() => launchPolicy(['--config', 'permissions.tool=true']), /shared service/);
+  assert.deepEqual(launchPolicy(['-p', 'restricted', 'exec']), { stock: true });
+  assert.deepEqual(launchPolicy(['--', '--approve-for-me']).policy, {});
 });

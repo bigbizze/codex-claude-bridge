@@ -7,13 +7,13 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { createLocalCertificates } from './certs.mjs';
 import { codexClient } from './adapters/codex/client.mjs';
 import { createDiagnostics, readWarnings } from './warnings.mjs';
+import { stopProcessGroup } from './session/process-group.mjs';
 import { stockCodex } from './session/stock.mjs';
 import { shimLaunch } from './session/router.mjs';
 import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-5';
-const stock = stockCodex();
 const userArgs = process.argv.slice(2);
 const children = [];
 let runtimeDir;
@@ -30,7 +30,7 @@ function child(command, args, options) {
   });
   // Avoid unhandled rejections if startup fails before the caller awaits result.
   result.catch(() => {});
-  const entry = { process, result };
+  const entry = { process, result, detached: options.detached };
   children.push(entry);
   return entry;
 }
@@ -40,6 +40,11 @@ async function cleanup() {
   closing = (async () => {
     if (closeShim) await closeShim();
     for (const entry of [...children].reverse()) {
+      if (entry.detached) {
+        await stopProcessGroup(entry.process.pid);
+        await entry.result.catch(() => {});
+        continue;
+      }
       if (entry.process.exitCode !== null || entry.process.signalCode !== null) continue;
       entry.process.kill('SIGTERM');
       const timer = setTimeout(() => entry.process.kill('SIGKILL'), 2000);
@@ -62,6 +67,7 @@ for (const [signal, code] of [['SIGHUP', 129], ['SIGTERM', 143]]) {
 process.on('SIGINT', () => { if (!codex) cleanup().then(() => process.exit(130)); });
 
 async function main() {
+  const stock = stockCodex();
   const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'codex-claude-bridge');
   if (userArgs.length === 1 && ['--version', '-V', '--help', '-h'].includes(userArgs[0])) {
     if (['--help', '-h'].includes(userArgs[0])) console.log('Bridge check: codex-claude --check');
