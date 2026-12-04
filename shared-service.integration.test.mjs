@@ -72,7 +72,7 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   await assert.rejects(first.call('thread/settings/update', { threadId: fork.id, model: 'gemini/missing' }), /model is unavailable/);
   await assert.rejects(second.call('thread/resume', { threadId: fork.id, path: thread.path, sandbox: 'danger-full-access' }), /does not match/);
   restricted(await second.call('thread/resume', { threadId: fork.id, path: fork.path }));
-  const reviewer = await launcher(['--approve-for-me']);
+  const reviewer = await launcher(['--approve-for-me', '-csandbox_mode=danger-full-access', '-capproval_policy=never']);
   const reviewed = await reviewer.call('thread/start', { cwd: dir });
   assert.equal(reviewed.approvalsReviewer, 'auto_review');
   assert.equal(reviewed.sandbox.type, 'workspaceWrite');
@@ -178,4 +178,22 @@ test('shared policy rejects unresolved profiles while stock commands retain thei
   assert.throws(() => launchPolicy(['--config', 'permissions.tool=true']), /shared service/);
   assert.deepEqual(launchPolicy(['-p', 'restricted', 'exec']), { stock: true });
   assert.deepEqual(launchPolicy(['--', '--approve-for-me']).policy, {});
+});
+
+test('dedicated permission flags take precedence over config in either argument order', () => {
+  const cases = [
+    [['-s', 'read-only'], ['-c', 'sandbox_mode=danger-full-access'], { sandbox: 'read-only' }],
+    [['-a', 'on-request'], ['--config=approval_policy=never'], { approval: 'on-request' }],
+    [['--approve-for-me'], ['-csandbox_mode=danger-full-access', '-capproval_policy=never'],
+      { sandbox: 'workspace-write', approval: 'on-request', reviewer: 'auto_review' }],
+    [['--yolo'], ['-s', 'read-only'], { sandbox: 'danger-full-access', approval: 'never' }],
+  ];
+  for (const [first, second, expected] of cases) {
+    assert.deepEqual(launchPolicy([...first, ...second]).policy, expected);
+    assert.deepEqual(launchPolicy([...second, ...first]).policy, expected);
+  }
+  for (const args of [['--approve-for-me', '-sread-only'], ['--approve-for-me', '-anever'],
+    ['--yolo', '--approve-for-me'], ['--yolo', '-aon-request'], ['-sread-only', '-sdanger-full-access']]) {
+    assert.throws(() => launchPolicy(args), /cannot be combined|Repeated/);
+  }
 });

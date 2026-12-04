@@ -6,7 +6,14 @@ const sandbox = { 'read-only': { type: 'readOnly', networkAccess: false },
   'danger-full-access': { type: 'dangerFullAccess' } };
 
 export function launchPolicy(args) {
-  const client = [], policy = {};
+  const client = [], config = {}, flags = {};
+  let seen = new Set();
+  let invalid;
+  function recordFlag(name, value) {
+    if (seen.has(name)) invalid = 'Repeated launch permission flag: ' + name;
+    seen.add(name);
+    flags[name] = value;
+  }
   let unsupported;
   let positional = false, resume = false, explicitCwd = false;
   for (let i = 0; i < args.length; i++) {
@@ -30,34 +37,48 @@ export function launchPolicy(args) {
       if (split <= 0) throw new Error('Expected key=value for ' + flag);
       const key = option.slice(0, split).trim().replace(/["']/g, '');
       const value = option.slice(split + 1).trim().replace(/^(["'])(.*)\1$/, '$2');
-      if (key === 'sandbox_mode') policy.sandbox = value;
-      else if (key === 'approval_policy') policy.approval = value;
+      if (key === 'sandbox_mode') config.sandbox = value;
+      else if (key === 'approval_policy') config.approval = value;
       else if (/^(approval|sandbox|permission|profile|default_permissions)/.test(key)) {
         unsupported = 'Apply ' + key + ' to the shared service or use --no-daemon';
       } else client.push(flag, option);
       continue;
     }
     if (arg === '--approve-for-me') {
-      Object.assign(policy, { sandbox: 'workspace-write', approval: 'on-request', reviewer: 'auto_review' });
+      recordFlag('autoReview', true);
       continue;
     }
     if (['--yolo', '--dangerously-bypass-approvals-and-sandbox'].includes(arg)) {
-      policy.sandbox = 'danger-full-access'; policy.approval = 'never'; delete policy.reviewer; continue;
+      recordFlag('bypass', true);
+      continue;
     }
     if (['-s','--sandbox','-a','--ask-for-approval'].includes(flag)) {
       const value = inline ?? args[++i];
-      if (flag === '-s' || flag === '--sandbox') policy.sandbox = value;
-      else policy.approval = value;
+      const name = flag === '-s' || flag === '--sandbox' ? 'sandbox' : 'approval';
+      recordFlag(name, value);
       if (!value) throw new Error('Missing value for ' + flag);
       continue;
     }
-    if (!positional && ['resume','fork','agents'].includes(arg)) resume = true;
+    if (!positional && ['resume','fork','agents'].includes(arg)) {
+      resume = true;
+      seen = new Set();
+    }
     if (flag === '-C' || flag === '--cd') explicitCwd = true;
     client.push(arg);
     if (valueFlags.has(flag) && equals < 0 && i + 1 < args.length) client.push(args[++i]);
     else if (!arg.startsWith('-')) positional = true;
   }
   if (unsupported) throw new Error(unsupported);
+  if (invalid) throw new Error(invalid);
+  const { autoReview, bypass, ...dedicated } = flags;
+  if (autoReview && (bypass || dedicated.sandbox || dedicated.approval)) {
+    throw new Error('--approve-for-me cannot be combined with another permission flag');
+  }
+  if (bypass && dedicated.approval) throw new Error('--yolo cannot be combined with an approval flag');
+  validatePolicy(dedicated);
+  const policy = { ...config, ...dedicated };
+  if (autoReview) Object.assign(policy, { sandbox: 'workspace-write', approval: 'on-request', reviewer: 'auto_review' });
+  if (bypass) Object.assign(policy, { sandbox: 'danger-full-access', approval: 'never' });
   validatePolicy(policy);
   if (!resume && !explicitCwd) client.unshift('-C', process.cwd());
   return { client, policy };
