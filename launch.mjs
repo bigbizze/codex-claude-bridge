@@ -164,13 +164,15 @@ async function main() {
   }
   if (userArgs[0] === '--serve') {
     const path = userArgs[1];
-    if (userArgs.length !== 2 || !path || !isAbsolute(path)) throw new Error('Usage: --serve /absolute/path/to/socket');
+    const fullAccessDefault = userArgs.length === 3 && userArgs[2] === '--yolo';
+    if ((!fullAccessDefault && userArgs.length !== 2) || !path || !isAbsolute(path)) throw new Error('Usage: --serve /absolute/path/to/socket [--yolo]');
     const gemini = process.env.CODEX_BRIDGE_GEMINI === '0' ? undefined : await discoverGemini().catch(error => {
       console.error('Gemini unavailable: ' + error.message);
     });
     if (gemini?.families?.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const nativePath = join(runtimeDir, 'native.sock');
-    const native = child(stock, ['--no-daemon', ...config, 'app-server', '--listen', 'unix://' + nativePath],
+    const defaults = fullAccessDefault ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="danger-full-access"'] : [];
+    const native = child(stock, ['--no-daemon', ...config, ...defaults, 'app-server', '--listen', 'unix://' + nativePath],
       { env, detached: true, stdio: ['ignore', 'ignore', 'inherit'] });
     const stopped = Promise.race([native.result, pi.result]).then(code => {
       throw new Error('Shared service backend exited with code ' + code);
@@ -181,7 +183,7 @@ async function main() {
       await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, 50))]);
     }
     const { listenSharedService } = await import('./session/shared-service.mjs');
-    closeShim = await listenSharedService(path, nativePath, { env, gemini: gemini ?? { families: [] }, writerGroup: native.process.pid, captureUrl: `http://127.0.0.1:${ready.port}` });
+    closeShim = await listenSharedService(path, nativePath, { env, fullAccessDefault, gemini: gemini ?? { families: [] }, writerGroup: native.process.pid, captureUrl: `http://127.0.0.1:${ready.port}` });
     console.error('Shared app-server listening on ' + path);
     return stopped;
   }

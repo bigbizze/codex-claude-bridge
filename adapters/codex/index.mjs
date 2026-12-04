@@ -106,13 +106,16 @@ export function routeCodex(socket, options, transport) {
           const selection = method === 'thread/resume' && resumeModel && !params?.model ? { ...params, model: resumeModel } : params ?? {};
           const forwarded = gemini && selection.model?.startsWith('gemini/') ? { ...selection, model: null } : selection;
           const launch = options.launch;
-          const settings = launch?.settings;
+          const personalDefault = method === 'thread/start' && options.fullAccessDefault && launch?.settings;
+          const settings = personalDefault ? { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...launch.settings } : launch?.settings;
           const userThread = !forwarded.ephemeral && (!forwarded.threadSource || forwarded.threadSource === 'user');
           const starting = method === 'thread/start' && settings && userThread;
-          const base = await call(method, starting ? { ...forwarded,
-            ...(launch.sandbox && { sandbox: launch.sandbox }), ...(settings.approvalPolicy && { approvalPolicy: settings.approvalPolicy }) } : forwarded);
+          const defaults = options.fullAccessDefault && method === 'thread/start' && userThread
+            ? { ...(!forwarded.permissions && !forwarded.sandbox && { sandbox: 'danger-full-access' }), ...(!forwarded.approvalPolicy && { approvalPolicy: 'never' }) } : {};
+          const base = await call(method, starting ? { ...forwarded, ...defaults,
+            ...(settings.sandboxPolicy && { permissions: null, sandbox: launch.sandbox ?? 'danger-full-access' }), ...(settings.approvalPolicy && { approvalPolicy: settings.approvalPolicy }) } : { ...forwarded, ...defaults });
           if (settings && userThread && (!base.thread.threadSource || base.thread.threadSource === 'user')) {
-            if (method === 'thread/resume') {
+            if (method === 'thread/resume' && Object.keys(settings).length) {
               const threadId = base.thread.id;
               await call('thread/settings/update', { threadId, ...settings });
               const updated = await call('thread/resume', { threadId, excludeTurns: true });

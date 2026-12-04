@@ -13,7 +13,7 @@ async function main() {
   let socket = process.env.CODEX_BRIDGE_SOCKET || join(process.env.XDG_RUNTIME_DIR || join(tmpdir(), 'codex-' + process.getuid()), 'codex-bridge', 'app.sock');
   let lease, child;
   try {
-    if (!launch.stock && Object.keys(launch.policy).length) {
+    if (!launch.stock) {
       lease = new WebSocket('ws+unix://' + socket + ':/launch', { handshakeTimeout: 5000 });
       await once(lease, 'open');
       const reply = Promise.race([once(lease, 'message'), once(lease, 'close').then(() => { throw new Error('Launch connection closed'); })]);

@@ -7,7 +7,7 @@ const sandbox = { 'read-only': { type: 'readOnly', networkAccess: false },
 
 export function launchPolicy(args) {
   const client = [], policy = {};
-  let positional = false;
+  let positional = false, resume = false, explicitCwd = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') { client.push(...args.slice(i)); break; }
@@ -25,11 +25,14 @@ export function launchPolicy(args) {
       if (!value) throw new Error('Missing value for ' + flag);
       continue;
     }
+    if (!positional && ['resume','fork','agents'].includes(arg)) resume = true;
+    if (flag === '-C' || flag === '--cd') explicitCwd = true;
     client.push(arg);
     if (valueFlags.has(flag) && equals < 0 && i + 1 < args.length) client.push(args[++i]);
     else if (!arg.startsWith('-')) positional = true;
   }
   validatePolicy(policy);
+  if (!resume && !explicitCwd) client.unshift('-C', process.cwd());
   return { client, policy };
 }
 
