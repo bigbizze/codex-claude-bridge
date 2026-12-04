@@ -197,7 +197,7 @@ async function main() {
   }
   const overrides = shimLaunch(userArgs, process.env.CODEX_BRIDGE_GEMINI !== '0',
     process.stdin.isTTY && process.stdout.isTTY, model);
-  let args = [...config, ...userArgs];
+  let args = [...(userArgs.some(arg => arg === '-m' || arg === '--model') ? config.slice(0, -2) : config), ...userArgs];
   const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
   if (gemini?.families?.length) {
     writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
