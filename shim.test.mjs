@@ -100,6 +100,10 @@ for (const unsubscribe of [false, true]) test(
   router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
   await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'hello' }] } });
   await started.promise;
+  const count = events.length;
+  await assert.rejects(router.handle({ id: 5, method: 'turn/start',
+    params: { threadId: id, model, input: [{ type: 'text', text: 'busy' }] } }), /already active/);
+  assert.equal(events.length, count);
   for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert']) {
     await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn/);
   }
@@ -158,8 +162,10 @@ test('resume validates saved models and honors an explicit native selection unde
     assert.equal(readState(dir, threadId).selection, null);
     await second.close();
     updateThreadState(dir, threadId, { selection: { model: 'gemini/removed' } });
-    assert.equal(first.opened('thread/resume', {}, base).model, base.model);
-    assert.equal(readState(dir, threadId).selection, null);
+    assert.equal(first.opened('thread/resume', {}, base).model, 'gemini/removed');
+    assert.equal(readState(dir, threadId).selection.model, 'gemini/removed');
+    await assert.rejects(first.handle({ id: 2, method: 'turn/start',
+      params: { threadId, input: [{ type: 'text', text: 'continue' }] } }), /unavailable/);
   } finally { await first.close(); await second.close(); }
 });
 

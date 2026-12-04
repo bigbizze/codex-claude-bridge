@@ -43,6 +43,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
   }
   function start(id, params, thread, model) {
     const threadId = params.threadId;
+    if (running.has(threadId)) throw new Error('A Gemini turn is already active');
+    const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
     const turn = beginTurn(randomUUID(), params.input, randomUUID(), Date.now());
     const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
     reply(id, { turn: { ...turn, items: [] } });
@@ -50,10 +52,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     const item = turn.items[0];
     emit('item/started', { item, startedAtMs: item.startedAtMs });
     emit('item/completed', { item, completedAtMs: item.completedAtMs });
-    if (running.has(threadId)) {
-      emit('turn/completed', { turn: endTurn(turn, 'failed', new Error('A Gemini turn is already active'), Date.now()).turn });
-      return;
-    }
     const controller = new AbortController();
     const active = { controller, id: turn.id };
     running.set(threadId, active);
@@ -61,7 +59,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
       let finished;
       try {
         own(threadId);
-        const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
         const ctx = { threadId, dir, ownerId, call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
           approvalPolicy: params.approvalPolicy ?? thread.settings.approvalPolicy, url, token };
         finished = await runGeminiTurn(ctx, backend, choice, turn, controller.signal, emit,
@@ -87,7 +84,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     const choice = isGemini(requested) ? selectModel(backend.families, requested, effortOf(params) ??
       (requested === saved?.model ? saved.effort : requested === preferred?.model ? preferred.effort : undefined))
       : available && !requested
-        ? selectModel(backend.families, persisted.model, persisted.effort) : null;
+        ? selectModel(backend.families, persisted.model, persisted.effort) : !requested ? saved : null;
     const threadSettings = { ...base, thread: undefined, sandboxPolicy: base.sandbox, effort: base.reasoningEffort,
       environments: null, summary: null, collaborationMode: base.collaborationMode ?? { mode: 'default', settings: { model: base.model, reasoning_effort: base.reasoningEffort, developer_instructions: null } },
       personality: null };
