@@ -7,12 +7,13 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { createLocalCertificates } from './certs.mjs';
 import { codexClient } from './adapters/codex/client.mjs';
 import { createDiagnostics, readWarnings } from './warnings.mjs';
+import { stockCodex } from './session/stock.mjs';
 import { shimLaunch } from './session/router.mjs';
 import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-5';
-const stock = process.env.CODEX_BRIDGE_STOCK_CODEX || 'codex';
+const stock = stockCodex();
 const userArgs = process.argv.slice(2);
 const children = [];
 let runtimeDir;
@@ -193,7 +194,7 @@ async function main() {
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
     closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
-      { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') });
+      { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') }, stock);
     const client = [...overrides.client];
     if (client[0] === '-m' && !userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
       try {

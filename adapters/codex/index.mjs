@@ -105,7 +105,26 @@ export function routeCodex(socket, options, transport) {
         if (method === 'thread/start' || method === 'thread/resume') {
           const selection = method === 'thread/resume' && resumeModel && !params?.model ? { ...params, model: resumeModel } : params ?? {};
           const forwarded = gemini && selection.model?.startsWith('gemini/') ? { ...selection, model: null } : selection;
-          const base = await call(method, forwarded);
+          const launch = options.launch;
+          const settings = launch?.settings;
+          const userThread = !forwarded.ephemeral && (!forwarded.threadSource || forwarded.threadSource === 'user');
+          const starting = method === 'thread/start' && settings && userThread;
+          const base = await call(method, starting ? { ...forwarded,
+            ...(launch.sandbox && { sandbox: launch.sandbox }), ...(settings.approvalPolicy && { approvalPolicy: settings.approvalPolicy }) } : forwarded);
+          if (settings && userThread && (!base.thread.threadSource || base.thread.threadSource === 'user')) {
+            if (method === 'thread/resume') {
+              const threadId = base.thread.id;
+              await call('thread/settings/update', { threadId, ...settings });
+              const updated = await call('thread/resume', { threadId, excludeTurns: true });
+              Object.assign(base, { approvalPolicy: updated.approvalPolicy, sandbox: updated.sandbox,
+                activePermissionProfile: updated.activePermissionProfile });
+            }
+            if ((settings.approvalPolicy && settings.approvalPolicy !== base.approvalPolicy) ||
+                (settings.sandboxPolicy && settings.sandboxPolicy.type !== base.sandbox?.type)) {
+              throw new Error('Codex did not apply the requested permissions');
+            }
+            launch.settings = undefined;
+          }
           const thread = base.thread;
           if (!options.shared && gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
           paths.set(thread.id, thread.path);

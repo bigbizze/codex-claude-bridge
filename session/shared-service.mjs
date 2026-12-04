@@ -1,7 +1,9 @@
 import { once } from 'node:events';
 import { chmod, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { validatePolicy } from './launch-policy.mjs';
+import { dirname, join } from 'node:path';
 import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
 
 import { sharedGeminiRuntime } from './control.mjs';
@@ -12,11 +14,34 @@ export async function listenSharedService(path, nativePath, options = {}) {
   if (directory.uid !== process.getuid() || (directory.mode & 0o077) !== 0) {
     throw new Error('The public socket needs a private directory owned by the current user.');
   }
-  const server = createServer((_request, response) => response.writeHead(404).end());
   const shared = sharedGeminiRuntime(nativePath);
-  const serviceOptions = { ...options, shared };
+  const close = await listen(path, nativePath, { ...options, shared }, true);
+  return async () => { await close(); await shared.close(); };
+}
+
+async function listen(path, nativePath, serviceOptions, allowLaunch) {
+  const server = createServer((_request, response) => response.writeHead(404).end());
+  const leases = new Set();
   const sockets = new WebSocketServer({ server });
-  sockets.on('connection', client => {
+  sockets.on('connection', (client, req) => {
+    if (allowLaunch && req.url === '/launch') {
+      const closed = once(client, 'close').catch(() => {});
+      client.once('message', data => {
+        const lease = (async () => {
+          const policy = JSON.parse(data.toString());
+          const settings = validatePolicy(policy);
+          const socket = join(dirname(nativePath), randomUUID() + '.sock');
+          const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { settings, sandbox: policy.sandbox } }, false);
+          try {
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket }));
+            await closed;
+          } finally { await stop(); }
+        })().catch(error => client.close(1008, error.message.slice(0, 90)));
+        leases.add(lease);
+        lease.finally(() => leases.delete(lease));
+      });
+      return;
+    }
     client.pause();
     const upstream = new WebSocket('ws+unix://' + nativePath + ':/');
     client.on('error', () => client.terminate());
@@ -40,7 +65,7 @@ export async function listenSharedService(path, nativePath, options = {}) {
   await once(server, 'listening');
   const close = async () => {
     for (const client of sockets.clients) client.terminate();
-    await shared.close();
+    await Promise.all(leases);
     sockets.close();
     await new Promise(resolve => server.close(resolve));
   };

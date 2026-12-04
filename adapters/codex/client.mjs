@@ -1,9 +1,10 @@
+import { stockCodex } from '../../session/stock.mjs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 // Short-lived stdio client for --check and integration fixtures.
 export function codexClient(args, { env = process.env, cwd = process.cwd() } = {}) {
-  const processHandle = spawn('codex', [...args, 'app-server', '--stdio'], { cwd, env, stdio: ['pipe','pipe','ignore'] });
+  const processHandle = spawn(stockCodex(), [...args, 'app-server', '--stdio'], { cwd, env, stdio: ['pipe','pipe','ignore'] });
   const lines = createInterface({ input: processHandle.stdout });
   const pending = new Map();
   let sequence = 0, failure;
