@@ -834,7 +834,7 @@ is built (Q7).
 | All requests and notifications of helper threads | Pass through. |
 | `model/list` | Clear the Antigravity provider filter so Codex can return the combined catalog. Forward other filters and pagination unchanged. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
-| `thread/settings/update` | 3.2. `model: null` keeps the held selection. |
+| `thread/settings/update` | 3.2. `model: null` keeps the held selection. The router orders settings changes and history writes per thread. Interrupts and permission answers can arrive while a request is waiting. |
 | `turn/start` | Route (3.2). Always return a turn. |
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |

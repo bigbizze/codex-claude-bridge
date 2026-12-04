@@ -112,7 +112,8 @@ successful schema check establishes technical compatibility. [Antigravity terms]
 
 Run `node adapters/agy/check.mjs` after an update. The guard checks the
 executable, schema, used protobuf fields and replay in a temporary home.
-The bridge creates a new database per import and resumes it by ID. If the
+The bridge creates a new database per import and resumes it by ID. It checks the
+stored tool calls and results even when agy omits a result from its ACP replay. If the
 saved schema differs, it refuses to resume. To verify the actual model input
 with a disposable conversation and one Gemini turn, run
 `node adapters/agy/check.mjs --live`. [Prompt for an agent handling an agy update](docs/update-agy.md)

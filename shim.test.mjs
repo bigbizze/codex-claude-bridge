@@ -146,15 +146,15 @@ test('resume validates saved models and honors an explicit native selection unde
   const base = { thread: { id: threadId }, model: 'openai/test' };
   const setup = { backend: { families }, dir, send() {}, async call() { return {}; } };
   const first = geminiRouting(setup);
-  const second = geminiRouting({ ...setup, explicitModel: base.model });
+  const second = geminiRouting(setup);
   try {
     first.opened('thread/start', { model, effort: 'max' }, base);
     assert.equal(selectModel(families, model, 'max').effort, 'high');
-    assert.throws(() => second.opened('thread/resume', {}, base), /Cannot own/);
+    assert.throws(() => second.opened('thread/resume', { model: base.model }, base), /Cannot own/);
     assert.equal(await second.handle({ id: 1, method: 'thread/settings/update', params: { threadId, model: base.model } }), false);
     assert.equal(readState(dir, threadId).selection.model, model);
     await first.close();
-    assert.equal(second.opened('thread/resume', {}, base).model, base.model);
+    assert.equal(second.opened('thread/resume', { model: base.model }, base).model, base.model);
     assert.equal(readState(dir, threadId).selection, null);
     await second.close();
     updateThreadState(dir, threadId, { selection: { model: 'gemini/removed' } });

@@ -31,12 +31,13 @@ export function connectCodex(socket, command, args, options) {
   const keyFile = options.env?.CODEX_PI_STATE_KEY_FILE;
   const ledgerDir = keyFile && join(dirname(keyFile), 'threads');
   const pending = new Map();
+  let resumeModel = options.explicitModel;
   const picker = new Set();
   const paths = new Map();
   const internal = new Map();
   const ownerId = randomUUID();
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
-  const gemini = ledgerDir && options.gemini && geminiRouting({ backend: options.gemini, dir: ledgerDir, ownerId, call, send, explicitModel: options.explicitModel,
+  const gemini = ledgerDir && options.gemini && geminiRouting({ backend: options.gemini, dir: ledgerDir, ownerId, call, send,
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN });
   function call(method, params) {
     if (backend.exitCode !== null || backend.signalCode || backend.stdin.destroyed) return Promise.reject(new Error('Codex writer disconnected'));
@@ -89,7 +90,8 @@ export function connectCodex(socket, command, args, options) {
         if (method === 'initialize' && gemini) line = JSON.stringify({ ...message, params: { ...params,
           capabilities: { ...params.capabilities, experimentalApi: true } } });
         if (method === 'thread/start' || method === 'thread/resume') {
-          const forwarded = gemini && params.model?.startsWith('gemini/') ? { ...params, model: null } : params;
+          const selection = method === 'thread/resume' && resumeModel && !params?.model ? { ...params, model: resumeModel } : params ?? {};
+          const forwarded = gemini && selection.model?.startsWith('gemini/') ? { ...selection, model: null } : selection;
           const base = await call(method, forwarded);
           const thread = base.thread;
           if (gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
@@ -97,7 +99,8 @@ export function connectCodex(socket, command, args, options) {
           if (pendingSegment(ledgerDir, thread.id) || readState(ledgerDir, thread.id).terminal) await recover(thread.id);
           const merged = method === 'thread/resume' && await timelineRequest(ledgerDir, method, { ...params, threadId: thread.id },
             (name, args) => name === method ? base : call(name, args), () => {});
-          const result = gemini ? gemini.opened(method, params, base) : base;
+          const result = gemini ? gemini.opened(method, selection, base) : base;
+          if (method === 'thread/resume') resumeModel = undefined;
           if (merged) {
             result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
             Object.assign(result, { turnsBackwardsCursor: merged.turnsBackwardsCursor, itemsBackwardsCursor: merged.itemsBackwardsCursor });

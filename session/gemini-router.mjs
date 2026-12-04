@@ -18,7 +18,7 @@ function settings(base, choice) {
       model: choice.model, reasoning_effort: choice.effort } } };
 }
 
-export function geminiRouting({ backend, dir, ownerId, call, send, url, token, explicitModel }) {
+export function geminiRouting({ backend, dir, ownerId, call, send, url, token }) {
   const threads = new Map(), running = new Map(), questions = new Map();
   const helpers = new Map();
   const writers = new Map();
@@ -81,7 +81,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, e
     const state = readState(dir, threadId);
     const saved = state.selection;
     const preferred = defaultChoice();
-    const requested = params.model ?? (method === 'thread/resume' ? explicitModel : null);
+    const requested = params.model;
     const persisted = saved ?? (method === 'thread/start' && !requested ? preferred : null);
     const available = persisted && backend.families.some(entry => entry.model === persisted.model);
     const choice = isGemini(requested) ? selectModel(backend.families, requested, effortOf(params) ??
