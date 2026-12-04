@@ -5,6 +5,7 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
   const backend = [];
   const client = [];
   let model = defaultModel;
+  let explicitModel;
   let cwd;
   let resume = false;
   for (let index = 0; index < args.length; index++) {
@@ -21,7 +22,7 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
     } else if (['-m', '--model', '-C', '--cd', '-s', '--sandbox', '-a', '--ask-for-approval'].includes(arg)) {
       const value = args[++index];
       if (!value) return;
-      if (['-m', '--model'].includes(arg)) model = value;
+      if (['-m', '--model'].includes(arg)) { model = value; explicitModel = value; }
       else if (['-C', '--cd'].includes(arg)) {
         cwd = resolve(value);
         client.push('-C', cwd);
@@ -36,5 +37,5 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
       (resume && ['--last', '--all'].includes(arg)) || (!arg.startsWith('-') && /\s/.test(arg))) client.push(arg);
     else return;
   }
-  return { backend: ['-c', `model=${JSON.stringify(model.startsWith('gemini/') ? defaultModel : model)}`, ...backend], client: ['-m', model, ...client], cwd };
+  return { backend: ['-c', `model=${JSON.stringify(model.startsWith('gemini/') ? defaultModel : model)}`, ...backend], client: resume && !explicitModel ? client : ['-m', model, ...client], cwd, explicitModel: resume ? explicitModel : undefined };
 }

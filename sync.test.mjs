@@ -30,8 +30,10 @@ test('project interrupted calls and keep Gemini reasoning, artifacts and refused
   assert.deepEqual(items[3].content, [{ type: 'output_text', text: 'other text' }]);
 });
 
-for (const partial of [true, false]) {
-  test(partial ? 'partial append blocks replay and keeps the journal' : 'fresh writer retries a missing append once', async t => {
+for (const mode of ['partial', 'absent', 'task_started', 'turn_aborted']) {
+  const partial = mode === 'partial';
+  const interrupted = mode === 'task_started' || mode === 'turn_aborted';
+  test(interrupted ? 'recovery stops at ' + mode : partial ? 'partial append blocks replay and keeps the journal' : 'fresh writer retries a missing append once', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'gemini-sync-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const threadId = randomUUID();
@@ -43,16 +45,17 @@ for (const partial of [true, false]) {
     toInjectItems(fixture).forEach(append);
     const ctx = { dir, path, threadId, ownerId: randomUUID(), call: async (_method, { items }) => {
       if (partial) append(items[0]);
+      if (interrupted) record({ type: 'event_msg', payload: { type: mode } });
       throw new Error('disconnected');
     } };
     const segment = turn();
     await assert.rejects(syncGeminiTurn(ctx, segment, () => fixture), /disconnected/);
     const retries = [];
     const call = async (_method, { items }) => { retries.push(items); items.forEach(append); };
-    await assert.rejects(recoverSync({ ...ctx, call }), partial ? /Partial/ : /Reconnect/);
+    await assert.rejects(recoverSync({ ...ctx, call }), interrupted ? /history changed/ : partial ? /Partial/ : /Reconnect/);
     const next = { ...ctx, ownerId: randomUUID(), call };
-    if (partial) {
-      await assert.rejects(recoverSync(next), /Partial/);
+    if (partial || interrupted) {
+      await assert.rejects(recoverSync(next), interrupted ? /history changed/ : /Partial/);
       assert.ok(pendingSegment(dir, threadId));
       assert.equal(retries.length, 0);
     } else {

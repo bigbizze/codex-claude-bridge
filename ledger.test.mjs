@@ -2,6 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fromResponses, toAnthropic, toOpenAI } from './history.mjs';
 import { itemKey, nextRecord, withOrigins } from './session/ledger.mjs';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { changeHistory } from './session/ledger-events.mjs';
+import { readLedger } from './session/ledger.mjs';
 import { trackedBody } from './session/response-stream.mjs';
 
 test('duplicate reply text after compaction keeps the surviving item’s origin', () => {
@@ -52,4 +58,15 @@ test('OpenAI streaming preserves split UTF-8 and captures a completed mixed item
   assert.equal(mapped[0].type, 'response.output_text.delta');
   assert.deepEqual(mapped[1].item.content.map(part => part.text), ['café', 'décliné']);
   assert.deepEqual(mapped[1].item, mapped[2].response.output[0]);
+});
+
+test('revert records all removed native turns when the boundary has no model output', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'revert-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const threadId = randomUUID(), beforeTurnId = randomUUID(), latest = randomUUID();
+  await changeHistory(dir, 'thread/revert', { threadId, beforeTurnId }, async (method, params) => {
+    if (method === 'thread/revert') return {thread:{id:threadId}};
+    return params.cursor ? {data:[{id:beforeTurnId}]} : {data:[{id:latest}], nextCursor:'older'};
+  });
+  assert.deepEqual(readLedger(dir, threadId), [{kind:'revert', turnIds:[latest, beforeTurnId]}]);
 });

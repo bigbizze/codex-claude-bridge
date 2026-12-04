@@ -90,7 +90,7 @@ function batchPresent(bytes, pending) {
   }
   for (const row of rows) {
     if (row.type === 'response_item') seen.push(syncKey(row.payload));
-    else if (row.type !== 'event_msg' || ['turn_started', 'thread_rolled_back'].includes(row.payload.type)) {
+    else if (row.type !== 'event_msg' || ['task_started', 'turn_started', 'turn_aborted', 'thread_rolled_back'].includes(row.payload.type)) {
       throw new Error('Codex history changed during Gemini sync');
     }
   }

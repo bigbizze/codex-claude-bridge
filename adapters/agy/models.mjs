@@ -22,7 +22,7 @@ export function selectModel(families, model, requested) {
   const family = families.find(entry => entry.model === model);
   if (!family) throw new Error('Gemini model is unavailable: ' + model);
   const allowed = order.filter(effort => family.ids[effort]);
-  const index = order.indexOf(requested ?? 'low');
+  const index = requested === 'max' ? order.length - 1 : order.indexOf(requested ?? 'low');
   const effort = allowed.findLast(value => order.indexOf(value) <= index) ?? allowed[0];
   return { model, effort, acpModel: family.ids[effort] };
 }

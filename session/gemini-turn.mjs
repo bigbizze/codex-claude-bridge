@@ -45,7 +45,7 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
   try {
     if (segment && segment.afterCodexTurnId === anchor && segment.cwd === ctx.cwd &&
       segment.ledgerRevision === (readLedger(ctx.dir, ctx.threadId).findLast(row => row.kind === 'item')?.chain ?? null)) {
-      await assertResumable(segment.agyConversationId, backend.facts);
+      await assertResumable(segment.agyConversationId, { ...backend.facts, signal });
       const extra = await exportConversation(segment.agyConversationId, { ...backend.facts, fromStep: segment.syncedStepCount });
       if (!extra.source.value.length) return { ...segment };
     }
@@ -53,7 +53,7 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
     if (!lastTurn) throw new Error('Codex has no native turn to sample for this segment');
     const history = await captureHistory({ ...ctx, expectedTurnId: anchor });
     signal.throwIfAborted();
-    const imported = await importConversation(importableConversation(history, state.segments), { ...backend.facts, cwd: ctx.cwd });
+    const imported = await importConversation(importableConversation(history, state.segments), { ...backend.facts, cwd: ctx.cwd, signal });
     return { agyConversationId: imported.conversationId, importedStepCount: imported.importedStepCount };
   } catch (error) {
     signal.throwIfAborted();
@@ -98,7 +98,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     await acpCheck(backend.facts, homedir(), ctx.cwd, async call => {
       const cwd = ctx.cwd;
       if (segment.agyConversationId) {
-        await assertResumable(segment.agyConversationId, backend.facts);
+        await assertResumable(segment.agyConversationId, { ...backend.facts, signal });
         await call('session/load', { sessionId: segment.agyConversationId, cwd, mcpServers: [] });
       } else segment.agyConversationId = (await call('session/new', { cwd, mcpServers: [] })).result.sessionId;
       const sessionId = segment.agyConversationId;
@@ -129,7 +129,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
         },
       });
       stopReason = reply.result.stopReason;
-    }, false);
+    }, false, signal);
   } catch (cause) { error = cause; }
   apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
   if (prompted) {
@@ -137,12 +137,6 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     updateThreadState(ctx.dir, ctx.threadId, { terminal: saved });
     try { await syncGeminiTurn(ctx, saved); }
     catch (cause) { turn = { ...turn, status: 'failed', error: { message: 'Gemini history sync failed: ' + cause.message, codexErrorInfo: null, additionalDetails: null } }; }
-  } else {
-    const state = readState(ctx.dir, ctx.threadId);
-    if (!state.terminal && !state.segments.some(entry => entry.pendingSync)) {
-      updateThreadState(ctx.dir, ctx.threadId, { segments: [...state.segments, {
-        afterCodexTurnId: lastTurn?.id ?? null, display: [displayRecord(turn, selection.model, warnings)] }] });
-    }
   }
   return turn;
 }

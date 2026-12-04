@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
-import { confirmHistoryChange, trackHistoryRequest } from '../../session/ledger-events.mjs';
+import { changeHistory } from '../../session/ledger-events.mjs';
 import { displaySegments, pendingSegment, readState, syncInProgress } from '../../session/sync.mjs';
 import { validId } from '../../session/ledger.mjs';
 import { pickerPage, timelineRequest } from './timeline.mjs';
@@ -30,14 +30,13 @@ export function connectCodex(socket, command, args, options) {
   finally { if (typeof log === 'number') closeSync(log); }
   const keyFile = options.env?.CODEX_PI_STATE_KEY_FILE;
   const ledgerDir = keyFile && join(dirname(keyFile), 'threads');
-  const historyRequests = new Map();
-  const opening = new Map();
+  const pending = new Map();
   const picker = new Set();
   const paths = new Map();
   const internal = new Map();
   const ownerId = randomUUID();
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
-  const gemini = ledgerDir && options.gemini && geminiRouting({ backend: options.gemini, dir: ledgerDir, ownerId, call, send,
+  const gemini = ledgerDir && options.gemini && geminiRouting({ backend: options.gemini, dir: ledgerDir, ownerId, call, send, explicitModel: options.explicitModel,
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN });
   function call(method, params) {
     if (backend.exitCode !== null || backend.signalCode || backend.stdin.destroyed) return Promise.reject(new Error('Codex writer disconnected'));
@@ -56,6 +55,7 @@ export function connectCodex(socket, command, args, options) {
     });
   }
   function recover(threadId) {
+    if (gemini?.isRunning(threadId)) throw new Error('Finish the active Gemini turn before recovering it');
     gemini?.own(threadId);
     const path = paths.get(threadId);
     if (!path) throw new Error('Resume this Codex thread before recovering Gemini sync');
@@ -80,54 +80,65 @@ export function connectCodex(socket, command, args, options) {
       exited.then(() => clearTimeout(timer));
     }
   });
-  socket.on('message', async (data, binary) => {
+  async function dispatch(line, message) {
+    if (socket.readyState !== socket.OPEN) return;
+    const { method, id, params } = message;
+    try {
+      if (ledgerDir && method) {
+        if (gemini && await gemini.handle(message)) return;
+        if (method === 'initialize' && gemini) line = JSON.stringify({ ...message, params: { ...params,
+          capabilities: { ...params.capabilities, experimentalApi: true } } });
+        if (method === 'thread/start' || method === 'thread/resume') {
+          const forwarded = gemini && params.model?.startsWith('gemini/') ? { ...params, model: null } : params;
+          const base = await call(method, forwarded);
+          const thread = base.thread;
+          if (gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
+          paths.set(thread.id, thread.path);
+          if (pendingSegment(ledgerDir, thread.id) || readState(ledgerDir, thread.id).terminal) await recover(thread.id);
+          const merged = method === 'thread/resume' && await timelineRequest(ledgerDir, method, { ...params, threadId: thread.id },
+            (name, args) => name === method ? base : call(name, args), () => {});
+          const result = gemini ? gemini.opened(method, params, base) : base;
+          if (merged) {
+            result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            Object.assign(result, { turnsBackwardsCursor: merged.turnsBackwardsCursor, itemsBackwardsCursor: merged.itemsBackwardsCursor });
+            if (merged.initialTurnsPage) result.initialTurnsPage = merged.initialTurnsPage;
+          }
+          send({ id, result }); return;
+        }
+        if (method === 'thread/list') picker.add(id);
+        const timeline = timelineRequest(ledgerDir, method, params, call);
+        if (timeline) { send({ id, result: await timeline }); return; }
+        if (historyWrites.has(method) && validId(params?.threadId)) {
+          const state = readState(ledgerDir, params.threadId);
+          if (state.selection || state.segments.length || state.terminal) gemini?.own(params.threadId);
+          if (gemini?.isRunning(params.threadId)) throw new Error('Finish or interrupt the active Gemini turn first');
+          if (syncInProgress(ledgerDir, params.threadId)) throw new Error('Gemini sync in progress for this thread');
+          if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
+          if (method === 'thread/fork' || method === 'thread/revert') {
+            if (displaySegments(ledgerDir, params.threadId).length) throw new Error('Fork and revert are unavailable on a thread with Gemini turns');
+            send({ id, result: await changeHistory(ledgerDir, method, params, call) }); return;
+          }
+        }
+      } else if (gemini && await gemini.handle(message)) return;
+      if (!backend.stdin.write(line + '\n')) socket.pause();
+    } catch (error) { fail(id, error); }
+  }
+  socket.on('message', (data, binary) => {
     try {
       if (binary) throw new Error('Expected text');
-      const text = data.toString();
-      if (/[\r\n]/.test(text)) JSON.parse(text);
-      let line = text.replace(/[\r\n]/g, ' ');
-      if (ledgerDir) {
-        const message = JSON.parse(line);
-        const { method, id, params } = message;
-        if (gemini) {
-          try {
-            if (await gemini.handle(message)) return;
-            if (method === 'initialize') line = JSON.stringify({ ...message, params: { ...params,
-              capabilities: { ...params.capabilities, experimentalApi: true } } });
-            if (['thread/start','thread/resume'].includes(method) && params.model?.startsWith('gemini/')) {
-              line = JSON.stringify({ ...message, params: { ...params, model: null } });
-            }
-          } catch (error) { fail(id, error); return; }
-        }
-        if (method === 'thread/resume' || method === 'thread/start') opening.set(id, { method, params });
-        if (method === 'thread/list') picker.add(id);
-        if (method !== 'thread/resume') {
-          try {
-            const response = timelineRequest(ledgerDir, method, params, call);
-            if (response) {
-              void response.then(result => send({ id, result }), error => fail(id, error));
-              return;
-            }
-          } catch (error) { fail(id, error); return; }
-        }
-        if (historyWrites.has(method) && validId(params?.threadId)) {
-          try {
-            if (['thread/fork','thread/revert'].includes(method) && displaySegments(ledgerDir, params.threadId).length) {
-              throw new Error('Fork and revert are unavailable on a thread with Gemini turns');
-            }
-            if (syncInProgress(ledgerDir, params.threadId)) throw new Error('Gemini sync in progress for this thread');
-            if (pendingSegment(ledgerDir, params.threadId) || readState(ledgerDir, params.threadId).terminal) {
-              void recover(params.threadId).then(() => {
-                trackHistoryRequest(historyRequests, line);
-                backend.stdin.write(line + '\n');
-              }, error => fail(id, error));
-              return;
-            }
-          } catch (error) { fail(id, error); return; }
-        }
-        trackHistoryRequest(historyRequests, line);
+      const line = data.toString().replace(/[\r\n]/g, ' ');
+      const message = JSON.parse(line);
+      const key = message.params?.threadId;
+      if (!ledgerDir || !key || !message.method || message.method === 'turn/interrupt') {
+        void dispatch(line, message);
+        return;
       }
-      if (!backend.stdin.write(line + '\n')) socket.pause();
+      // Order state changes on one thread without blocking replies, interrupts or other threads.
+      if (message.method === 'thread/unsubscribe') gemini?.beginUnsubscribe(key);
+      const previous = pending.get(key);
+      const next = previous ? previous.then(() => dispatch(line, message)) : dispatch(line, message);
+      pending.set(key, next);
+      next.finally(() => { if (pending.get(key) === next) pending.delete(key); });
     } catch { disconnect(); }
   });
   backend.stdin.on('drain', () => socket.resume());
@@ -149,27 +160,7 @@ export function connectCodex(socket, command, args, options) {
             void pickerPage(ledgerDir, message.result, call).then(result => send({ ...message, result }), error => fail(message.id, error));
             continue;
           }
-          const request = !message.method && opening.get(message.id);
-          if (request) opening.delete(message.id);
-          if (request && message.result?.thread) {
-            const thread = message.result.thread;
-            paths.set(thread.id, thread.path);
-            try {
-              const pending = validId(thread.id) && (pendingSegment(ledgerDir, thread.id) || readState(ledgerDir, thread.id).terminal);
-              if (pending || (request.method === 'thread/resume' && displaySegments(ledgerDir, thread.id).length)) {
-                void (async () => {
-                  if (pending) await recover(thread.id);
-                  const result = await timelineRequest(ledgerDir, request.method, { ...request.params, threadId: thread.id },
-                    (method, params) => method === 'thread/resume' ? message.result : call(method, params), () => {});
-                  const base = result ?? message.result;
-                  send({ ...message, result: gemini ? gemini.opened(request.method, request.params, base) : base });
-                })().catch(error => fail(message.id, error));
-                continue;
-              }
-              if (gemini) { send({ ...message, result: gemini.opened(request.method, request.params, message.result) }); continue; }
-            } catch (error) { fail(message.id, error); continue; }
-          }
-          confirmHistoryChange(ledgerDir, historyRequests, line);
+
         }
         await new Promise((resolve, reject) => socket.send(line, error => error ? reject(error) : resolve()));
       }
