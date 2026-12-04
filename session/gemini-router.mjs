@@ -81,16 +81,20 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     const state = readState(dir, threadId);
     const saved = state.selection;
     const preferred = defaultChoice();
-    const choice = isGemini(params.model) ? selectModel(backend.families, params.model, effortOf(params) ??
-      (params.model === saved?.model ? saved.effort : params.model === preferred?.model ? preferred.effort : undefined))
-      : saved ?? (method === 'thread/start' && !params.model ? preferred : null);
+    const requested = params.model;
+    const persisted = saved ?? (method === 'thread/start' && !requested ? preferred : null);
+    const available = persisted && backend.families.some(entry => entry.model === persisted.model);
+    const choice = isGemini(requested) ? selectModel(backend.families, requested, effortOf(params) ??
+      (requested === saved?.model ? saved.effort : requested === preferred?.model ? preferred.effort : undefined))
+      : available && !requested
+        ? selectModel(backend.families, persisted.model, persisted.effort) : null;
     const threadSettings = { ...base, thread: undefined, sandboxPolicy: base.sandbox, effort: base.reasoningEffort,
       environments: null, summary: null, collaborationMode: base.collaborationMode ?? { mode: 'default', settings: { model: base.model, reasoning_effort: base.reasoningEffort, developer_instructions: null } },
       personality: null };
+    if (choice || saved || state.segments.length || state.terminal) own(threadId);
+    if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
     threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
-    if (choice || state.segments.length || state.terminal) own(threadId);
     if (!choice) return base;
-    updateThreadState(dir, threadId, { selection: choice });
     return { ...base, model: choice.model, modelProvider: 'antigravity', reasoningEffort: choice.effort,
       thread: { ...base.thread, model: choice.model, modelProvider: 'antigravity' } };
   }
@@ -99,6 +103,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     const { id, method } = message;
     const params = message.params ?? {};
     if (answerQuestion(questions, message)) return true;
+    if (method === 'model/list' && params.modelProvider === 'antigravity') {
+      reply(id, await call(method, { ...params, modelProvider: null })); return true;
+    }
     if (method === 'config/batchWrite') {
       const edit = params.edits?.find(edit => edit.keyPath === 'model');
       if (isGemini(edit?.value)) {
@@ -121,18 +128,32 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     }
     if (!thread) return false;
     const active = running.get(params.threadId);
+    if (method === 'thread/unsubscribe') {
+      thread.unsubscribing = true;
+      try {
+        if (active) { active.controller.abort(); await active.done; }
+        const result = await call(method, params);
+        release(params.threadId); threads.delete(params.threadId); reply(id, result); return true;
+      } finally { thread.unsubscribing = false; }
+    }
+    if (method === 'thread/compact/start') {
+      let writer = active;
+      while (writer && !thread.unsubscribing) {
+        await writer.done;
+        writer = running.get(params.threadId);
+      }
+      if (thread.unsubscribing || threads.get(params.threadId) !== thread) {
+        throw new Error('Cannot compact an unsubscribed thread');
+      }
+    }
     if (active) {
       if (method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
-      if (method === 'thread/unsubscribe') { active.controller.abort(); await active.done; }
-      if (method === 'turn/steer' || method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
+      if (['thread/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start', 'thread/resume'].includes(method) ||
+          method === 'turn/steer' || method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
         throw new Error('Finish or interrupt the active Gemini turn first');
       }
     }
-    if (method === 'thread/unsubscribe') {
-      const result = await call(method, params);
-      release(params.threadId); threads.delete(params.threadId); reply(id, result); return true;
-    }
-    if (thread.choice && ['thread/compact/start','review/start'].includes(method)) throw new Error('Select a Codex or Claude model for this command');
+    if (thread.choice && method === 'review/start') throw new Error('Select a Codex or Claude model for this command');
     if (method === 'thread/settings/update') {
       const model = selected(params) ?? thread.choice?.model;
       if (isGemini(model)) {
@@ -146,11 +167,14 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
         return true;
       }
       if (thread.choice) {
-        const result = await call(method, params);
-        updateThreadState(dir, params.threadId, { selection: null });
+        own(params.threadId);
+        const previous = thread.choice;
         thread.choice = null;
-        reply(id, result); notify('thread/settings/updated', { threadId: params.threadId, threadSettings: thread.settings });
-        return true;
+        let result;
+        try { result = await call(method, params); }
+        catch (error) { thread.choice = previous; throw error; }
+        updateThreadState(dir, params.threadId, { selection: null });
+        reply(id, result); return true;
       }
     }
     if (method === 'turn/start' && isGemini(selected(params) ?? thread.choice?.model)) {
@@ -166,7 +190,14 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     }
     return message;
   }
-  return { handle, opened, notification, own, async close() {
+  function beginUnsubscribe(id) {
+    const thread = threads.get(id);
+    if (thread && running.has(id)) {
+      thread.unsubscribing = true;
+      running.get(id).controller.abort();
+    }
+  }
+  return { handle, opened, notification, own, beginUnsubscribe, isRunning: id => running.has(id), async close() {
     for (const { controller } of running.values()) controller.abort();
     await Promise.allSettled([...running.values()].map(turn => turn.done));
     for (const threadId of writers.keys()) release(threadId);

@@ -51,12 +51,24 @@ function rollout(path, threadId, allowMissing) {
   return bytes;
 }
 
-export async function prepareSyncThread(ctx) {
+export function threadName(text) {
+  const line = text?.replace(/\s+/g, ' ').trim();
+  if (!line) return 'Gemini';
+  if (line.length <= 60) return line;
+  const prefix = [];
+  for (const { segment } of new Intl.Segmenter().segment(line)) {
+    if (prefix.length === 60) return prefix.slice(0, 59).join('').trimEnd() + '…';
+    prefix.push(segment);
+  }
+  return line;
+}
+
+export async function prepareSyncThread(ctx, name = 'Gemini') {
   const bytes = rollout(ctx.path, ctx.threadId, true);
   if (bytes.length) return bytes;
   // A new Codex thread without a rollout cannot be resumed after a crash.
   // Naming it persists the empty thread without injecting a model message.
-  await ctx.call('thread/name/set', { threadId: ctx.threadId, name: 'Gemini' });
+  await ctx.call('thread/name/set', { threadId: ctx.threadId, name });
   return rollout(ctx.path, ctx.threadId);
 }
 
@@ -78,7 +90,7 @@ function batchPresent(bytes, pending) {
   }
   for (const row of rows) {
     if (row.type === 'response_item') seen.push(syncKey(row.payload));
-    else if (row.type !== 'event_msg' || ['turn_started', 'thread_rolled_back'].includes(row.payload.type)) {
+    else if (row.type !== 'event_msg' || ['task_started', 'turn_started', 'turn_aborted', 'thread_rolled_back'].includes(row.payload.type)) {
       throw new Error('Codex history changed during Gemini sync');
     }
   }

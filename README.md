@@ -79,37 +79,44 @@ advertised by your installation. Model availability for your account is
 checked by Antigravity when you send a prompt. The mixed-session route was
 tested with Codex 0.173.0 and agy 1.5.23 on Linux.
 
-To carry earlier Codex turns into a new Gemini conversation, enable store import:
+Earlier Codex turns are imported into a new Gemini conversation by default.
+To turn store import off:
 
 ```sh
-CODEX_BRIDGE_AGY_IMPORT=1 codex-claude
+CODEX_BRIDGE_AGY_IMPORT=0 codex-claude
 ```
 
-Without this setting you can start a fresh Gemini conversation. When earlier
+With import off you can start a fresh Gemini conversation. When earlier
 history cannot be imported, choose whether to start Gemini with no earlier
 history or cancel. The bridge keeps the original thread. Completed Gemini
 turns are saved in agy and added to Codex history so OpenAI and Claude can
 use them. Resume through the bridge to see the merged timeline. A new
-Gemini-first thread gets the name `Gemini` so Codex can save it before a turn.
+Gemini-first thread is named after its first prompt so Codex can save it before a turn.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool
-activity and permission requests. Press Esc to interrupt. Finish the active
+activity and permission requests. With `--yolo` or an approval policy of
+`never`, the bridge denies Gemini tool requests that require approval and shows
+a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
+directory. The launcher removes that directory on exit. Press Esc to interrupt. Finish the active
 turn before changing providers. Fork and revert are unavailable in mixed
-threads. Select OpenAI or Claude before using `/compact` or `/review`.
+threads. While Gemini is selected, `/compact` waits for an active Gemini turn to
+finish syncing. The thread’s backing Claude or OpenAI model then summarizes the
+history. Switch to Claude or OpenAI before using `/review`.
 
 Google expressly permits wrapping the unmodified runtime with a third-party
 UI over ACP. The bridge leaves Google credentials and live tool execution
 inside agy. The published terms do not expressly address creating a new
-private conversation database for history import. Import is opt-in. A
+private conversation database for history import. Import is on by default; set `CODEX_BRIDGE_AGY_IMPORT=0` to turn it off. A
 successful schema check establishes technical compatibility. [Antigravity terms](https://antigravity.google/terms/)
 
 Run `node adapters/agy/check.mjs` after an update. The guard checks the
 executable, schema, used protobuf fields and replay in a temporary home.
-The bridge creates a new database per import and resumes it by ID. If the
+The bridge creates a new database per import and resumes it by ID. It checks the
+stored tool calls and results even when agy omits a result from its ACP replay. If the
 saved schema differs, it refuses to resume. To verify the actual model input
 with a disposable conversation and one Gemini turn, run
-`CODEX_BRIDGE_AGY_IMPORT=1 node adapters/agy/check.mjs --live`. [Prompt for an agent handling an agy update](docs/update-agy.md)
+`node adapters/agy/check.mjs --live`. [Prompt for an agent handling an agy update](docs/update-agy.md)
 
 ## Switch providers
 
@@ -121,14 +128,12 @@ choices come from the installed Codex binary's bundled catalog. Upgrade Codex
 and restart the bridge to update that list.
 
 Picker names are the exact provider-prefixed slugs (`anthropic/claude-opus-5-5`,
-`openai/gpt-6-astra`). The order is latest Anthropic families (Fable, Opus,
-Sonnet, Haiku), latest OpenAI families (Astra, Sol, Terra, Luna), and latest
-available Gemini families (Carbon, Neon, Hydrogen first), then unrecognized models grouped by
-provider, then known older Anthropic models and older
-OpenAI models. New names in either catalog are retained automatically, with
-unrecognized names in provider priority order ahead of known older models.
-Anthropic families use descending versions; older OpenAI models
-retain their native catalog priority. Latest entries are selected from available
+`openai/gpt-6-astra`). The picker starts with the latest available release of each
+pinned family, in this order: Claude Fable, Claude Opus, GPT Astra, Gemini
+Carbon, Gemini Neon. Other current families follow, then unrecognized names,
+then older releases. Missing families are skipped. Older Claude releases are
+sorted by family and version; older OpenAI releases keep their catalog priority.
+Latest entries are selected from available
 models, not a fixed list of releases. Hidden models remain hidden. The bridge
 strips `openai/` for upstream requests; existing sessions using unprefixed OpenAI
 slugs still work.

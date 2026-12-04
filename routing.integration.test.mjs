@@ -57,7 +57,11 @@ test(`real Codex lists both providers and switches the same persisted thread wit
         if (authentication === 'chatgpt' && process.env.PI_ANTHROPIC_MODULE) {
           const { stream } = await import(pathToFileURL(process.env.PI_ANTHROPIC_MODULE));
           yield* partialRefusal(model, context, stream);
-        } else yield { type: 'error', error: { rawStopReason: 'refusal', content: [], errorMessage: 'Claude refusal fixture', usage } };
+        } else {
+          const partial = { content: [{ type: 'thinking', thinking: 'unfinished thought' }] };
+          yield { type: 'thinking_start', contentIndex: 0, partial };
+          yield { type: 'error', error: { rawStopReason: 'refusal', content: [], errorMessage: 'Claude refusal fixture', usage } };
+        }
         return;
       }
       yield { type: 'done', reason: 'stop', message: { role: 'assistant', content: [thinking, { type: 'text', text: 'Claude remembers BLUEBIRD-42.' }], usage } };

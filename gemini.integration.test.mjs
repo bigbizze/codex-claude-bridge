@@ -12,7 +12,7 @@ import { readState } from './session/sync.mjs';
 import { databasePath } from './adapters/agy/store.mjs';
 
 test('stock app-server client selects Gemini, gets a live turn and resumes its saved items', {
-  skip: process.env.CODEX_AGY_LIVE !== '1' || process.env.CODEX_BRIDGE_AGY_IMPORT !== '1', timeout: 180000,
+  skip: process.env.CODEX_AGY_LIVE !== '1' || process.env.CODEX_BRIDGE_AGY_IMPORT === '0', timeout: 180000,
 }, async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'bridge-gemini-live-'));
   const env = { ...process.env, CODEX_BRIDGE_GEMINI: '1', CODEX_HOME: cwd, OPENAI_API_KEY: 'local-fixture',

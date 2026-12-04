@@ -369,7 +369,7 @@ second time. The procedure:
    not export before it.
 2. Export steps starting at `syncedStepCount`, inclusive, and build the Responses items.
    An untouched Codex thread has no rollout and cannot be resumed after a crash.
-   For that case, `prepareSyncThread` asks Codex to name the thread `Gemini`,
+   For that case, `prepareSyncThread` asks Codex to name the thread after the first prompt,
    which creates its rollout. The live dispatcher calls this before the
    first ACP prompt. The sync also checks before it journals the append.
 3. Atomically save `pendingSync` in the private thread state file. It contains the step range,
@@ -500,9 +500,9 @@ Continuing after a resume:
   the synced Gemini turns.
 - `agy` manages its own context inside a Gemini segment. The shim does not
   trigger it.
-- While the selected model is `gemini/*`, the shim rejects `/compact`
-  (`thread/compact/start`) and `/review` (`review/start`) with a clear message.
-  They need a Backend A model.
+- While the selected model is `gemini/*`, `/compact` (`thread/compact/start`)
+  waits for the active Gemini turn to finish syncing, then runs on the thread's Backend A model, which is never `gemini/*`. The shim
+  rejects `/review` (`review/start`) with a clear message.
 
 **Reading the active Backend A history (Q11, answered).** An import needs the
 history that the model would get now: after compaction, after rollbacks, on
@@ -625,8 +625,8 @@ which process sees a tool call.
 - A third-party UI through ACP is permitted by the terms (checked 2026-12-03).
   The terms do not address a write of a new conversation file into the private
   `agy` store. A passed version guard proves technical compatibility only. So
-  the store import is a separate feature that the user turns on:
-  `CODEX_BRIDGE_AGY_IMPORT=1`. When it is off, a switch to Gemini uses the
+  the store import is a separate setting. It is on by default; the user turns
+  it off with `CODEX_BRIDGE_AGY_IMPORT=0`. When it is off, a switch to Gemini uses the
   "Import is not possible" path in 3.8. The README states this.
 
 ### 3.10 Origin ledger, origin boundaries and refusals
@@ -832,14 +832,15 @@ is built (Q7).
 | `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/goal/get`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
-| `model/list` | Forward unchanged. Codex paginates the sorted launcher catalog. |
+| `model/list` | Clear the Antigravity provider filter so Codex can return the combined catalog. Forward other filters and pagination unchanged. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
-| `thread/settings/update` | 3.2. `model: null` keeps the held selection. |
+| `thread/settings/update` | 3.2. `model: null` keeps the held selection. The router orders settings changes and history writes per thread. Interrupts and permission answers can arrive while a request is waiting. |
 | `turn/start` | Route (3.2). Always return a turn. |
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |
 | `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. Reject during a Gemini turn. |
-| `thread/compact/start`, `review/start` | Forward. Reject while the selection is `gemini/*`. |
+| `thread/compact/start` | Wait for any active Gemini turn to finish syncing, then forward. |
+| `review/start` | Forward. Reject while the selection is `gemini/*`. |
 | `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. |
 | `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments: reject in the first version, with a clear message. |
 | `thread/unsubscribe` | Forward. Close the `agy` session of the thread. |
@@ -847,8 +848,8 @@ is built (Q7).
 
 ## 4. agy import, export and version guard
 
-The store import is off by default. The user turns it on with
-`CODEX_BRIDGE_AGY_IMPORT=1` (3.9). Export and the checks of existing files do
+The store import is on by default. The user turns it off with
+`CODEX_BRIDGE_AGY_IMPORT=0` (3.9). Export and the checks of existing files do
 not need the setting, because they do not write into `~/.gemini`.
 
 ### 4.1 Import: canonical history to `agy`

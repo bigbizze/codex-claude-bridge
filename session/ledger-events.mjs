@@ -1,28 +1,30 @@
-import { activeRecords, appendRecord, copyLedger, readLedger } from './ledger.mjs';
+import { appendRecord, copyLedger } from './ledger.mjs';
 
-export function trackHistoryRequest(pending, line) {
-  if (!line.includes('thread/fork') && !line.includes('thread/revert')) return;
-  const { method, id, params } = JSON.parse(line);
-  if (method === 'thread/fork' || method === 'thread/revert') pending.set(id, { method, params });
-}
+export async function changeHistory(dir, method, params, call) {
+  if (method === 'thread/fork') {
+    const result = await call(method, params);
+    copyLedger(dir, result.thread.forkedFromId ?? params.threadId, result.thread.id);
+    return result;
+  }
 
-export function confirmHistoryChange(dir, pending, line) {
-  if (!pending.size) return;
-  const message = JSON.parse(line);
-  if (message.method) return;
-  const request = pending.get(message.id);
-  if (!request) return;
-  pending.delete(message.id);
-  const thread = message.result?.thread;
-  if (!thread) return;
-  try {
-    if (request.method === 'thread/fork') {
-      copyLedger(dir, thread.forkedFromId ?? request.params.threadId, thread.id);
-      return;
+  // A turn can have no model-authored items. Find the cut in Codex's timeline.
+  const removed = [];
+  let cursor = null;
+  const seen = new Set();
+  do {
+    const page = await call('thread/turns/list', { threadId: params.threadId, cursor,
+      limit: 100, sortDirection: 'desc', itemsView: 'notLoaded' });
+    for (const turn of page.data) {
+      removed.push(turn.id);
+      if (turn.id === params.beforeTurnId) {
+        const result = await call(method, params);
+        appendRecord(dir, params.threadId, { kind: 'revert', turnIds: removed });
+        return result;
+      }
     }
-    const records = activeRecords(readLedger(dir, thread.id));
-    const first = records.findIndex(record => record.turnId === request.params.beforeTurnId);
-    if (first >= 0) appendRecord(dir, thread.id, { kind: 'revert',
-      turnIds: [...new Set(records.slice(first).map(record => record.turnId))] });
-  } catch { console.error('Could not update origin history for ' + request.method); }
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error('Codex repeated a history cursor');
+    seen.add(cursor);
+  } while (cursor);
+  throw new Error('Revert boundary is missing from the Codex timeline');
 }

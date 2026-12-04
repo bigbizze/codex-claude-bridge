@@ -169,9 +169,9 @@ async function main() {
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
     closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
-      { env, cwd: overrides.cwd, gemini, captureUrl: `http://127.0.0.1:${ready.port}` });
+      { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') });
     const client = [...overrides.client];
-    if (!userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
+    if (client[0] === '-m' && !userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
       try {
         const choice = JSON.parse(readFileSync(join(stateDir, 'gemini-default.json'), 'utf8'));
         if (gemini.families.some(family => family.model === choice.model)) client[1] = choice.model;

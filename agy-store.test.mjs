@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import schema from './adapters/agy/schema.json' with { type: 'json' };
 import { databasePath, snapshot, readRows, writeConversation } from './adapters/agy/store.mjs';
 import { fromAgyRows } from './adapters/agy/export.mjs';
 import { planImport } from './adapters/agy/import.mjs';
+import { acpCheck } from './adapters/agy/acp-check.mjs';
 import { verifyInstallation } from './adapters/agy/guard.mjs';
 
 const history = entries => ({ version: 1, scope: 'request', entries });
@@ -69,3 +70,22 @@ test('installed agy replays imported fixtures and rejects a changed cached templ
     appendFileSync(facts.template, 'changed');
     await assert.rejects(verifyInstallation({ stateDir }), /Invalid Antigravity verification cache/);
   });
+
+test('interrupt stops a pending ACP setup request', { timeout: 4000 }, async t => {
+  const cwd = workspace(t);
+  const binary = join(cwd, 'fake-agy');
+  const source = `#!/usr/bin/env node
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {method, id} = JSON.parse(line);
+      if (method === 'initialize') console.log(JSON.stringify({id, result:{protocolVersion:1, agentCapabilities:{loadSession:true}}}));
+    });
+  `;
+  writeFileSync(binary, source, { mode: 0o700 });
+  const facts = { binary, binaryHash: createHash('sha256').update(source).digest('hex') };
+  const controller = new AbortController();
+  await assert.rejects(acpCheck(facts, cwd, cwd, call => {
+    const setup = call('session/new', {cwd, mcpServers:[]});
+    controller.abort(new Error('fixture interrupted'));
+    return setup;
+  }, false, controller.signal), /fixture interrupted/);
+});

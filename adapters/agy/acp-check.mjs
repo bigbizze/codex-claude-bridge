@@ -4,11 +4,13 @@ import { join } from 'node:path';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-export async function acpCheck(facts, home, cwd, operation, isolated) {
+export async function acpCheck(facts, home, cwd, operation, isolated, signal) {
+  signal?.throwIfAborted();
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(facts.binary)) hash.update(chunk);
+  for await (const chunk of createReadStream(facts.binary, { signal })) hash.update(chunk);
   if (hash.digest('hex') !== facts.binaryHash) throw new Error('Antigravity binary changed after verification');
   // HOME stays real so agy can read its login (the macOS keychain); --gemini-dir keeps its files in the temp home.
+  signal?.throwIfAborted();
   const env = isolated ? process.env : { ...process.env, HOME: home };
   const args = isolated ? ['acp', '--gemini-dir', join(home, '.gemini')] : ['acp'];
   const agent = spawn(facts.binary, args, { env, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -24,13 +26,19 @@ export async function acpCheck(facts, home, cwd, operation, isolated) {
     const timer = !live && setTimeout(() => { failure = new Error('Antigravity timeout: ' + method); agent.kill('SIGKILL'); },
       method === 'session/prompt' ? 90000 : 20000);
     let cancelTimer;
+    const callSignal = live?.signal ?? signal;
     function cancel() {
+      if (!live || agent.stdin.destroyed || agent.stdin.writableEnded) {
+        failure = callSignal.reason;
+        agent.kill('SIGKILL');
+        return;
+      }
       agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: params.sessionId } }) + '\n');
       cancelTimer = setTimeout(() => agent.kill('SIGKILL'), 15000);
     }
     try {
-      live?.signal.throwIfAborted();
-      live?.signal.addEventListener('abort', cancel, { once: true });
+      callSignal?.throwIfAborted();
+      callSignal?.addEventListener('abort', cancel, { once: true });
       agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       for (;;) {
         const next = await lines.next();
@@ -49,7 +57,7 @@ export async function acpCheck(facts, home, cwd, operation, isolated) {
           return { result: message.result, updates };
         }
       }
-    } finally { clearTimeout(timer); clearTimeout(cancelTimer); live?.signal.removeEventListener('abort', cancel); }
+    } finally { clearTimeout(timer); clearTimeout(cancelTimer); callSignal?.removeEventListener('abort', cancel); }
   }
   try {
     const { result } = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });

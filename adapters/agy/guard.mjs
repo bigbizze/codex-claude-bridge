@@ -65,7 +65,7 @@ export function replayEvents(updates) {
   return events;
 }
 
-async function checkReplay(facts, home, cwd, id, plan, isolated) {
+async function checkReplay(facts, home, cwd, id, plan, isolated, signal) {
   const rows = readRows(databasePath(home, id), id);
   if (rows.length !== plan.steps.length || rows.some((row, index) => {
     const step = plan.steps[index];
@@ -78,11 +78,22 @@ async function checkReplay(facts, home, cwd, id, plan, isolated) {
   await acpCheck(facts, home, cwd, async call => {
     const { updates } = await call('session/load', { sessionId: id, cwd, mcpServers: [] });
     const replay = replayEvents(updates);
-    const mismatch = expected.findIndex((event, index) => !isDeepStrictEqual(event, replay[index]));
+    const mismatch = expected.findIndex((event, index) => {
+      const actual = replay[index];
+      if (event.kind !== 'tool' || !actual || !Object.hasOwn(event, 'text')) return !isDeepStrictEqual(event, actual);
+      // ACP renders tool results for the UI. The stored payload above carries
+      // the complete result even for tool kinds without an ACP output renderer.
+      const { text, ...header } = event;
+      if (!Object.hasOwn(actual, 'text')) return !isDeepStrictEqual(header, actual);
+      if (event.name === 'run_command' && typeof actual.text === 'object') {
+        return !isDeepStrictEqual({ ...header, text: { output: text } }, actual);
+      }
+      return !isDeepStrictEqual(event, actual);
+    });
     if (mismatch >= 0 || replay.length !== expected.length) {
       throw new Error(`Antigravity replay differs at event ${mismatch < 0 ? expected.length : mismatch} (${replay.length}/${expected.length} events)`);
     }
-  }, isolated);
+  }, isolated, signal);
 }
 
 const message = (role, text) => ({ kind: 'message', role, content: [{ kind: 'text', text }] });
@@ -90,11 +101,16 @@ function fixtures() {
   const user = message('user', 'Read the fixture.');
   const call = { kind: 'tool_call', callId: 'bridge-fixture', name: 'read_file', arguments: { encoding: 'json', value: '{"Path":"fixture.txt"}' } };
   const result = { kind: 'tool_result', callId: call.callId, content: [{ kind: 'text', text: 'fixture result' }] };
-  return [[user, message('assistant', 'Fixture answer.')], [user, call, result], [user, call],
+  const tools = ['exec_command', 'apply_patch', 'run_command', 'read_file'].flatMap((name, index) => {
+    const callId = 'check-' + index;
+    return [{ ...call, name, callId }, { ...result, callId, content: [{ kind: 'text', text: name === 'read_file' ? '' : 'ok' }] }];
+  });
+  return [[user, ...tools], [user, message('assistant', 'Fixture answer.')], [user, call, result], [user, call],
     Array.from({ length: 128 }, (_, index) => message(index % 2 ? 'assistant' : 'user', 'Replay fixture ' + index))];
 }
 
 export async function verifyInstallation(options = {}) {
+  options.signal?.throwIfAborted();
   const facts = installation(options);
   if (existsSync(facts.cache)) return facts;
   const home = mkdtempSync(join(tmpdir(), 'agy-guard-'));
@@ -105,14 +121,14 @@ export async function verifyInstallation(options = {}) {
       const { result } = await call('session/new', { cwd: home, mcpServers: [] });
       const file = databasePath(home, result.sessionId);
       const deadline = Date.now() + 5000;
-      while (!existsSync(file) && Date.now() < deadline) await delay(50);
+      while (!existsSync(file) && Date.now() < deadline) await delay(50, undefined, { signal: options.signal });
       await snapshot(file, template);
       if (readRows(template, result.sessionId).length) throw new Error('Expected an empty Antigravity template');
-    }, true);
+    }, true, options.signal);
     for (const entries of fixtures()) {
       const plan = planImport({ version: 1, scope: 'request', entries });
       const { conversationId } = writeConversation(home, template, plan.steps);
-      await checkReplay(facts, home, home, conversationId, plan, true);
+      await checkReplay(facts, home, home, conversationId, plan, true, options.signal);
     }
     writeFileSync(join(pending, 'verified.json'), JSON.stringify({ key: facts.key, version: facts.version,
       templateHash: hash(readFileSync(template)) }), { mode: 0o600 });
@@ -126,13 +142,13 @@ export async function verifyInstallation(options = {}) {
 }
 
 export async function importConversation(history, options = {}) {
-  if (process.env.CODEX_BRIDGE_AGY_IMPORT !== '1') throw new Error('Antigravity import requires CODEX_BRIDGE_AGY_IMPORT=1');
+  if (process.env.CODEX_BRIDGE_AGY_IMPORT === '0') throw new Error('Antigravity import is off (CODEX_BRIDGE_AGY_IMPORT=0)');
   const plan = planImport(history);
   const facts = await verifyInstallation(options);
   const home = options.home ?? homedir();
   const imported = writeConversation(home, facts.template, plan.steps);
   try {
-    await checkReplay(facts, home, resolve(options.cwd ?? process.cwd()), imported.conversationId, plan, false);
+    await checkReplay(facts, home, resolve(options.cwd ?? process.cwd()), imported.conversationId, plan, false, options.signal);
     return imported;
   } catch (error) {
     const path = databasePath(home, imported.conversationId);
