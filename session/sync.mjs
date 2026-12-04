@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -116,19 +117,28 @@ function recordBatch(dir, threadId, pending) {
   }
 }
 
+function writerGroupExited(pending) {
+  if (pending.host !== hostname() || !Number.isSafeInteger(pending.writerGroup) || pending.writerGroup <= 1) return false;
+  try { process.kill(-pending.writerGroup, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
 // An app-server can finish a dispatched append after its client disconnects.
 async function finish(ctx, state, segment) {
   const { dir, threadId, path, ownerId, call } = ctx;
   const pending = segment.pendingSync;
   if (!validId(ownerId) || !pending.items.length || pending.items.length !== pending.keys.length ||
     pending.items.some((item,i) => syncKey(item) !== pending.keys[i])) throw new Error('Invalid Gemini sync journal');
+  // Establish that the previous writer exited before examining its final rollout.
+  const fenced = pending.ownerId && writerGroupExited(pending);
   const present = batchPresent(rollout(path, threadId), pending);
   if (!present) {
-    if (pending.ownerId && (ctx.sharedServer || pending.sharedServer)) {
+    if (pending.ownerId && !fenced && (ctx.sharedServer || pending.sharedServer)) {
       throw new Error('Gemini history append is unconfirmed. The previous app-server may still commit it.');
     }
     if (pending.ownerId === ownerId) throw new Error('Gemini sync acknowledgement missing. Reconnect before retrying.');
-    segment.pendingSync = { ...pending, ownerId, ...(ctx.sharedServer && { sharedServer: true }) };
+    segment.pendingSync = { ...pending, ownerId, sharedServer: ctx.sharedServer || undefined, writerGroup: ctx.writerGroup, host: hostname() };
     save(dir, threadId, state);
     await call('thread/inject_items', { threadId, items: pending.items });
     if (!batchPresent(rollout(path, threadId), pending)) throw new Error('Codex acknowledged Gemini sync without persisting its items');

@@ -165,13 +165,13 @@ async function main() {
   if (userArgs[0] === '--serve') {
     const path = userArgs[1];
     if (userArgs.length !== 2 || !path || !isAbsolute(path)) throw new Error('Usage: --serve /absolute/path/to/socket');
-    const gemini = process.env.CODEX_BRIDGE_GEMINI !== '0' && await discoverGemini().catch(error => {
+    const gemini = process.env.CODEX_BRIDGE_GEMINI === '0' ? undefined : await discoverGemini().catch(error => {
       console.error('Gemini unavailable: ' + error.message);
     });
-    if (gemini?.families.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
+    if (gemini?.families?.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const nativePath = join(runtimeDir, 'native.sock');
     const native = child(stock, ['--no-daemon', ...config, 'app-server', '--listen', 'unix://' + nativePath],
-      { env, stdio: ['ignore', 'ignore', 'inherit'] });
+      { env, detached: true, stdio: ['ignore', 'ignore', 'inherit'] });
     const stopped = Promise.race([native.result, pi.result]).then(code => {
       throw new Error('Shared service backend exited with code ' + code);
     });
@@ -181,7 +181,7 @@ async function main() {
       await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, 50))]);
     }
     const { listenSharedService } = await import('./session/shared-service.mjs');
-    closeShim = await listenSharedService(path, nativePath, { env, gemini, captureUrl: `http://127.0.0.1:${ready.port}` });
+    closeShim = await listenSharedService(path, nativePath, { env, gemini: gemini ?? { families: [] }, writerGroup: native.process.pid, captureUrl: `http://127.0.0.1:${ready.port}` });
     console.error('Shared app-server listening on ' + path);
     return stopped;
   }
@@ -189,7 +189,7 @@ async function main() {
     process.stdin.isTTY && process.stdout.isTTY, model);
   let args = [...config, ...userArgs];
   const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
-  if (gemini?.families.length) {
+  if (gemini?.families?.length) {
     writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');

@@ -87,7 +87,7 @@ test('the shim resumes a new thread after a disconnect before its very first inj
     t.after(() => client.close());
     await client.initialize();
     const { thread } = await client.call('thread/start', { cwd });
-    const ctx = { dir, path: thread.path, threadId: thread.id, ownerId: randomUUID(), call: (method, params) => {
+    const ctx = { dir, path: thread.path, threadId: thread.id, ownerId: randomUUID(), writerGroup: client.writerGroup, call: (method, params) => {
       if (method === 'thread/inject_items') throw new Error('disconnected');
       return client.call(method, params);
     } };

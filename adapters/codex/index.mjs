@@ -58,7 +58,7 @@ export function routeCodex(socket, options, transport) {
   const internal = new Map();
   const ownerId = randomUUID();
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
-  const gemini = ledgerDir && options.gemini && geminiRouting({ shared: options.shared, backend: options.gemini, dir: ledgerDir, ownerId, call, send,
+  const gemini = ledgerDir && options.gemini && geminiRouting({ shared: options.shared, writerGroup: options.writerGroup, backend: options.gemini, dir: ledgerDir, ownerId, call, send,
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN });
   function call(method, params) {
     if (!transport.available()) return Promise.reject(new Error('Codex writer disconnected'));
@@ -81,7 +81,7 @@ export function routeCodex(socket, options, transport) {
     gemini?.own(threadId);
     const path = paths.get(threadId);
     if (!path) throw new Error('Resume this Codex thread before recovering Gemini sync');
-    return recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call, sharedServer: Boolean(options.shared) });
+    return recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call, sharedServer: Boolean(options.shared), writerGroup: options.writerGroup });
   }
   const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message } });
   const disconnect = () => socket.terminate();

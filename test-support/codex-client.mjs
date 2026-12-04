@@ -13,7 +13,7 @@ export async function testClient(args, options) {
     const native = join(options.cwd, 'native.sock'), path = join(options.cwd, 'shared.sock');
     const command = options.env.CODEX_BRIDGE_STOCK_CODEX || 'codex';
     const daemon = spawn(command, [...args, 'app-server', '--listen', 'unix://' + native],
-      { ...options, stdio: 'ignore' });
+      { ...options, detached: true, stdio: 'ignore' });
     const exited = once(daemon, 'close');
     let close;
     async function shutdown() {
@@ -27,8 +27,8 @@ export async function testClient(args, options) {
         if (Date.now() >= deadline || daemon.exitCode !== null) throw new Error('Native fixture socket unavailable');
         await sleep(25);
       }
-      close = await listenSharedService(path, native, options);
-      return await socketClient(path, '/', shutdown);
+      close = await listenSharedService(path, native, { ...options, writerGroup: daemon.pid });
+      return { ...await socketClient(path, '/', shutdown), writerGroup: daemon.pid };
     } catch (error) { await shutdown(); throw error; }
   }
   if (options.env.CODEX_BRIDGE_GEMINI !== '1') return codexClient(args, options);

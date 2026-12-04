@@ -18,7 +18,7 @@ function settings(base, choice) {
       model: choice.model, reasoning_effort: choice.effort } } };
 }
 
-export function geminiRouting({ backend, dir, ownerId, call, send, url, token, shared }) {
+export function geminiRouting({ backend, dir, ownerId, call, send, url, token, shared, writerGroup }) {
   const threads = shared?.threads ?? new Map(), running = shared?.running ?? new Map();
   const questions = shared?.questions ?? new Map(), attached = new Set();
   const publish = shared?.publish ?? send;
@@ -72,7 +72,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       let finished;
       try {
         own(threadId);
-        const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), call: writer?.call ?? call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
+        const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
           approvalPolicy, bypass: Boolean(shared && approvalPolicy === 'never'), url, token };
         finished = await runGeminiTurn(ctx, backend, choice, turn, controller.signal, emit,
           (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args));
