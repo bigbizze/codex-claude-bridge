@@ -1,12 +1,14 @@
 # Provider-neutral bridge refactor
 
-**Status:** Proposed implementation brief, 2026-11-23.
+**Status:** Implemented in the model proxy. The original brief is retained below.
+
+**Scope:** This brief covers the model proxy only: providers that supply a model while Codex runs the agent loop and tools (OpenAI, Claude). Gemini through `agy` runs its own loop and uses a different design; see [architecture.md](architecture.md). The move of the proxy files in that document (section 7, step 8) follows this brief.
 
 Refactor the existing repository in place. A model provider should be addable by registering an adapter at startup. The shared routing and history code should work unchanged. Use the two existing routes as compatibility baselines and a synthetic third adapter as the acceptance test. Preserve the existing launcher, model slugs, authentication paths and on-disk sessions throughout the migration.
 
 ## What persists today
 
-Codex owns the thread and sends active Responses history on each request. The bridge imports that input into canonical entries, retaining the complete source, then projects it for the selected model. The canonical representation is rebuilt on the next request. A field lost while writing the response to Codex cannot be recovered by improving the importer. See [the history contract](../HISTORY.md) and [the response writer](../bridge.mjs).
+Codex owns the thread and sends active Responses history on each request. The bridge imports that input into canonical entries, retaining the complete source, then projects it for the selected model. The canonical representation is rebuilt on the next request. A field lost while writing the response to Codex cannot be recovered by improving the importer. See [the history contract](../HISTORY.md) and [the response writer](../proxy/bridge.mjs).
 
 Keep three operations distinct: projecting a live thread when the user switches models, restoring an exact source archive, and explicitly handing off to a new thread. Handoff deliberately turns historical tool calls into text so they cannot execute again. See [handoff.mjs](../handoff.mjs).
 

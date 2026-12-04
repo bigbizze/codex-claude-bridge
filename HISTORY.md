@@ -27,11 +27,17 @@ The JSON-serializable envelope contains:
 | --- | --- |
 | `version` | Schema version, currently `1`. |
 | `scope` | `request` for active, ordered model input. |
-| `source.format` | `responses` or `anthropic-messages`. |
+| `source.format` | `responses`, `anthropic-messages`, or `agy-steps`. |
 | `source.value` | Complete original input, including unknown fields. |
 | `entries` | Ordered canonical records consumed by the adapters. |
 
-Every entry has an `id`, a `kind`, and an `origin` path into `source.value`.
+For `agy-steps`, each source record holds the original step index, the
+decoded fields used by the adapter and the full protobuf payload in base64.
+Tool results retain their call IDs and any typed payload bytes. Unknown steps
+become Google artifacts. Export starts at `fromStep` (zero-based, inclusive).
+Pass the count returned by import to get only the steps agy added.
+
+Each imported entry has an `id`, a `kind`, and an `origin` path into `source.value`.
 Native IDs are retained in the source. Canonical IDs use the source format, kind,
 and native identity or a content hash; identical records get occurrence suffixes.
 Appending turns does not change existing IDs. IDs without a native identity are
@@ -39,7 +45,8 @@ not guaranteed to survive edits, reordering, or compaction.
 
 | Kind | Canonical fields |
 | --- | --- |
-| `message` | `role`, ordered `content` containing text, images, or opaque parts. |
+| `message` | `role`, ordered `content` containing text, images, OpenAI refusal parts, or opaque parts. |
+| `origin` | Provider, model and turn ID for model-written entries. Added during lookup. Each projection consumes these boundaries. |
 | `reasoning` | `summaries` and a provider-specific `state` with provider, model when known, encoding, and value. |
 | `tool_call` | `callId`, tool name, namespace, arguments encoded as JSON or raw text. |
 | `tool_result` | Matching `callId`, tool kind, content, and `isError`. |
@@ -128,6 +135,14 @@ and must be protected like its source transcript.
 
 ## Verification
 
+The live proxy records assistant message and tool-call keys in a private
+`threads/<thread-id>.ledger.jsonl` file under the bridge state directory.
+It stores original refusal parts separately under `threads/refusals/`.
+Codex receives readable text. On replay, the proxy looks up only items present
+in the active input. The originating provider gets the refusal. Another
+provider gets the ordinary parts of a mixed message. Prose alone never marks
+a refusal. A captured provider explanation stays in the private refusal file.
+
 Tests cover exact source recovery after JSON serialization, canonical-field
 authority, unknown data, multimodal content, signed/redacted reasoning, tool
 errors and identity, and repeated projections without canonical mutation. Real
@@ -138,3 +153,24 @@ Run `node --test history.test.mjs` for canonical tests. Run the full suite with
 `CODEX_ROUTING_INTEGRATION=1 CODEX_HANDOFF_INTEGRATION=1 node --test *.test.mjs`.
 On macOS, the older handoff integration fixture requires a canonical temporary
 path, for example `TMPDIR=/private/tmp`, to avoid a symlink-path comparison error.
+
+
+## Mixed sessions
+
+The proxy rebuilds the active canonical history from each Responses request.
+The thread ledger records model-written item origins. A marked refusal stays
+in its source history and is omitted on a switch to another provider. Ordinary
+text alongside an explicit refusal part still transfers. Text alone supplies
+no machine-readable refusal marker.
+
+Gemini reads the captured active conversation on import. Its completed turns
+enter the Codex rollout through the sync journal. The display record keeps
+stable IDs, times, terminal status and the tool output shown by the TUI.
+Large tool output is truncated in the display copy. The original agy steps
+remain in the conversation database.
+
+Registered model adapters can save an opaque continuation on a specific
+output item. The ledger holds its address. The encrypted bytes are stored
+under `threads/parts/`. On replay only the owning provider and model receive
+the value. The real-Codex integration test restarts Codex between providers
+and verifies both tool counters and the state on the second call.
