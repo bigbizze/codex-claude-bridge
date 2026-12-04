@@ -1148,7 +1148,7 @@ current OpenAI and Claude behavior unchanged. Each step must pass the tests in
    note and the import setting. Update `gemini-subscription-spike.md`: its "do
    not ship" decision is about the MCP relay prototype. Add the agent prompt
    for `agy` updates. Remove `gemini-tui/` and `spike/`.
-10. **Remove the switch commands:** `handoff.mjs`, its tests, `parseSwitch`,
+10. **Remove the switch commands (implemented):** `handoff.mjs`, its tests, `parseSwitch`,
     and the `switch-to-*` code and help text in `launch.mjs`.
 
 The live mixed-session test used real Codex and agy with a local Claude fixture.

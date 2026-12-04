@@ -150,9 +150,7 @@ Codex integration tests switch a persisted thread in both directions, resume it,
 and exercise API-key and ChatGPT authentication against local mock inference.
 
 Run `node --test history.test.mjs` for canonical tests. Run the full suite with
-`CODEX_ROUTING_INTEGRATION=1 CODEX_HANDOFF_INTEGRATION=1 node --test *.test.mjs`.
-On macOS, the older handoff integration fixture requires a canonical temporary
-path, for example `TMPDIR=/private/tmp`, to avoid a symlink-path comparison error.
+`CODEX_ROUTING_INTEGRATION=1 CODEX_AGY_INTEGRATION=1 npm test`.
 
 
 ## Mixed sessions

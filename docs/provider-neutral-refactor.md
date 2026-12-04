@@ -10,7 +10,7 @@ Refactor the existing repository in place. A model provider should be addable by
 
 Codex owns the thread and sends active Responses history on each request. The bridge imports that input into canonical entries, retaining the complete source, then projects it for the selected model. The canonical representation is rebuilt on the next request. A field lost while writing the response to Codex cannot be recovered by improving the importer. See [the history contract](../HISTORY.md) and [the response writer](../proxy/bridge.mjs).
 
-Keep three operations distinct: projecting a live thread when the user switches models, restoring an exact source archive, and explicitly handing off to a new thread. Handoff deliberately turns historical tool calls into text so they cannot execute again. See [handoff.mjs](../handoff.mjs).
+Keep three operations distinct: projecting a live thread when the user switches models, restoring an exact source archive, and explicitly handing off to a new thread. Handoff deliberately turns historical tool calls into text so they cannot execute again. The old handoff commands were removed after the migration.
 
 ## Ownership and data flow
 
@@ -44,7 +44,7 @@ These are starting examples. Also trace model discovery, effort mapping, stream 
 
 ## Migration and acceptance
 
-1. Capture current behavior with the [history](../history.test.mjs), [routing](../routing.integration.test.mjs), [handoff](../handoff.integration.test.mjs) and [compaction](../compaction.integration.test.mjs) suites. Record versions, flags and any skipped integrations.
+1. Capture current behavior with the [history](../history.test.mjs), [routing](../routing.integration.test.mjs) and [compaction](../compaction.integration.test.mjs) suites. Record versions, flags and any skipped integrations.
 2. Extract history replay through one working vertical slice. Check the emitted Responses items, what Codex persists and what each existing upstream receives after resume. Preserve source recovery and legacy decoding.
 3. Extract provider registration, model discovery, routing and retry policy in independently verifiable changes. Keep the native forwarding path's credential boundaries, status, permitted headers and streamed response behavior.
 4. Register a synthetic adapter through the normal composition point. Have it emit two harmless tool calls in one turn with distinct IDs and a known opaque value on just one call. Complete both, restart real Codex, resume the thread, switch to an existing adapter and switch back. Assert that the foreign adapter sees portable calls and results, the owner recovers the value on the correct call in order, and execution counts remain one per call. Mock upstream inference so this runs locally.

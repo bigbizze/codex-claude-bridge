@@ -4,9 +4,8 @@ import { mkdirSync, writeFileSync, readFileSync, chmodSync, mkdtempSync, rmSync,
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { createHandoff, parseSwitch } from './handoff.mjs';
 import { createLocalCertificates } from './certs.mjs';
-import { AppServer } from './app-server.mjs';
+import { codexClient } from './adapters/codex/client.mjs';
 import { createDiagnostics, readWarnings } from './warnings.mjs';
 import { shimLaunch } from './session/router.mjs';
 import { discoverGemini } from './adapters/agy/models.mjs';
@@ -18,7 +17,6 @@ const children = [];
 let runtimeDir;
 let codex;
 let closing;
-let handoffClient;
 let warningsFile;
 let closeShim;
 
@@ -38,7 +36,6 @@ function child(command, args, options) {
 async function cleanup() {
   if (closing) return closing;
   closing = (async () => {
-    if (handoffClient) await handoffClient.close();
     if (closeShim) await closeShim();
     for (const entry of [...children].reverse()) {
       if (entry.process.exitCode !== null || entry.process.signalCode !== null) continue;
@@ -63,22 +60,9 @@ for (const [signal, code] of [['SIGHUP', 129], ['SIGTERM', 143]]) {
 process.on('SIGINT', () => { if (!codex) cleanup().then(() => process.exit(130)); });
 
 async function main() {
-  const switching = parseSwitch(userArgs);
   const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'codex-claude-bridge');
-  const handoff = async (args, env) => {
-    const result = await createHandoff({ ...switching, stateDir, args, env, onClient: client => { handoffClient = client; } });
-    console.log(`Created ${result.destination} continuation: ${result.destinationId}`);
-    console.log(`Provider: ${result.provider}; model: ${result.model}; effort: ${result.reasoningEffort ?? 'default'}.`);
-    console.log(`Original session preserved. Handoff archive: ${result.archiveDir}`);
-    return ['--no-daemon', '-C', result.cwd, 'resume', result.destinationId];
-  };
-  if (switching?.destination === 'codex') {
-    const resumeArgs = await handoff([], process.env);
-    codex = child('codex', resumeArgs, { stdio: 'inherit' });
-    return codex.result;
-  }
   if (userArgs.length === 1 && ['--version', '-V', '--help', '-h'].includes(userArgs[0])) {
-    if (['--help', '-h'].includes(userArgs[0])) console.log('Bridge commands:\n  codex-claude --check\n  codex-claude switch-to-codex <session-id>\n  codex-claude switch-to-claude <session-id>\nSwitch commands preserve the source and open a new continuation using destination defaults.\n');
+    if (['--help', '-h'].includes(userArgs[0])) console.log('Bridge check: codex-claude --check');
     codex = child('codex', userArgs, { stdio: 'inherit' });
     return codex.result;
   }
@@ -176,10 +160,9 @@ async function main() {
     console.log(`Ready: ${model}; medium effort; context ${entry.context_window}; ${openaiCatalog.models.length} OpenAI models; authenticated loopback proxy.`);
     return await checkUsage(ready, token, config.slice(0, -2), env) ? 0 : 1;
   }
-  const clientArgs = switching ? await handoff([...config.slice(0, -2), '-c', `model=${JSON.stringify(model)}`], env) : userArgs;
-  const overrides = shimLaunch(clientArgs, !switching && process.env.CODEX_BRIDGE_GEMINI !== '0',
+  const overrides = shimLaunch(userArgs, process.env.CODEX_BRIDGE_GEMINI !== '0',
     process.stdin.isTTY && process.stdout.isTTY, model);
-  let args = [...config, ...clientArgs];
+  let args = [...config, ...userArgs];
   const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
   if (gemini?.families.length) {
     const { listenShim } = await import('./session/shim.mjs');
@@ -187,7 +170,7 @@ async function main() {
     closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
       { env, cwd: overrides.cwd, gemini, captureUrl: `http://127.0.0.1:${ready.port}` });
     const client = [...overrides.client];
-    if (!clientArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
+    if (!userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
       try {
         const choice = JSON.parse(readFileSync(join(stateDir, 'gemini-default.json'), 'utf8'));
         if (gemini.families.some(family => family.model === choice.model)) client[1] = choice.model;
@@ -217,7 +200,7 @@ async function checkUsage(ready, token, config, env) {
     : `Claude usage: unavailable.${limited}`);
   if (!ready.backendPort) console.log('/status proxy: off (CODEX_BRIDGE_STATUS=0 or no openssl).');
   else {
-    const client = new AppServer(config, { env });
+    const client = codexClient(config, { env });
     try {
       await client.initialize();
       const limits = await client.call('account/rateLimits/read');

@@ -1,11 +1,11 @@
 import { EventEmitter, once, on } from 'node:events';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { AppServer } from '../app-server.mjs';
+import { codexClient } from '../adapters/codex/client.mjs';
 import { listenShim } from '../session/shim.mjs';
 
 export async function testClient(args, options) {
-  if (options.env.CODEX_BRIDGE_GEMINI !== '1') return new AppServer(args, options);
+  if (options.env.CODEX_BRIDGE_GEMINI !== '1') return codexClient(args, options);
   const path = join(options.cwd, 'shim.sock');
   const close = await listenShim(path, [...args, 'app-server', '--stdio'], options);
   const socket = new WebSocket(`ws+unix://${path}:/rpc`);
