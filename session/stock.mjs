@@ -1,4 +1,4 @@
-import { accessSync, constants, realpathSync } from 'node:fs';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,7 +11,7 @@ export function stockCodex() {
     try {
       accessSync(candidate, constants.X_OK);
       const path = realpathSync(candidate);
-      if (path !== self) return path;
+      if (path !== self && statSync(path).isFile()) return path;
     } catch {}
   }
   throw new Error('Cannot find the stock Codex executable. Set CODEX_BRIDGE_STOCK_CODEX to its absolute path.');

@@ -1,7 +1,6 @@
 import { once } from 'node:events';
 import { chmod, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
 import { validatePolicy } from './launch-policy.mjs';
 import { dirname, join } from 'node:path';
 import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
@@ -22,6 +21,7 @@ export async function listenSharedService(path, nativePath, options = {}) {
 async function listen(path, nativePath, serviceOptions, allowLaunch) {
   const server = createServer((_request, response) => response.writeHead(404).end());
   const leases = new Set();
+  let nextLease = 0;
   const sockets = new WebSocketServer({ server });
   sockets.on('connection', (client, req) => {
     if (allowLaunch && req.url === '/launch') {
@@ -30,13 +30,13 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
         const lease = (async () => {
           const policy = JSON.parse(data.toString());
           const settings = validatePolicy(policy);
-          const socket = join(dirname(nativePath), randomUUID() + '.sock');
+          const socket = join(dirname(nativePath), 'l' + (++nextLease).toString(36));
           const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { settings, sandbox: policy.sandbox } }, false);
           try {
             if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket }));
             await closed;
           } finally { await stop(); }
-        })().catch(error => client.close(1008, error.message.slice(0, 90)));
+        })().catch(error => client.close(1008, Buffer.from(error.message).subarray(0, 120).toString('utf8')));
         leases.add(lease);
         lease.finally(() => leases.delete(lease));
       });
@@ -66,10 +66,10 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
   server.listen(path);
   await once(server, 'listening');
   const close = async () => {
-    for (const client of sockets.clients) client.terminate();
-    await Promise.all(leases);
     sockets.close();
-    await new Promise(resolve => server.close(resolve));
+    const closed = new Promise(resolve => server.close(resolve));
+    for (const client of sockets.clients) client.terminate();
+    await Promise.all([...leases, closed]);
   };
   try { await chmod(path, 0o600); }
   catch (error) { await close(); throw error; }

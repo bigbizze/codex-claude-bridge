@@ -1,25 +1,51 @@
 const stockCommands = new Set('exec e review login logout mcp plugin app-server remote-control completion update doctor sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help'.split(' '));
-const valueFlags = new Set(['-m', '--model', '-C', '--cd', '--image', '-i', '-c', '--config', '--enable', '--disable',
-  '--profile', '-p', '--add-dir', '--env', '--local-provider', '--remote-auth-token-env']);
+const valueFlags = new Set(['-m', '--model', '-C', '--cd', '--image', '-i', '--enable', '--disable',
+  '--add-dir', '--env', '--local-provider', '--remote-auth-token-env']);
 const sandbox = { 'read-only': { type: 'readOnly', networkAccess: false },
   'workspace-write': { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
   'danger-full-access': { type: 'dangerFullAccess' } };
 
 export function launchPolicy(args) {
   const client = [], policy = {};
+  let unsupported;
   let positional = false, resume = false, explicitCwd = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') { client.push(...args.slice(i)); break; }
     const equals = arg.indexOf('=');
-    const flag = equals > 0 ? arg.slice(0, equals) : arg;
+    const short = /^(-[caps])(.+)$/.exec(arg);
+    const flag = short ? short[1] : equals > 0 ? arg.slice(0, equals) : arg;
+    const inline = short ? short[2].replace(/^=/, '') : equals > 0 ? arg.slice(equals + 1) : undefined;
     if (['--version', '-V', '--help', '-h', '--remote', '--cloud', '--no-daemon'].includes(flag) ||
       !positional && stockCommands.has(arg)) return { stock: true };
+    if (flag === '--profile' || flag === '-p') {
+      unsupported = 'Apply config profiles to the shared service or use --no-daemon';
+      if (inline === undefined) i++;
+      continue;
+    }
+    if (flag === '-c' || flag === '--config') {
+      const option = inline ?? args[++i];
+      if (!option) throw new Error('Missing value for ' + flag);
+      const split = option.indexOf('=');
+      if (split <= 0) throw new Error('Expected key=value for ' + flag);
+      const key = option.slice(0, split).trim().replace(/["']/g, '');
+      const value = option.slice(split + 1).trim().replace(/^(["'])(.*)\1$/, '$2');
+      if (key === 'sandbox_mode') policy.sandbox = value;
+      else if (key === 'approval_policy') policy.approval = value;
+      else if (/^(approval|sandbox|permission|profile|default_permissions)/.test(key)) {
+        unsupported = 'Apply ' + key + ' to the shared service or use --no-daemon';
+      } else client.push(flag, option);
+      continue;
+    }
+    if (arg === '--approve-for-me') {
+      Object.assign(policy, { sandbox: 'workspace-write', approval: 'on-request', reviewer: 'auto_review' });
+      continue;
+    }
     if (['--yolo', '--dangerously-bypass-approvals-and-sandbox'].includes(arg)) {
-      policy.sandbox = 'danger-full-access'; policy.approval = 'never'; continue;
+      policy.sandbox = 'danger-full-access'; policy.approval = 'never'; delete policy.reviewer; continue;
     }
     if (['-s','--sandbox','-a','--ask-for-approval'].includes(flag)) {
-      const value = equals > 0 ? arg.slice(equals + 1) : args[++i];
+      const value = inline ?? args[++i];
       if (flag === '-s' || flag === '--sandbox') policy.sandbox = value;
       else policy.approval = value;
       if (!value) throw new Error('Missing value for ' + flag);
@@ -31,6 +57,7 @@ export function launchPolicy(args) {
     if (valueFlags.has(flag) && equals < 0 && i + 1 < args.length) client.push(args[++i]);
     else if (!arg.startsWith('-')) positional = true;
   }
+  if (unsupported) throw new Error(unsupported);
   validatePolicy(policy);
   if (!resume && !explicitCwd) client.unshift('-C', process.cwd());
   return { client, policy };
@@ -38,8 +65,9 @@ export function launchPolicy(args) {
 
 export function validatePolicy(policy) {
   if (!policy || typeof policy !== 'object' || Array.isArray(policy) ||
-      Object.keys(policy).some(k => !['sandbox','approval'].includes(k)) ||
+      Object.keys(policy).some(k => !['sandbox','approval','reviewer'].includes(k)) ||
       policy.sandbox !== undefined && !Object.hasOwn(sandbox, policy.sandbox) ||
+      policy.reviewer !== undefined && policy.reviewer !== 'auto_review' ||
       policy.approval !== undefined && !['on-request','never'].includes(policy.approval)) throw new Error('Invalid launch permission override');
-  return { ...(policy.sandbox && { sandboxPolicy: sandbox[policy.sandbox] }), ...(policy.approval && { approvalPolicy: policy.approval }) };
+  return { ...(policy.reviewer && { approvalsReviewer: policy.reviewer }), ...(policy.sandbox && { sandboxPolicy: sandbox[policy.sandbox] }), ...(policy.approval && { approvalPolicy: policy.approval }) };
 }

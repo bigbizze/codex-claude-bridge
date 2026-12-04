@@ -16,18 +16,27 @@ async function main() {
     if (!launch.stock) {
       lease = new WebSocket('ws+unix://' + socket + ':/launch', { handshakeTimeout: 5000 });
       await once(lease, 'open');
-      const reply = Promise.race([once(lease, 'message'), once(lease, 'close').then(() => { throw new Error('Launch connection closed'); })]);
+      const options = { signal: AbortSignal.timeout(5000) };
+      const reply = Promise.race([once(lease, 'message', options), once(lease, 'close', options).then(([code, reason]) => {
+        throw new Error(reason.toString() || 'Launch connection closed (' + code + ')');
+      })]);
       lease.send(JSON.stringify(launch.policy));
-      const [data] = await reply;
+      const [data] = await reply.catch(error => {
+        if (options.signal.aborted) throw new Error('Timed out waiting for the bridge launch socket');
+        throw error;
+      });
       socket = JSON.parse(data).socket;
     }
     child = spawn(stock, launch.stock ? args : ['--remote', 'unix://' + socket, ...launch.client], { stdio: 'inherit' });
     const terminate = () => child.kill('SIGTERM');
+    // The terminal delivers SIGINT to the foreground child as well.
+    const keepLease = () => {};
+    process.on('SIGINT', keepLease);
     process.once('SIGTERM', terminate);
     try {
       const [code, signal] = await once(child, 'exit');
       return code ?? (signal === 'SIGINT' ? 130 : 143);
-    } finally { process.off('SIGTERM', terminate); }
+    } finally { process.off('SIGINT', keepLease); process.off('SIGTERM', terminate); }
   } finally { lease?.close(); }
 }
 try { process.exitCode = await main(); }
