@@ -162,7 +162,9 @@ test('resume validates saved models and honors an explicit native selection unde
     assert.equal(readState(dir, threadId).selection, null);
     await second.close();
     updateThreadState(dir, threadId, { selection: { model: 'gemini/removed' } });
-    assert.equal(first.opened('thread/resume', {}, base).model, 'gemini/removed');
+    const resumed = first.opened('thread/resume', {}, base);
+    assert.equal(resumed.model, 'gemini/removed');
+    assert.equal(resumed.collaborationMode.settings.model, resumed.model);
     assert.equal(readState(dir, threadId).selection.model, 'gemini/removed');
     await assert.rejects(first.handle({ id: 2, method: 'turn/start',
       params: { threadId, input: [{ type: 'text', text: 'continue' }] } }), /unavailable/);

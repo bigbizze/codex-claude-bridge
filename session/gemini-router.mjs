@@ -108,6 +108,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
     if (!choice) return base;
     return { ...base, model: choice.model, modelProvider: 'antigravity', reasoningEffort: choice.effort,
+      collaborationMode: settings(threadSettings, choice).collaborationMode,
       thread: { ...base.thread, model: choice.model, modelProvider: 'antigravity' } };
   }
   // Return true only when this connection owns the reply.
