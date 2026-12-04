@@ -128,9 +128,21 @@ function responseContent(parts, role) {
   });
 }
 
+// Gemini replies reach Claude and OpenAI models as plain assistant text. Without
+// a label they read them as their own words, so "I am Gemini" becomes a mistake
+// to correct, for example in a compaction summary.
+function labelForeignReplies(entries) {
+  let origin;
+  return entries.map(entry => {
+    if (entry.kind === 'origin') origin = entry;
+    if (origin?.provider !== 'google' || entry.kind !== 'message' || entry.role !== 'assistant') return entry;
+    return { ...entry, content: [{ kind: 'text', text: `[Reply written by ${origin.model || 'a Gemini model'}, a different model in this thread:]` }, ...entry.content] };
+  });
+}
+
 export function toOpenAI(canonical) {
   assertRequest(canonical);
-  return canonical.entries.flatMap(entry => {
+  return labelForeignReplies(canonical.entries).flatMap(entry => {
     if (entry.kind === 'origin' || (entry.refusal && entry.refusal.provider !== 'openai')) return [];
     const native = canonical.source.format === 'responses' ? original(canonical, entry) : null;
     if (entry.kind === 'goal_objective') return [{ ...clone(native), output: typeof native?.output === 'string' && entry.content.every(part => part.kind === 'text')
@@ -208,7 +220,7 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
     if (messages.at(-1)?.role !== 'assistant') messages.push({ role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, usage: emptyUsage(), stopReason: 'stop', timestamp });
     return messages.at(-1);
   };
-  for (let entry of canonical.entries) {
+  for (let entry of labelForeignReplies(canonical.entries)) {
     if (entry.kind === 'origin') continue;
     if (entry.kind === 'message' && entry.role === 'assistant') {
       const parts = entry.content.filter(part => part.kind !== 'refusal');

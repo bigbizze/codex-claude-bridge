@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { closeSync, openSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { confirmHistoryChange, trackHistoryRequest } from '../../session/ledger-events.mjs';
@@ -13,7 +14,11 @@ const historyWrites = new Set(['turn/start', 'turn/steer', 'review/start', 'thre
   'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items']);
 
 export function connectCodex(socket, command, args, options) {
-  const backend = spawn(command, args, { ...options, stdio: ['pipe', 'pipe', 'inherit'] });
+  // The TUI owns the terminal, so backend log lines go to a file instead of drawing over it.
+  const log = options.logFile ? openSync(options.logFile, 'a', 0o600) : 'inherit';
+  let backend;
+  try { backend = spawn(command, args, { ...options, stdio: ['pipe', 'pipe', log] }); }
+  finally { if (typeof log === 'number') closeSync(log); }
   const keyFile = options.env?.CODEX_PI_STATE_KEY_FILE;
   const ledgerDir = keyFile && join(dirname(keyFile), 'threads');
   const historyRequests = new Map();

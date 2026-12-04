@@ -4,7 +4,7 @@ import { acpCheck } from '../adapters/agy/acp-check.mjs';
 import { assertResumable, exportConversation, importConversation } from '../adapters/agy/guard.mjs';
 import { applyUpdate, endTurn } from '../adapters/agy/events.mjs';
 import { captureHistory } from './capture.mjs';
-import { prepareSyncThread, readState, recoverSync, syncGeminiTurn, updateThreadState } from './sync.mjs';
+import { prepareSyncThread, readState, recoverSync, syncGeminiTurn, threadName, updateThreadState } from './sync.mjs';
 import { readLedger } from './ledger.mjs';
 import { syncKey } from '../adapters/codex/project.mjs';
 import { displayRecord } from './timeline.mjs';
@@ -83,7 +83,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
   try {
     await recoverTerminal(ctx);
     if (!turn.items[0].content.length || turn.items[0].content.some(part => part.type !== 'text')) throw new Error('Gemini accepts text prompts only.');
-    await prepareSyncThread(ctx);
+    await prepareSyncThread(ctx, threadName(turn.items[0].content.map(part => part.text).join(' ')));
     const page = await ctx.call('thread/turns/list', { threadId: ctx.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
     lastTurn = page.data[0];
     if (lastTurn?.status === 'inProgress') throw new Error('Wait for the Codex turn to finish.');

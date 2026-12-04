@@ -16,6 +16,8 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
     if (['-c', '--config', '--enable', '--disable'].includes(arg)) {
       if (!args[index + 1]) return;
       backend.push(arg, args[++index]);
+    } else if (['--yolo', '--dangerously-bypass-approvals-and-sandbox'].includes(arg)) {
+      backend.push('-c', 'sandbox_mode="danger-full-access"', '-c', 'approval_policy="never"');
     } else if (['-m', '--model', '-C', '--cd', '-s', '--sandbox', '-a', '--ask-for-approval'].includes(arg)) {
       const value = args[++index];
       if (!value) return;

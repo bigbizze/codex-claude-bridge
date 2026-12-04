@@ -126,7 +126,7 @@ export async function verifyInstallation(options = {}) {
 }
 
 export async function importConversation(history, options = {}) {
-  if (process.env.CODEX_BRIDGE_AGY_IMPORT !== '1') throw new Error('Antigravity import requires CODEX_BRIDGE_AGY_IMPORT=1');
+  if (process.env.CODEX_BRIDGE_AGY_IMPORT === '0') throw new Error('Antigravity import is off (CODEX_BRIDGE_AGY_IMPORT=0)');
   const plan = planImport(history);
   const facts = await verifyInstallation(options);
   const home = options.home ?? homedir();

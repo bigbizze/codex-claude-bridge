@@ -51,12 +51,18 @@ function rollout(path, threadId, allowMissing) {
   return bytes;
 }
 
-export async function prepareSyncThread(ctx) {
+export function threadName(text) {
+  const line = text?.replace(/\s+/g, ' ').trim();
+  if (!line) return 'Gemini';
+  return line.length > 60 ? line.slice(0, 60).trimEnd() + '…' : line;
+}
+
+export async function prepareSyncThread(ctx, name = 'Gemini') {
   const bytes = rollout(ctx.path, ctx.threadId, true);
   if (bytes.length) return bytes;
   // A new Codex thread without a rollout cannot be resumed after a crash.
   // Naming it persists the empty thread without injecting a model message.
-  await ctx.call('thread/name/set', { threadId: ctx.threadId, name: 'Gemini' });
+  await ctx.call('thread/name/set', { threadId: ctx.threadId, name });
   return rollout(ctx.path, ctx.threadId);
 }
 

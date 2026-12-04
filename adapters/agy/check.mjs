@@ -57,7 +57,7 @@ async function liveCheck(facts) {
 try {
   const args = process.argv.slice(2);
   if (args.length && !(args.length === 1 && args[0] === '--live')) throw new Error('Usage: node adapters/agy/check.mjs [--live]');
-  if (args.length && process.env.CODEX_BRIDGE_AGY_IMPORT !== '1') throw new Error('--live requires CODEX_BRIDGE_AGY_IMPORT=1');
+  if (args.length && process.env.CODEX_BRIDGE_AGY_IMPORT === '0') throw new Error('--live needs import on; unset CODEX_BRIDGE_AGY_IMPORT=0');
   const facts = await verifyInstallation();
   if (args.length) await liveCheck(facts);
   console.log(`Verified agy ${facts.version}: schema, protobuf fields and replay fixtures${args.length ? ', including live model input' : ''}.`);

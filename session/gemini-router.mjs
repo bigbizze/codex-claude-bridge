@@ -99,6 +99,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     const { id, method } = message;
     const params = message.params ?? {};
     if (answerQuestion(questions, message)) return true;
+    if (method === 'model/list' && params.modelProvider === 'antigravity') {
+      reply(id, await call(method, { ...params, modelProvider: null })); return true;
+    }
     if (method === 'config/batchWrite') {
       const edit = params.edits?.find(edit => edit.keyPath === 'model');
       if (isGemini(edit?.value)) {
@@ -132,7 +135,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
       const result = await call(method, params);
       release(params.threadId); threads.delete(params.threadId); reply(id, result); return true;
     }
-    if (thread.choice && ['thread/compact/start','review/start'].includes(method)) throw new Error('Select a Codex or Claude model for this command');
+    if (thread.choice && method === 'review/start') throw new Error('Select a Codex or Claude model for this command');
     if (method === 'thread/settings/update') {
       const model = selected(params) ?? thread.choice?.model;
       if (isGemini(model)) {

@@ -1,4 +1,5 @@
 const tiers = { anthropic: ['fable', 'opus', 'sonnet', 'haiku'], openai: ['astra', 'sol', 'terra', 'luna'], gemini: ['carbon', 'neon', 'hydrogen'] };
+const pinned = [['anthropic', 'fable'], ['anthropic', 'opus'], ['openai', 'astra'], ['gemini', 'carbon'], ['gemini', 'neon']];
 
 function version(entry, provider) {
   const slug = entry.slug.replace(`${provider}/`, '');
@@ -52,7 +53,9 @@ function ordered(models, provider) {
     if (provider === 'anthropic' && Boolean(left.version) !== Boolean(right.version)) return left.version ? -1 : 1;
     return providerPriority(left.entry, right.entry);
   }).map(item => item.entry);
-  return { featured, unclassified, remaining };
+  const top = pinned.filter(([name]) => name === provider)
+    .map(([, family]) => [...latest.values()].find(item => item.version.family.split('-')[0] === family)?.entry).filter(Boolean);
+  return { top, featured: featured.filter(entry => !top.includes(entry)), unclassified, remaining };
 }
 
 export function mergeCatalogs(claude, openai) {
@@ -70,6 +73,9 @@ export function sortCatalog(models) {
   const groups = Object.keys(tiers).map(provider =>
     ordered(models.filter(entry => entry.slug.startsWith(provider + '/')), provider));
   const other = models.filter(entry => !Object.hasOwn(tiers, entry.slug.split('/')[0]));
+  const providers = Object.keys(tiers);
+  const top = pinned.flatMap(([provider, family]) => groups[providers.indexOf(provider)].top
+    .filter(entry => version(entry, provider).family.split('-')[0] === family));
   const sorted = ['featured', 'unclassified', 'remaining'].flatMap(key => groups.flatMap(group => group[key]));
-  return { models: [...sorted, ...other].map((entry, priority) => ({ ...entry, priority })) };
+  return { models: [...top, ...sorted, ...other].map((entry, priority) => ({ ...entry, priority })) };
 }

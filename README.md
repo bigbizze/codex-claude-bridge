@@ -79,18 +79,19 @@ advertised by your installation. Model availability for your account is
 checked by Antigravity when you send a prompt. The mixed-session route was
 tested with Codex 0.173.0 and agy 1.5.23 on Linux.
 
-To carry earlier Codex turns into a new Gemini conversation, enable store import:
+Earlier Codex turns are imported into a new Gemini conversation by default.
+To turn store import off:
 
 ```sh
-CODEX_BRIDGE_AGY_IMPORT=1 codex-claude
+CODEX_BRIDGE_AGY_IMPORT=0 codex-claude
 ```
 
-Without this setting you can start a fresh Gemini conversation. When earlier
+With import off you can start a fresh Gemini conversation. When earlier
 history cannot be imported, choose whether to start Gemini with no earlier
 history or cancel. The bridge keeps the original thread. Completed Gemini
 turns are saved in agy and added to Codex history so OpenAI and Claude can
 use them. Resume through the bridge to see the merged timeline. A new
-Gemini-first thread gets the name `Gemini` so Codex can save it before a turn.
+Gemini-first thread is named after its first prompt so Codex can save it before a turn.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool
@@ -101,7 +102,7 @@ threads. Select OpenAI or Claude before using `/compact` or `/review`.
 Google expressly permits wrapping the unmodified runtime with a third-party
 UI over ACP. The bridge leaves Google credentials and live tool execution
 inside agy. The published terms do not expressly address creating a new
-private conversation database for history import. Import is opt-in. A
+private conversation database for history import. Import is on by default; set `CODEX_BRIDGE_AGY_IMPORT=0` to turn it off. A
 successful schema check establishes technical compatibility. [Antigravity terms](https://antigravity.google/terms/)
 
 Run `node adapters/agy/check.mjs` after an update. The guard checks the
@@ -109,7 +110,7 @@ executable, schema, used protobuf fields and replay in a temporary home.
 The bridge creates a new database per import and resumes it by ID. If the
 saved schema differs, it refuses to resume. To verify the actual model input
 with a disposable conversation and one Gemini turn, run
-`CODEX_BRIDGE_AGY_IMPORT=1 node adapters/agy/check.mjs --live`. [Prompt for an agent handling an agy update](docs/update-agy.md)
+`node adapters/agy/check.mjs --live`. [Prompt for an agent handling an agy update](docs/update-agy.md)
 
 ## Switch providers
 
