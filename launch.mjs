@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync, readFileSync, chmodSync, mkdtempSync, rmSync, existsSync, linkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { createLocalCertificates } from './certs.mjs';
 import { codexClient } from './adapters/codex/client.mjs';
 import { createDiagnostics, readWarnings } from './warnings.mjs';
@@ -12,6 +12,7 @@ import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-5';
+const stock = process.env.CODEX_BRIDGE_STOCK_CODEX || 'codex';
 const userArgs = process.argv.slice(2);
 const children = [];
 let runtimeDir;
@@ -63,7 +64,7 @@ async function main() {
   const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'codex-claude-bridge');
   if (userArgs.length === 1 && ['--version', '-V', '--help', '-h'].includes(userArgs[0])) {
     if (['--help', '-h'].includes(userArgs[0])) console.log('Bridge check: codex-claude --check');
-    codex = child('codex', userArgs, { stdio: 'inherit' });
+    codex = child(stock, userArgs, { stdio: 'inherit' });
     return codex.result;
   }
   if (!model.startsWith('anthropic/')) throw new Error('CODEX_CLAUDE_MODEL must name an anthropic/ model.');
@@ -80,7 +81,7 @@ async function main() {
   if (readFileSync(keyFile).length !== 32) throw new Error('The bridge reasoning key must contain 32 bytes.');
   chmodSync(keyFile, 0o600);
   runtimeDir = mkdtempSync(join(tmpdir(), 'codex-claude-'));
-  const nativeModels = child('codex', ['-c', 'model_provider="openai"', 'debug', 'models', '--bundled'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const nativeModels = child(stock, ['-c', 'model_provider="openai"', 'debug', 'models', '--bundled'], { stdio: ['ignore', 'pipe', 'pipe'] });
   let nativeCatalogText = '';
   let nativeCatalogError = '';
   nativeModels.process.stdout.on('data', chunk => { nativeCatalogText += chunk; });
@@ -147,7 +148,7 @@ async function main() {
   if (userArgs.length === 1 && userArgs[0] === '--check') {
     const health = await fetch(`http://127.0.0.1:${ready.port}/health`, { headers: { authorization: `Bearer ${token}` } });
     if (!health.ok) throw new Error('Bridge health check failed.');
-    const check = child('codex', [...config, 'debug', 'models'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const check = child(stock, [...config, 'debug', 'models'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = ''; let stderr = '';
     check.process.stdout.on('data', chunk => { output += chunk; });
     check.process.stderr.on('data', chunk => { stderr += chunk; });
@@ -159,6 +160,25 @@ async function main() {
     if (missing.length) throw new Error(`Codex did not load OpenAI models: ${missing.map(item => item.slug).join(', ')}`);
     console.log(`Ready: ${model}; medium effort; context ${entry.context_window}; ${openaiCatalog.models.length} OpenAI models; authenticated loopback proxy.`);
     return await checkUsage(ready, token, config.slice(0, -2), env) ? 0 : 1;
+  }
+  if (userArgs[0] === '--serve') {
+    const path = userArgs[1];
+    if (userArgs.length !== 2 || !path || !isAbsolute(path)) throw new Error('Usage: --serve /absolute/path/to/socket');
+    const nativePath = join(runtimeDir, 'native.sock');
+    const native = child(stock, ['--no-daemon', ...config, 'app-server', '--listen', 'unix://' + nativePath],
+      { env, stdio: ['ignore', 'ignore', 'inherit'] });
+    const stopped = Promise.race([native.result, pi.result]).then(code => {
+      throw new Error('Shared service backend exited with code ' + code);
+    });
+    const deadline = Date.now() + 30000;
+    while (!existsSync(nativePath)) {
+      if (Date.now() >= deadline) throw new Error('Timed out waiting for the native app-server socket');
+      await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, 50))]);
+    }
+    const { listenSharedService } = await import('./session/shared-service.mjs');
+    closeShim = await listenSharedService(path, nativePath, { env });
+    console.error('Shared app-server listening on ' + path);
+    return stopped;
   }
   const overrides = shimLaunch(userArgs, process.env.CODEX_BRIDGE_GEMINI !== '0',
     process.stdin.isTTY && process.stdout.isTTY, model);
@@ -181,7 +201,7 @@ async function main() {
   } else if (overrides && process.env.CODEX_PI_DEBUG) {
     console.error('agy acp initialization unavailable. Starting Codex directly.');
   }
-  codex = child('codex', args, { env, stdio: 'inherit' });
+  codex = child(stock, args, { env, stdio: 'inherit' });
   // If Pi fails during the session, terminate the client instead of leaving it retrying a dead port.
   pi.result.then(() => { if (!closing && codex.process.exitCode === null) codex.process.kill('SIGTERM'); });
   return codex.result;

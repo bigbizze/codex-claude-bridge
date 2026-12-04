@@ -67,8 +67,9 @@ test('real Codex resumes an oversized Claude thread, recovers compaction 429 on 
       '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`, '-c', `model=${JSON.stringify(modelId)}`,
       '-c', 'web_search="disabled"', '-c', 'model_auto_compact_token_limit=500000',
       '-c', 'model_auto_compact_token_limit_scope="total"', '-c', 'cli_auth_credentials_store="file"'];
+    const routed = env.CODEX_BRIDGE_GEMINI === '1' || env.CODEX_BRIDGE_SHARED_TEST === '1';
     // Start on the owning stdio connection. Resume through the selected launch path.
-    let client = await testClient(args, { env: { ...env, CODEX_BRIDGE_GEMINI: '0' }, cwd: dir });
+    let client = await testClient(args, { env: { ...env, CODEX_BRIDGE_GEMINI: '0', CODEX_BRIDGE_SHARED_TEST: '0' }, cwd: dir });
     t.after(() => client.close());
     await client.initialize();
     const source = (await client.call('thread/start', { cwd: dir, historyMode: 'paginated' })).thread;
@@ -118,17 +119,17 @@ test('real Codex resumes an oversized Claude thread, recovers compaction 429 on 
     await client.initialize();
     const resume = await client.call('thread/resume', { threadId: source.id, excludeTurns: true,
       initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' } });
-    if (env.CODEX_BRIDGE_GEMINI === '1') {
+    if (routed) {
       assert.equal(resume.initialTurnsPage.data[0].id, geminiTurn.turnId);
       assert.deepEqual(resume.thread.turns, []);
     }
-    if (env.CODEX_BRIDGE_GEMINI !== '1') {
+    if (!routed) {
       await recoverSync({ ...ctx, ownerId: randomUUID(), call: () => assert.fail('repeated injection') });
     }
     assert.equal(pendingSegment(stateDir, source.id), undefined);
     assert.equal(readLedger(stateDir, source.id).filter(row => row.turnId === geminiTurn.turnId).length, 1);
     const last = await runTurn(`openai/${openaiModel.slug}`);
-    if (env.CODEX_BRIDGE_GEMINI === '1') {
+    if (routed) {
       const params = { threadId: source.id, limit: 1, sortDirection: 'asc' };
       let page = await client.call('thread/turns/list', params);
       assert.equal(page.data[0].id, first);

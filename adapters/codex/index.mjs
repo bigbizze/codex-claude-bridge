@@ -28,6 +28,27 @@ export function connectCodex(socket, command, args, options) {
   let backend;
   try { backend = spawn(command, args, { ...options, stdio: ['pipe', 'pipe', log] }); }
   finally { if (typeof log === 'number') closeSync(log); }
+  const exited = new Promise(resolve => backend.once('close', resolve));
+  const lines = createInterface({ input: backend.stdout, crlfDelay: Infinity });
+  backend.on('error', error => { console.error(error.message); socket.terminate(); });
+  backend.stdin.on('error', () => socket.terminate());
+  backend.stdin.on('drain', () => socket.resume());
+  return routeCodex(socket, options, {
+    lines, exited, available: () => backend.exitCode === null && !backend.signalCode && !backend.stdin.destroyed,
+    write: line => backend.stdin.write(line + '\n'),
+    close() {
+      lines.close();
+      backend.stdin.end();
+      if (backend.kill()) {
+        const timer = setTimeout(() => backend.kill('SIGKILL'), 2000);
+        exited.then(() => clearTimeout(timer));
+      }
+    },
+  });
+}
+
+export function routeCodex(socket, options, transport) {
+  const { lines, exited } = transport;
   const keyFile = options.env?.CODEX_PI_STATE_KEY_FILE;
   const ledgerDir = keyFile && join(dirname(keyFile), 'threads');
   const pending = new Map();
@@ -40,7 +61,7 @@ export function connectCodex(socket, command, args, options) {
   const gemini = ledgerDir && options.gemini && geminiRouting({ backend: options.gemini, dir: ledgerDir, ownerId, call, send,
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN });
   function call(method, params) {
-    if (backend.exitCode !== null || backend.signalCode || backend.stdin.destroyed) return Promise.reject(new Error('Codex writer disconnected'));
+    if (!transport.available()) return Promise.reject(new Error('Codex writer disconnected'));
     const id = 'bridge-inject-' + randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -52,7 +73,7 @@ export function connectCodex(socket, command, args, options) {
         clearTimeout(timer);
         if (message.error) reject(Object.assign(new Error(message.error.message), { code: message.error.code })); else resolve(message.result);
       });
-      backend.stdin.write(JSON.stringify({ method, id, params }) + '\n');
+      transport.write(JSON.stringify({ method, id, params }));
     });
   }
   function recover(threadId) {
@@ -63,23 +84,14 @@ export function connectCodex(socket, command, args, options) {
     return recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call });
   }
   const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message } });
-  const exited = new Promise(resolve => backend.once('close', resolve));
-  const lines = createInterface({ input: backend.stdout, crlfDelay: Infinity });
   const disconnect = () => socket.terminate();
-  backend.on('error', error => { console.error(error.message); disconnect(); });
-  backend.stdin.on('error', disconnect);
   socket.on('error', disconnect);
   let closing;
   socket.once('close', () => {
     closing = gemini?.close();
     for (const settle of internal.values()) settle({ error: { message: 'Codex writer disconnected' } });
     internal.clear();
-    lines.close();
-    backend.stdin.end();
-    if (backend.kill()) {
-      const timer = setTimeout(() => backend.kill('SIGKILL'), 2000);
-      exited.then(() => clearTimeout(timer));
-    }
+    transport.close();
   });
   async function dispatch(line, message) {
     if (socket.readyState !== socket.OPEN) return;
@@ -123,7 +135,7 @@ export function connectCodex(socket, command, args, options) {
           }
         }
       } else if (gemini && await gemini.handle(message)) return;
-      if (!backend.stdin.write(line + '\n')) socket.pause();
+      if (!transport.write(line)) socket.pause();
     } catch (error) { fail(id, error); }
   }
   socket.on('message', (data, binary) => {
@@ -144,7 +156,6 @@ export function connectCodex(socket, command, args, options) {
       next.finally(() => { if (pending.get(key) === next) pending.delete(key); });
     } catch { disconnect(); }
   });
-  backend.stdin.on('drain', () => socket.resume());
   void (async () => {
     try {
       for await (const line of lines) {

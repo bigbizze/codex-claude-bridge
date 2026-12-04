@@ -1,3 +1,7 @@
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { listenSharedService } from '../session/shared-service.mjs';
 import { EventEmitter, once, on } from 'node:events';
 import { join } from 'node:path';
 import WebSocket from 'ws';
@@ -5,10 +9,36 @@ import { codexClient } from '../adapters/codex/client.mjs';
 import { listenShim } from '../session/shim.mjs';
 
 export async function testClient(args, options) {
+  if (options.env.CODEX_BRIDGE_SHARED_TEST === '1' && !options.gemini) {
+    const native = join(options.cwd, 'native.sock'), path = join(options.cwd, 'shared.sock');
+    const command = options.env.CODEX_BRIDGE_STOCK_CODEX || 'codex';
+    const daemon = spawn(command, [...args, 'app-server', '--listen', 'unix://' + native],
+      { ...options, stdio: 'ignore' });
+    const exited = once(daemon, 'close');
+    let close;
+    async function shutdown() {
+      if (close) await close();
+      daemon.kill();
+      await exited;
+    }
+    try {
+      const deadline = Date.now() + 10000;
+      while (!existsSync(native)) {
+        if (Date.now() >= deadline || daemon.exitCode !== null) throw new Error('Native fixture socket unavailable');
+        await sleep(25);
+      }
+      close = await listenSharedService(path, native, options);
+      return await socketClient(path, '/', shutdown);
+    } catch (error) { await shutdown(); throw error; }
+  }
   if (options.env.CODEX_BRIDGE_GEMINI !== '1') return codexClient(args, options);
   const path = join(options.cwd, 'shim.sock');
   const close = await listenShim(path, [...args, 'app-server', '--stdio'], options);
-  const socket = new WebSocket(`ws+unix://${path}:/rpc`);
+  return socketClient(path, '/rpc', close);
+}
+
+export async function socketClient(path, route = '/', close = async () => {}) {
+  const socket = new WebSocket(`ws+unix://${path}:${route}`);
   await once(socket, 'open');
   const lines = new EventEmitter();
   socket.on('message', data => lines.emit('line', data.toString()));
