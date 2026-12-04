@@ -105,7 +105,7 @@ function fixtures() {
     const callId = 'check-' + index;
     return [{ ...call, name, callId }, { ...result, callId, content: [{ kind: 'text', text: name === 'read_file' ? '' : 'ok' }] }];
   });
-  return [[user, ...tools], [user, message('assistant', 'Fixture answer.')], [user, call, result], [user, call],
+  return [[user, message('assistant', 'Calling tool.'), ...tools, message('assistant', 'Finished.'), user, message('assistant', 'Next turn.')], [user, message('assistant', 'Fixture answer.')], [user, call, result], [user, call],
     Array.from({ length: 128 }, (_, index) => message(index % 2 ? 'assistant' : 'user', 'Replay fixture ' + index))];
 }
 
