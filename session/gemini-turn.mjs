@@ -69,11 +69,11 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
   function record(visible) {
     return { agyConversationId: segment.agyConversationId, importedStepCount: segment.importedStepCount,
       cwd: ctx.cwd, startedEmpty: segment.startedEmpty, afterCodexTurnId: lastTurn?.id ?? null, model: selection.model,
-      turnId: visible.id, turn: visible, warnings, refused: ['refusal','content_filter','refused'].includes(stopReason) };
+      turnId: visible.id, turn: visible, warnings, stopReason, refused: ['refusal','content_filter','refused'].includes(stopReason) };
   }
   function checkpoint() {
     const interrupted = endTurn(turn, 'interrupted', undefined, Date.now()).turn;
-    updateThreadState(ctx.dir, ctx.threadId, { terminal: record(interrupted) });
+    updateThreadState(ctx.dir, ctx.threadId, { terminal: record(displayRecord(interrupted, selection.model).turn) });
   }
   function apply(result) {
     turn = result.turn;

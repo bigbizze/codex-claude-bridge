@@ -147,7 +147,7 @@ export function recoverSync(ctx) {
 
 // Called after the terminal ACP result, including cancellation. fromStep is
 // inclusive. The export includes all committed rows through the end of the turn.
-export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turnId, model, refusedSteps = [], refused, turn, warnings, afterCodexTurnId, cwd, startedEmpty }, read = exportConversation) {
+export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turnId, model, refusedSteps = [], refused, stopReason, turn, warnings, afterCodexTurnId, cwd, startedEmpty }, read = exportConversation) {
   if (!validId(agyConversationId) || !validId(turnId) || !model || !Number.isSafeInteger(importedStepCount) || importedStepCount < 0) {
     throw new Error('Invalid Gemini turn identity');
   }
@@ -162,6 +162,7 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
     if (segment.display?.some(record => record.turn.id === turnId)) return;
     if (turn && turn.id !== turnId) throw new Error('Gemini display turn ID mismatch');
     const display = turn && displayRecord(turn, model, warnings);
+    if (display && stopReason) display.stopReason = stopReason;
     const fromStep = segment.syncedStepCount;
     const history = await read(agyConversationId, { fromStep });
     const rows = history.source.value;

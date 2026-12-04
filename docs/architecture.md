@@ -1103,7 +1103,7 @@ Open:
 | **Q6b (answered):** the stock bridge uses local compaction. The 429 fallback passed with an injected tool call and result. | 3.3 |
 | **Q8b (answered):** filtered reads and paging across reconnect passed. | 3.4 |
 | **Q11b (answered):** empty threads have no native turn. Sampling Claude history requires experimentalApi and makes no upstream call through the capture handler. | 3.5 |
-| **Q12 (Gemini):** confirm the refusal signal on a live ACP turn. | 3.10 |
+| **Q12 (Gemini, tested on 1.5.23):** Neon declined a request to quote a novel in the stock TUI. SQLite recorded a completed planner reply with `STOP_REASON_STOP_PATTERN`. A second direct ACP run declined the same request with `stopReason: end_turn`. Both are ordinary completion values. Neither identified the reply as a refusal. | 3.10 |
 
 ## 7. Migration order
 

@@ -159,7 +159,9 @@ The proxy rebuilds the active canonical history from each Responses request.
 The thread ledger records model-written item origins. A marked refusal stays
 in its source history and is omitted on a switch to another provider. Ordinary
 text alongside an explicit refusal part still transfers. Text alone supplies
-no machine-readable refusal marker.
+no machine-readable refusal marker. On agy 1.5.23, a live Neon reply declining
+a quotation request ended with the ordinary ACP value `end_turn`. The saved
+Gemini display record also keeps the ACP stop reason when one is available.
 
 Gemini reads the captured active conversation on import. Its completed turns
 enter the Codex rollout through the sync journal. The display record keeps
