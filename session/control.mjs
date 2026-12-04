@@ -44,7 +44,7 @@ export async function openRunWriter(nativePath, threadId) {
 
 export function sharedGeminiRuntime(nativePath) {
   const running = new Map(), threads = new Map(), writers = new Map(), subscribers = new Map();
-  const requests = new Map();
+  const requests = new Map(), streams = new Map();
   function release(id) {
     if (subscribers.get(id)?.size || running.has(id)) return;
     writers.get(id)?.();
@@ -54,6 +54,11 @@ export function sharedGeminiRuntime(nativePath) {
   }
   function publish(message) {
     const id = message.params.threadId;
+    if (message.method === 'turn/started') streams.set(id, []);
+    if (message.method === 'turn/completed') streams.delete(id);
+    else if (message.method === 'turn/started' || message.method.startsWith('item/') && message.id === undefined) {
+      streams.get(id)?.push(message);
+    }
     if (message.id !== undefined) requests.set(message.id, message);
     if (message.method === 'serverRequest/resolved') requests.delete(message.params.requestId);
     for (const send of subscribers.get(id) ?? []) send(message);
@@ -63,6 +68,19 @@ export function sharedGeminiRuntime(nativePath) {
     subscribe(id, send) {
       if (!subscribers.has(id)) subscribers.set(id, new Set());
       subscribers.get(id).add(send);
+    },
+    stageAttach(id, send) {
+      if (subscribers.get(id)?.has(send)) return;
+      // Record changes during the async history read. Deliver them after the resume reply.
+      const messages = [...(streams.get(id) ?? []), ...[...requests.values()].filter(m => m.params.threadId === id)];
+      const buffer = message => messages.push(message);
+      if (!subscribers.has(id)) subscribers.set(id, new Set());
+      subscribers.get(id).add(buffer);
+      return deliver => {
+        subscribers.get(id)?.delete(buffer);
+        if (deliver) for (const message of messages) send(message);
+        release(id);
+      };
     },
     detach(id, send) { subscribers.get(id)?.delete(send); release(id); },
     async close() {

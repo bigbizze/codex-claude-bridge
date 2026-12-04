@@ -85,8 +85,7 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
     const observer = await socketClient(socket);
     t.after(() => observer.close());
     await observer.initialize();
-    await observer.call('thread/resume', { threadId });
-    const updates = on(observer.lines, 'line', { signal: AbortSignal.timeout(90000) });
+    const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(90000) });
     const signal = AbortSignal.timeout(90000);
     try {
       const { turn } = await client.call('turn/start', { threadId, input: [{ type: 'text',
@@ -96,6 +95,18 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
         if (message.method === 'turn/completed') assert.fail('Gemini completed before the disconnect test');
         if (message.method === 'item/started' && message.params.item.type === 'dynamicToolCall') break;
       }
+      const replay = on(observer.lines, 'line', { signal });
+      try {
+        await observer.call('thread/resume', { threadId });
+        for await (const [line] of replay) {
+          const message = JSON.parse(line);
+          if (message.method === 'item/started' && message.params.item.type === 'dynamicToolCall') {
+            assert.equal(message.params.turnId, turn.id);
+            break;
+          }
+          if (message.method === 'turn/completed') assert.fail('Missing active tool on late attach');
+        }
+      } finally { await replay.return(); }
       await Promise.all([client.disconnect(), observer.close()]);
       function saved() {
         return readState(join(cwd, 'threads'), threadId).segments.flatMap(s => s.display ?? [])

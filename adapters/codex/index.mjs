@@ -96,6 +96,7 @@ export function routeCodex(socket, options, transport) {
   async function dispatch(line, message) {
     if (socket.readyState !== socket.OPEN) return;
     const { method, id, params } = message;
+    let finishAttach;
     try {
       if (ledgerDir && method) {
         if (gemini && await gemini.handle(message)) return;
@@ -109,8 +110,10 @@ export function routeCodex(socket, options, transport) {
           if (!options.shared && gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
           paths.set(thread.id, thread.path);
           if (!gemini?.isRunning(thread.id) && (pendingSegment(ledgerDir, thread.id) || readState(ledgerDir, thread.id).terminal)) await recover(thread.id);
+          if (gemini && method === 'thread/resume') finishAttach = options.shared?.stageAttach(thread.id, send);
           const merged = method === 'thread/resume' && await timelineRequest(ledgerDir, method, { ...params, threadId: thread.id },
             (name, args) => name === method ? base : call(name, args), () => {});
+          if (socket.readyState !== socket.OPEN) return;
           const result = gemini ? gemini.opened(method, selection, base) : base;
           if (method === 'thread/resume') resumeModel = undefined;
           if (merged) {
@@ -118,7 +121,9 @@ export function routeCodex(socket, options, transport) {
             Object.assign(result, { turnsBackwardsCursor: merged.turnsBackwardsCursor, itemsBackwardsCursor: merged.itemsBackwardsCursor });
             if (merged.initialTurnsPage) result.initialTurnsPage = merged.initialTurnsPage;
           }
-          send({ id, result }); return;
+          send({ id, result });
+          finishAttach?.(true); finishAttach = undefined;
+          return;
         }
         if (method === 'thread/list') picker.add(id);
         const timeline = timelineRequest(ledgerDir, method, params, call);
@@ -137,6 +142,7 @@ export function routeCodex(socket, options, transport) {
       } else if (gemini && await gemini.handle(message)) return;
       if (!transport.write(line)) socket.pause();
     } catch (error) { fail(id, error); }
+    finally { finishAttach?.(false); }
   }
   socket.on('message', (data, binary) => {
     try {
