@@ -125,6 +125,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     if (!thread) return false;
     const active = running.get(params.threadId);
     if (active) {
+      // The normal history-write path below the router recovers unfinished syncs.
+      // Let the live writer finish before that path inspects its checkpoint.
+      if (method === 'thread/compact/start') await active.done;
       if (method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
       if (method === 'thread/unsubscribe') { active.controller.abort(); await active.done; }
       if (method === 'turn/steer' || method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {

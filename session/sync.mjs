@@ -54,7 +54,13 @@ function rollout(path, threadId, allowMissing) {
 export function threadName(text) {
   const line = text?.replace(/\s+/g, ' ').trim();
   if (!line) return 'Gemini';
-  return line.length > 60 ? line.slice(0, 60).trimEnd() + '…' : line;
+  if (line.length <= 60) return line;
+  const prefix = [];
+  for (const { segment } of new Intl.Segmenter().segment(line)) {
+    if (prefix.length === 60) return prefix.slice(0, 59).join('').trimEnd() + '…';
+    prefix.push(segment);
+  }
+  return line;
 }
 
 export async function prepareSyncThread(ctx, name = 'Gemini') {

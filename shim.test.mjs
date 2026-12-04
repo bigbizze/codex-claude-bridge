@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once, on } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { listenShim } from './session/shim.mjs';
+import { randomUUID } from 'node:crypto';
+import { geminiRouting } from './session/gemini-router.mjs';
 import { shimLaunch } from './session/router.mjs';
 
 test('launcher preserves backend approval policy and never attaches a noninteractive command', () => {
@@ -59,4 +61,47 @@ test('server requests and late answers stay on their owning connection', { timeo
   const review = { id: 'review', method: 'review/start', params: { threadId: 'second' } };
   second.socket.send(JSON.stringify(review, null, 2));
   assert.deepEqual(await second.next(), review);
+});
+
+test('an unavailable backend log leaves the connection usable and records a warning', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-log-'));
+  const path = join(dir, 'rpc');
+  const warnings = join(dir, 'warnings');
+  const close = await listenShim(path, ['-e', 'process.stdin.pipe(process.stdout)'],
+    { logFile: dir, env: { CODEX_PI_WARNINGS_FILE: warnings } }, process.execPath);
+  t.after(async () => { await close(); await rm(dir, { recursive: true, force: true }); });
+  const socket = new WebSocket(`ws+unix://${path}:/rpc`);
+  await once(socket, 'open');
+  const response = once(socket, 'message');
+  socket.send('{"id":1}');
+  assert.equal((await response)[0].toString(), '{"id":1}');
+  assert.match(await readFile(warnings, 'utf8'), /Cannot open backend log/);
+});
+
+test('compaction waits for the Gemini turn to settle before entering native history recovery', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-compact-'));
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const naming = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const events = [];
+  const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'neon-low' } }] }, dir,
+    send: message => events.push(message.method),
+    call: async method => {
+      assert.equal(method, 'thread/name/set');
+      started.resolve();
+      return naming.promise;
+    } });
+  t.after(async () => { await router.close(); await rm(dir, { recursive: true, force: true }); });
+  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
+  await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'hello' }] } });
+  await started.promise;
+  const compact = router.handle({ id: 2, method: 'thread/compact/start', params: { threadId: id } })
+    .then(handled => { events.push('compact'); return handled; });
+  await new Promise(resolve => setImmediate(resolve));
+  const forwardedEarly = events.includes('compact');
+  naming.reject(new Error('fixture turn interrupted'));
+  assert.equal(await compact, false);
+  assert.equal(forwardedEarly, false);
+  assert.deepEqual(events.slice(-2), ['turn/completed', 'compact']);
 });

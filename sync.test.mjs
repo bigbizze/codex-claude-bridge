@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'n
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { syncGeminiTurn, pendingSegment, recoverSync } from './session/sync.mjs';
+import { threadName, syncGeminiTurn, pendingSegment, recoverSync } from './session/sync.mjs';
 import { readLedger } from './session/ledger.mjs';
 import { toInjectItems } from './adapters/codex/project.mjs';
 import { testClient } from './test-support/codex-client.mjs';
@@ -106,3 +106,10 @@ test('the shim resumes a new thread after a disconnect before its very first inj
     assert.equal(rows.filter(row => row.payload.call_id === 'read').length, 2);
     assert.equal(existsSync(marker), false);
   });
+
+test('Gemini thread names preserve whole emoji and fit the title limit', () => {
+  const prefix = 'a'.repeat(59);
+  assert.equal(threadName(prefix + '🙂'), prefix + '🙂');
+  assert.equal(threadName(prefix + '🙂b'), prefix + '…');
+  assert.equal(threadName('a'.repeat(58) + '👩‍💻bc'), 'a'.repeat(58) + '👩‍💻…');
+});

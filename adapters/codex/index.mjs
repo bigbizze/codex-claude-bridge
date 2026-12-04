@@ -10,12 +10,21 @@ import { pickerPage, timelineRequest } from './timeline.mjs';
 import { geminiRouting } from '../../session/gemini-router.mjs';
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
+import { createWarnings } from '../../warnings.mjs';
+
 const historyWrites = new Set(['turn/start', 'turn/steer', 'review/start', 'thread/queue/start',
   'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items']);
 
 export function connectCodex(socket, command, args, options) {
   // The TUI owns the terminal, so backend log lines go to a file instead of drawing over it.
-  const log = options.logFile ? openSync(options.logFile, 'a', 0o600) : 'inherit';
+  let log = 'inherit';
+  if (options.logFile) {
+    try { log = openSync(options.logFile, 'a', 0o600); }
+    catch (error) {
+      createWarnings(options.env?.CODEX_PI_WARNINGS_FILE)(`Cannot open backend log: ${error.message}. Backend stderr is disabled for this connection.`);
+      log = 'ignore';
+    }
+  }
   let backend;
   try { backend = spawn(command, args, { ...options, stdio: ['pipe', 'pipe', log] }); }
   finally { if (typeof log === 'number') closeSync(log); }
