@@ -16,10 +16,25 @@ import { databasePath } from './adapters/agy/store.mjs';
 test('Gemini expands only enabled skills with a matching name and path in the current workspace', async () => {
   const skill = { type: 'skill', name: 'test', path: '/other/SKILL.md' };
   const catalog = { data: [
-    { cwd: '/current', skills: [{ ...skill, enabled: false }, { ...skill, path: '/current/SKILL.md', enabled: true }] },
+    { cwd: '/current', skills: [{ ...skill, enabled: false }, { ...skill, name: 'other', enabled: true },
+      { ...skill, path: '/current/SKILL.md', enabled: true }] },
     { cwd: '/other', skills: [{ ...skill, enabled: true }] },
   ] };
   await assert.rejects(acpPrompt([skill], '/current', async () => catalog), /skill is unavailable/);
+});
+
+test('skill expansion preserves the order of surrounding ACP text blocks', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'bridge-skill-order-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const skill = { type: 'skill', name: 'example', path: join(cwd, 'SKILL.md') };
+  writeFileSync(skill.path, 'Instructions from the selected file.');
+  const before = { type: 'text', text: 'before' }, after = { type: 'text', text: 'after' };
+  const catalog = { data: [{ cwd, skills: [{ ...skill, enabled: true }] }] };
+  const blocks = await acpPrompt([before, skill, after], cwd, async () => catalog);
+  assert.equal(blocks.length, 3);
+  assert.deepEqual(blocks[0], before);
+  assert.ok(blocks[1].text.includes('Instructions from the selected file.'));
+  assert.deepEqual(blocks[2], after);
 });
 
 test('stock app-server client selects Gemini, gets a live turn and resumes its saved items', {
@@ -168,4 +183,9 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   const reply = await prompt('Use the selected skill. Reply with its marker only.', [skill]);
   assert.ok(reply.items.some(item => item.type === 'agentMessage' && item.text.includes(skillWord)));
   assert.deepEqual(reply.items[0].content.at(-1), skill);
+  await client.call('thread/settings/update', { threadId, model: claudeId, effort: 'low' });
+  await prompt('Continue after the skill turn.');
+  const history = JSON.stringify(calls.at(-1).messages.filter(message => message.role === 'user'));
+  assert.ok(history.includes('Use the selected skill.'));
+  assert.ok(history.includes('Reply with exactly ' + skillWord));
 });
