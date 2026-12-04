@@ -56,7 +56,7 @@ export async function socketClient(path, route = '/', close = async () => {}) {
       }
     } finally { await replies.return(); }
   }
-  return { lines, call, async initialize() {
+  return { lines, call, answer(id, result) { socket.send(JSON.stringify({ id, result })); }, async initialize() {
     await call('initialize', { clientInfo: { name: 'bridge-test', version: '1' }, capabilities: { experimentalApi: true } });
     socket.send(JSON.stringify({ method: 'initialized' }));
   }, async close() {

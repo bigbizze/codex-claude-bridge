@@ -1,12 +1,13 @@
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { once, on } from 'node:events';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { socketClient } from './test-support/codex-client.mjs';
+import { testClient, socketClient } from './test-support/codex-client.mjs';
 
 test('two clients share a loaded native thread when Gemini is disabled', {
   skip: process.env.CODEX_ROUTING_INTEGRATION !== '1', timeout: 45000,
@@ -47,4 +48,60 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   await first.close();
   await second.call('thread/settings/update', { threadId: thread.id, model: 'anthropic/claude-opus-5-5' });
   assert.equal((await read()).model, 'anthropic/claude-opus-5-5');
+});
+
+test('a late subscriber can approve one command after the initiating client disconnects', {
+  skip: process.env.CODEX_ROUTING_INTEGRATION !== '1', timeout: 45000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'shared-approval-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let calls = 0;
+  const endpoint = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    const item = ++calls === 1 ? { id: 'fc_approve', type: 'function_call', call_id: 'call_approve',
+      name: 'exec_command', namespace: 'functions', arguments: JSON.stringify({ cmd: 'echo approved >> approved.txt',
+        sandbox_permissions: 'require_escalated', justification: 'Write the fixture file?' }) } :
+      { id: 'msg_done', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] };
+    const response = { id: 'resp_' + calls, model: 'gpt-6.2-astra', output: [item], status: 'completed' };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const event of [{ type: 'response.created', response: { ...response, output: [], status: 'in_progress' } },
+      { type: 'response.output_item.added', item }, { type: 'response.output_item.done', item },
+      { type: 'response.completed', response }]) res.write('data: ' + JSON.stringify(event) + '\n\n');
+    res.end();
+  });
+  endpoint.listen(0, '127.0.0.1');
+  await once(endpoint, 'listening');
+  t.after(() => endpoint.close());
+  const args = ['--no-daemon', '-c', 'model_provider="fixture"', '-c', 'model_providers.fixture.name="Fixture"',
+    '-c', 'model_providers.fixture.wire_api="responses"', '-c', 'model_providers.fixture.supports_websockets=false',
+    '-c', 'model_providers.fixture.base_url="http://127.0.0.1:' + endpoint.address().port + '/v1"'];
+  const second = await testClient(args, { cwd: dir, env: { ...process.env, CODEX_HOME: dir, OPENAI_API_KEY: 'fixture',
+    CODEX_BRIDGE_SHARED_TEST: '1', CODEX_PI_STATE_KEY_FILE: join(dir, 'key') } });
+  t.after(() => second.close());
+  const first = await socketClient(join(dir, 'shared.sock'));
+  t.after(() => first.close());
+  await Promise.all([first.initialize(), second.initialize()]);
+  const { thread } = await first.call('thread/start', { cwd: dir, approvalPolicy: 'on-request', sandbox: 'read-only' });
+  async function next(events, method) {
+    for await (const [line] of events) {
+      const message = JSON.parse(line);
+      if (message.method === method) return message;
+    }
+  }
+  const approval = 'item/commandExecution/requestApproval';
+  const events = client => on(client.lines, 'line', { signal: AbortSignal.timeout(15000) });
+  const original = next(events(first), approval);
+  await first.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Write the fixture.' }] });
+  const request = await original;
+  const replay = next(events(second), approval);
+  await second.call('thread/resume', { threadId: thread.id });
+  const pending = await replay;
+  assert.equal(request.params.itemId, pending.params.itemId);
+  await first.close();
+  const resolved = next(events(second), 'serverRequest/resolved');
+  const completed = next(events(second), 'turn/completed');
+  second.answer(pending.id, { decision: 'accept' });
+  assert.equal((await resolved).params.requestId, pending.id);
+  assert.equal((await completed).params.turn.status, 'completed');
+  assert.equal(await readFile(join(dir, 'approved.txt'), 'utf8'), 'approved\n');
 });
