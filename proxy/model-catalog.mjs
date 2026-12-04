@@ -1,7 +1,11 @@
-const tiers = { anthropic: ['fable', 'opus', 'sonnet', 'haiku'], openai: ['astra', 'sol', 'terra', 'luna'] };
+const tiers = { anthropic: ['fable', 'opus', 'sonnet', 'haiku'], openai: ['astra', 'sol', 'terra', 'luna'], gemini: ['carbon', 'neon', 'hydrogen'] };
 
 function version(entry, provider) {
   const slug = entry.slug.replace(`${provider}/`, '');
+  if (provider === 'gemini') {
+    const match = /^gemini-(\d+)(?:\.(\d+))?-([a-z][a-z0-9-]*)$/.exec(slug);
+    return match && { family: match[3], major: Number(match[1]), minor: Number(match[2] || 0), dated: false };
+  }
   const match = provider === 'anthropic'
     ? /^claude-(fable|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-(\d{8}))?$/.exec(slug)
     : /^gpt-(\d+)(?:\.(\d+))?(?:-([a-z][a-z0-9-]*))?$/.exec(slug);
@@ -29,10 +33,8 @@ function legacy(entry, provider) {
 function ordered(models, provider) {
   const parsed = models.map(entry => ({ entry, version: version(entry, provider) }));
   const visible = parsed.filter(item => item.version && item.entry.visibility !== 'hide');
-  const generation = Math.max(...visible.map(item => item.version.major));
   const latest = new Map();
   for (const item of visible) {
-    if (provider === 'openai' && item.version.major !== generation) continue;
     const previous = latest.get(item.version.family);
     if (!previous || newest(item.version, previous.version) < 0) latest.set(item.version.family, item);
   }
@@ -61,8 +63,13 @@ export function mergeCatalogs(claude, openai) {
     seen.add(slug);
     return { ...entry, slug, display_name: slug };
   });
-  const anthropic = ordered(qualify(claude.models, 'anthropic'), 'anthropic');
-  const native = ordered(qualify(openai.models, 'openai'), 'openai');
-  return { models: [...anthropic.featured, ...native.featured, ...anthropic.unclassified, ...native.unclassified, ...anthropic.remaining, ...native.remaining]
-    .map((entry, priority) => ({ ...entry, priority })) };
+  return sortCatalog([...qualify(claude.models, 'anthropic'), ...qualify(openai.models, 'openai')]);
+}
+
+export function sortCatalog(models) {
+  const groups = Object.keys(tiers).map(provider =>
+    ordered(models.filter(entry => entry.slug.startsWith(provider + '/')), provider));
+  const other = models.filter(entry => !Object.hasOwn(tiers, entry.slug.split('/')[0]));
+  const sorted = ['featured', 'unclassified', 'remaining'].flatMap(key => groups.flatMap(group => group[key]));
+  return { models: [...sorted, ...other].map((entry, priority) => ({ ...entry, priority })) };
 }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { beginTurn, endTurn } from '../adapters/agy/events.mjs';
-import { pickerModels, selectModel } from '../adapters/agy/models.mjs';
+import { selectModel } from '../adapters/agy/models.mjs';
 import { readState, updateThreadState } from './sync.mjs';
 import { runGeminiTurn } from './gemini-turn.mjs';
 import { askQuestion, answerQuestion } from './questions.mjs';
@@ -99,11 +99,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     const { id, method } = message;
     const params = message.params ?? {};
     if (answerQuestion(questions, message)) return true;
-    if (method === 'model/list') {
-      const page = await call(method, params);
-      reply(id, page.nextCursor ? page : { ...page, data: [...page.data, ...pickerModels(backend.families, page.data.find(model => !model.hidden))] });
-      return true;
-    }
     if (method === 'config/batchWrite') {
       const edit = params.edits?.find(edit => edit.keyPath === 'model');
       if (isGemini(edit?.value)) {

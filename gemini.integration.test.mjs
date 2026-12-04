@@ -7,7 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { on, once } from 'node:events';
 import { catalog, createBridge, createCodec } from './proxy/bridge.mjs';
 import { testClient } from './test-support/codex-client.mjs';
-import { discoverGemini } from './adapters/agy/models.mjs';
+import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 import { readState } from './session/sync.mjs';
 import { databasePath } from './adapters/agy/store.mjs';
 
@@ -32,7 +32,7 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   t.after(() => bridge.close());
   const captureUrl = 'http://127.0.0.1:' + bridge.server.address().port;
   const models = join(cwd, 'models.json');
-  writeFileSync(models, JSON.stringify(catalog([claude])));
+  writeFileSync(models, JSON.stringify(withGeminiModels(catalog([claude]), gemini.families)));
   writeFileSync(join(cwd, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }), { mode: 0o600 });
   const args = ['--no-daemon', '-c', 'model_provider="pi_claude"', '-c', 'model_providers.pi_claude.name="Pi Claude"',
     '-c', 'model_providers.pi_claude.base_url=' + JSON.stringify(captureUrl + '/v1'), '-c', 'model_providers.pi_claude.wire_api="responses"',

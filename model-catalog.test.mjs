@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeCatalogs } from './proxy/model-catalog.mjs';
 
+import { modelFamilies, withGeminiModels } from './adapters/agy/models.mjs';
+
 const catalog = slugs => ({ models: slugs.map((slug, priority) => ({ slug, priority, visibility: 'list' })) });
 
 test('unknown families and naming conventions appear between latest and legacy groups without suppressing latest models', () => {
@@ -9,11 +11,11 @@ test('unknown families and naming conventions appear between latest and legacy g
   const openai = catalog(['gpt-5.6-sol', 'gpt-9-nebula', 'gpt-6-astra', 'new-openai-name', 'gpt-4o']);
   const models = mergeCatalogs(claude, openai).models;
   assert.deepEqual(models.map(entry => entry.slug), [
-    'anthropic/claude-opus-5-5', 'openai/gpt-6-astra',
+    'anthropic/claude-opus-5-5', 'openai/gpt-6-astra', 'openai/gpt-5.6-sol',
     'anthropic/claude-nova-9', 'anthropic/new-anthropic-name',
     'openai/gpt-9-nebula', 'openai/new-openai-name',
     'anthropic/claude-opus-5', 'anthropic/claude-3-7-sonnet-latest',
-    'openai/gpt-5.6-sol', 'openai/gpt-4o',
+    'openai/gpt-4o',
   ]);
   assert.equal(models.length, claude.models.length + openai.models.length);
 });
@@ -43,9 +45,9 @@ test('latest Anthropic families precede latest OpenAI families, then each provid
   const models = mergeCatalogs(claude, openai).models;
   assert.deepEqual(models.map(entry => entry.slug), [
     'anthropic/claude-fable-5-1', 'anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5', 'anthropic/claude-haiku-5-5',
-    'openai/gpt-6-astra', 'openai/gpt-6.1-sol', 'openai/gpt-6-luna',
+    'openai/gpt-6-astra', 'openai/gpt-6.1-sol', 'openai/gpt-5.6-terra', 'openai/gpt-6-luna',
     'anthropic/claude-fable-5', 'anthropic/claude-opus-5', 'anthropic/claude-opus-4-8', 'anthropic/claude-haiku-4-5',
-    'openai/gpt-6-sol', 'openai/gpt-5.6-sol', 'openai/gpt-5.6-terra',
+    'openai/gpt-6-sol', 'openai/gpt-5.6-sol',
   ]);
   assert.deepEqual(models.map(entry => entry.display_name), models.map(entry => entry.slug));
   assert.deepEqual(models.map(entry => entry.priority), models.map((_, index) => index));
@@ -79,4 +81,18 @@ test('catalog customization retains provider metadata, uses provider priority fo
   assert.deepEqual(models[1].model_messages, openai.models[1].model_messages);
   assert.deepEqual({ claude, openai }, before);
   assert.throws(() => mergeCatalogs(claude, catalog(['gpt-6-astra', 'openai/gpt-6-astra'])), /Duplicate/);
+});
+
+test('picker places one visible release of each family ahead of older releases across providers', () => {
+  const base = mergeCatalogs(catalog(['claude-fable-5-1', 'claude-haiku-5-5', 'claude-fable-5-2',
+    'claude-sonnet-5-5', 'claude-opus-5-5']), catalog(['gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.2-astra']));
+  const families = modelFamilies(['gemini-4-neon-low', 'gemini-3-carbon-low', 'gemini-4-hydrogen-high',
+    'gemini-4-carbon-high', 'gemini-4-carbon-low'].map(modelId => ({ modelId, name: modelId })));
+  const { models } = withGeminiModels(base, families);
+  assert.deepEqual(models.map(entry => entry.slug.split('/')[1]), [
+    'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
+    'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna',
+    'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'claude-fable-5-1', 'gemini-3-carbon',
+  ]);
+  assert.deepEqual(models[8].supported_reasoning_levels.map(level => level.effort), ['low', 'high']);
 });

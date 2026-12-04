@@ -832,7 +832,7 @@ is built (Q7).
 | `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/goal/get`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
-| `model/list` | Forward, then add the `gemini/*` entries. |
+| `model/list` | Forward unchanged. Codex paginates the sorted launcher catalog. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
 | `thread/settings/update` | 3.2. `model: null` keeps the held selection. |
 | `turn/start` | Route (3.2). Always return a turn. |
@@ -1065,7 +1065,7 @@ Current file mapping:
 | --- | --- |
 | `launch.mjs` | `launch.mjs`. When Gemini is available (2.3), it starts the shim and runs the TUI with `--remote`. If not, it starts `codex` directly, as today. `--check`, `--help`, `--version` and `exec` keep their current behavior. |
 | `bridge.mjs`, `extension.ts`, `routing.mjs`, `compaction.mjs`, `usage.mjs`, `limits.mjs`, `backend.mjs` | `proxy/`, with no behavior change. The move changes relative imports, test paths, the `package.json` file list and the extension path that `launch.mjs` gives to Pi. Refactor to the section 2.1 style as each file moves, by the rules in `provider-neutral-refactor.md`. |
-| `model-catalog.mjs` | `proxy/model-catalog.mjs`. The shim adds `gemini/*` entries to `model/list` only, not to the proxy catalog. |
+| `model-catalog.mjs` | `proxy/model-catalog.mjs`. After agy discovery the launcher adds `gemini/*` entries to the catalog file used by the stock app-server. The Responses proxy keeps its own catalog. |
 | `history.mjs`, `HISTORY.md` | stay; add `origin`, `refusal`, `agy-steps`. |
 | `app-server.mjs` | replaced. The class with a mutable pending map is removed. Pure message builders go to `adapters/codex/index.mjs`; the stdio JSON-RPC transport becomes a shell function there, and it forwards server requests. |
 | `gemini-tui/launch.mjs` | split into `session/shim.mjs`, `session/state.mjs` and `adapters/agy/index.mjs`. |

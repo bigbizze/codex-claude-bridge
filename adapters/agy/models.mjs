@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os';
 import { verifyInstallation } from './guard.mjs';
 import { acpCheck } from './acp-check.mjs';
 
+import { sortCatalog } from '../../proxy/model-catalog.mjs';
+
 const order = ['low', 'medium', 'high', 'xhigh'];
 export function modelFamilies(models) {
   const families = new Map();
   for (const { modelId, name } of models) {
-    const match = /^(gemini-4-[a-z0-9-]+)-(low|medium|high|xhigh)$/.exec(modelId);
+    const match = /^(gemini-\d+(?:\.\d+)?-[a-z0-9-]+)-(low|medium|high|xhigh)$/.exec(modelId);
     if (!match) continue;
     const [, family, effort] = match;
     if (!families.has(family)) families.set(family, { model: 'gemini/' + family, displayName: name.replace(/\s*\([^()]*\)$/, ''), ids: {} });
@@ -24,12 +26,15 @@ export function selectModel(families, model, requested) {
   const effort = allowed.findLast(value => order.indexOf(value) <= index) ?? allowed[0];
   return { model, effort, acpModel: family.ids[effort] };
 }
-export function pickerModels(families, base) {
-  return families.map(({ model, displayName, ids }) => ({ ...base, id: model, model, displayName,
-    description: 'Runs in Antigravity CLI', hidden: false, isDefault: false, upgrade: null, upgradeInfo: null,
-    availabilityNux: null, inputModalities: ['text'], supportsPersonality: false, serviceTiers: [], additionalSpeedTiers: [],
-    defaultServiceTier: null, defaultReasoningEffort: order.find(value => ids[value]),
-    supportedReasoningEfforts: order.filter(value => ids[value]).map(reasoningEffort => ({ reasoningEffort, description: reasoningEffort })) }));
+export function withGeminiModels(catalog, families) {
+  const base = catalog.models.find(entry => entry.slug.startsWith('anthropic/'));
+  const entries = families.map(({ model, ids }) => {
+    const efforts = order.filter(value => ids[value]);
+    return { ...base, slug: model, display_name: model, description: 'Runs in Antigravity CLI',
+      visibility: 'list', input_modalities: ['text'], default_reasoning_level: efforts[0],
+      supported_reasoning_levels: efforts.map(effort => ({ effort, description: effort })) };
+  });
+  return sortCatalog([...catalog.models, ...entries]);
 }
 export async function discoverGemini() {
   const facts = await verifyInstallation();

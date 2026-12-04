@@ -8,7 +8,7 @@ import { createLocalCertificates } from './certs.mjs';
 import { codexClient } from './adapters/codex/client.mjs';
 import { createDiagnostics, readWarnings } from './warnings.mjs';
 import { shimLaunch } from './session/router.mjs';
-import { discoverGemini } from './adapters/agy/models.mjs';
+import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-5';
@@ -165,6 +165,7 @@ async function main() {
   let args = [...config, ...userArgs];
   const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
   if (gemini?.families.length) {
+    writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
     closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],

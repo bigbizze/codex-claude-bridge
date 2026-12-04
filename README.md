@@ -122,9 +122,9 @@ and restart the bridge to update that list.
 
 Picker names are the exact provider-prefixed slugs (`anthropic/claude-opus-5-5`,
 `openai/gpt-6-astra`). The order is latest Anthropic families (Fable, Opus,
-Sonnet, Haiku), latest OpenAI families in the newest available GPT generation
-(Astra, Sol, Terra, Luna where present), then unrecognized models grouped by
-provider (Anthropic, OpenAI), then known older Anthropic models and older
+Sonnet, Haiku), latest OpenAI families (Astra, Sol, Terra, Luna), and latest
+available Gemini families (Carbon, Neon, Hydrogen first), then unrecognized models grouped by
+provider, then known older Anthropic models and older
 OpenAI models. New names in either catalog are retained automatically, with
 unrecognized names in provider priority order ahead of known older models.
 Anthropic families use descending versions; older OpenAI models
