@@ -37,16 +37,25 @@ test('two clients share a loaded native thread when Gemini is disabled', {
     if (line === 'Shared app-server listening on ' + socket) { ready = true; break; }
   }
   assert.ok(ready, log);
-  const lease = new WebSocket('ws+unix://' + socket + ':/launch');
-  t.after(() => lease.close());
-  await once(lease, 'open');
-  const leased = once(lease, 'message');
-  lease.send(JSON.stringify(launchPolicy(['-csandbox_mode="read-only"', '--config=approval_policy=on-request']).policy));
-  const first = await socketClient(JSON.parse((await leased)[0]).socket);
-  t.after(() => first.close());
+  async function launcher(args) {
+    const lease = new WebSocket('ws+unix://' + socket + ':/launch');
+    t.after(() => lease.close());
+    await once(lease, 'open');
+    const leased = once(lease, 'message');
+    lease.send(JSON.stringify(launchPolicy(args).policy));
+    const client = await socketClient(JSON.parse((await leased)[0]).socket);
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  }
+  const plain = await launcher([]);
+  const defaults = await plain.call('thread/start', { cwd: dir, sandbox: 'workspace-write' });
+  assert.equal(defaults.sandbox.type, 'dangerFullAccess');
+  assert.equal(defaults.approvalPolicy, 'never');
+  const first = await launcher(['-csandbox_mode="read-only"', '--config=approval_policy=on-request']);
   const second = await socketClient(socket, '/rpc');
   t.after(() => second.close());
-  await Promise.all([first.initialize(), second.initialize()]);
+  await second.initialize();
   const restricted = result => {
     assert.equal(result.sandbox.type, 'readOnly');
     assert.equal(result.approvalPolicy, 'on-request');
@@ -63,14 +72,7 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   await assert.rejects(first.call('thread/settings/update', { threadId: fork.id, model: 'gemini/missing' }), /model is unavailable/);
   await assert.rejects(second.call('thread/resume', { threadId: fork.id, path: thread.path, sandbox: 'danger-full-access' }), /does not match/);
   restricted(await second.call('thread/resume', { threadId: fork.id, path: fork.path }));
-  const automatic = new WebSocket('ws+unix://' + socket + ':/launch');
-  t.after(() => automatic.close());
-  await once(automatic, 'open');
-  const address = once(automatic, 'message');
-  automatic.send(JSON.stringify(launchPolicy(['--approve-for-me']).policy));
-  const reviewer = await socketClient(JSON.parse((await address)[0]).socket);
-  t.after(() => reviewer.close());
-  await reviewer.initialize();
+  const reviewer = await launcher(['--approve-for-me']);
   const reviewed = await reviewer.call('thread/start', { cwd: dir });
   assert.equal(reviewed.approvalsReviewer, 'auto_review');
   assert.equal(reviewed.sandbox.type, 'workspaceWrite');

@@ -141,8 +141,13 @@ export function routeCodex(socket, options, transport) {
         if (method === 'thread/start' || method === 'thread/resume') {
           const selection = method === 'thread/resume' && resumeModel && !params?.model ? { ...params, model: resumeModel } : params ?? {};
           const forwarded = gemini && selection.model?.startsWith('gemini/') ? { ...selection, model: null } : selection;
-          const launch = options.launch;
           const starting = method === 'thread/start' && userThread(forwarded);
+          // The remote TUI supplies its local workspace-write default even on a full-access service.
+          // A launcher lease records the options the user actually passed.
+          const launch = starting && options.launch && options.fullAccessDefault
+            ? { sandbox: options.launch.sandbox ?? 'danger-full-access',
+                settings: { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...options.launch.settings } }
+            : options.launch;
           const settings = userThread(forwarded) && launch?.settings;
           const active = method === 'thread/resume' && options.shared?.running.get(params.threadId);
           if (active) {
