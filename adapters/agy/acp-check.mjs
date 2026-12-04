@@ -1,13 +1,25 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, symlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+
+// On macOS agy keeps its login in the user keychain, which it finds through $HOME/Library/Keychains.
+function linkKeychains(home) {
+  if (process.platform !== 'darwin') return;
+  const target = join(homedir(), 'Library', 'Keychains');
+  const link = join(home, 'Library', 'Keychains');
+  if (!existsSync(target) || existsSync(link)) return;
+  mkdirSync(join(home, 'Library'), { recursive: true });
+  symlinkSync(target, link);
+}
 
 export async function acpCheck(facts, home, cwd, operation, isolated) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(facts.binary)) hash.update(chunk);
   if (hash.digest('hex') !== facts.binaryHash) throw new Error('Antigravity binary changed after verification');
+  if (isolated) linkKeychains(home);
   const env = isolated ? { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, 'config'),
     XDG_CACHE_HOME: join(home, 'cache'), XDG_STATE_HOME: join(home, 'state'), XDG_DATA_HOME: join(home, 'data') }
     : { ...process.env, HOME: home };
