@@ -54,7 +54,7 @@ function ordered(models, provider) {
     return providerPriority(left.entry, right.entry);
   }).map(item => item.entry);
   const top = pinned.filter(([name]) => name === provider)
-    .map(([, family]) => [...latest.values()].find(item => item.version.family.split('-')[0] === family)?.entry).filter(Boolean);
+    .map(([, family]) => latest.get(family)?.entry).filter(Boolean);
   return { top, featured: featured.filter(entry => !top.includes(entry)), unclassified, remaining };
 }
 
@@ -75,7 +75,7 @@ export function sortCatalog(models) {
   const other = models.filter(entry => !Object.hasOwn(tiers, entry.slug.split('/')[0]));
   const providers = Object.keys(tiers);
   const top = pinned.flatMap(([provider, family]) => groups[providers.indexOf(provider)].top
-    .filter(entry => version(entry, provider).family.split('-')[0] === family));
+    .filter(entry => version(entry, provider).family === family));
   const sorted = ['featured', 'unclassified', 'remaining'].flatMap(key => groups.flatMap(group => group[key]));
   return { models: [...top, ...sorted, ...other].map((entry, priority) => ({ ...entry, priority })) };
 }

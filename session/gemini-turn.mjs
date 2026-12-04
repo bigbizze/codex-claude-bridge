@@ -110,7 +110,15 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
         signal, update: update => apply(applyUpdate(turn, update, randomUUID(), Date.now())),
         permission: async request => {
           const cancelled = { outcome: { outcome: 'cancelled' } };
-          if (ctx.approvalPolicy === 'never' || signal.aborted) return cancelled;
+          if (signal.aborted) return cancelled;
+          if (ctx.approvalPolicy === 'never') {
+            const message = 'Gemini requested tool approval. The bridge denied it because the Codex approval policy is never.';
+            if (!warnings.includes(message)) {
+              warnings.push(message);
+              emit('warning', { message });
+            }
+            return cancelled;
+          }
           const deny = request.options.find(option => option.kind === 'reject_once');
           const allow = request.options.find(option => option.kind === 'allow_once');
           if (!deny || !allow) return cancelled;

@@ -95,7 +95,10 @@ Gemini-first thread is named after its first prompt so Codex can save it before 
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool
-activity and permission requests. Press Esc to interrupt. Finish the active
+activity and permission requests. With `--yolo` or an approval policy of
+`never`, the bridge denies Gemini tool requests that require approval and shows
+a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
+directory. The launcher removes that directory on exit. Press Esc to interrupt. Finish the active
 turn before changing providers. Fork and revert are unavailable in mixed
 threads. While Gemini is selected, `/compact` waits for an active Gemini turn to
 finish syncing. The thread’s backing Claude or OpenAI model then summarizes the

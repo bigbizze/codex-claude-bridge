@@ -269,3 +269,12 @@ test('Gemini replies carry their model label when projected for Claude or OpenAI
   assert.deepEqual(toOpenAI(canonical)[1].content.map(part => part.text), [label, 'I am Gemini.']);
   assert.deepEqual(toAnthropic(canonical, model)[1].content.map(part => part.text), [label, 'I am Gemini.']);
 });
+
+test('a foreign refusal alone leaves no attribution message', () => {
+  const canonical = fromResponses([{ role: 'user', content: 'question' },
+    { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'declined' }] }]);
+  canonical.entries[1].refusal.provider = 'google';
+  canonical.entries.splice(1, 0, { kind: 'origin', provider: 'google', model: 'gemini/test' });
+  assert.deepEqual(toAnthropic(canonical, model).map(message => message.role), ['user']);
+  assert.deepEqual(toOpenAI(canonical).map(message => message.role), ['user']);
+});

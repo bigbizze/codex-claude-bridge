@@ -124,19 +124,29 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     }
     if (!thread) return false;
     const active = running.get(params.threadId);
+    if (method === 'thread/unsubscribe') {
+      thread.unsubscribing = true;
+      try {
+        if (active) { active.controller.abort(); await active.done; }
+        const result = await call(method, params);
+        release(params.threadId); threads.delete(params.threadId); reply(id, result); return true;
+      } finally { thread.unsubscribing = false; }
+    }
+    if (method === 'thread/compact/start') {
+      let writer = active;
+      while (writer && !thread.unsubscribing) {
+        await writer.done;
+        writer = running.get(params.threadId);
+      }
+      if (thread.unsubscribing || threads.get(params.threadId) !== thread) {
+        throw new Error('Cannot compact an unsubscribed thread');
+      }
+    }
     if (active) {
-      // The normal history-write path below the router recovers unfinished syncs.
-      // Let the live writer finish before that path inspects its checkpoint.
-      if (method === 'thread/compact/start') await active.done;
       if (method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
-      if (method === 'thread/unsubscribe') { active.controller.abort(); await active.done; }
       if (method === 'turn/steer' || method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
         throw new Error('Finish or interrupt the active Gemini turn first');
       }
-    }
-    if (method === 'thread/unsubscribe') {
-      const result = await call(method, params);
-      release(params.threadId); threads.delete(params.threadId); reply(id, result); return true;
     }
     if (thread.choice && method === 'review/start') throw new Error('Select a Codex or Claude model for this command');
     if (method === 'thread/settings/update') {

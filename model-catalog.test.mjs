@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeCatalogs } from './proxy/model-catalog.mjs';
+import { mergeCatalogs, sortCatalog } from './proxy/model-catalog.mjs';
 
 import { modelFamilies, withGeminiModels } from './adapters/agy/models.mjs';
 
@@ -96,4 +96,11 @@ test('picker places one visible release of each family ahead of older releases a
     'gemini-4-hydrogen', 'claude-fable-5-1', 'gemini-3-carbon',
   ]);
   assert.deepEqual(models[3].supported_reasoning_levels.map(level => level.effort), ['low', 'high']);
+});
+
+test('a variant cannot displace an exact pinned family or fill a missing pin', () => {
+  const slugs = ['gemini-3-carbon-lite', 'gemini-4-neon', 'gemini-4-carbon'];
+  const names = slugs => sortCatalog(slugs.map(name => ({ slug: 'gemini/' + name }))).models.map(m => m.slug.slice(7));
+  assert.deepEqual(names(slugs), [slugs[2], slugs[1], slugs[0]]);
+  assert.deepEqual(names(slugs.slice(0, 2)), [slugs[1], slugs[0]]);
 });

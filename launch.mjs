@@ -169,7 +169,7 @@ async function main() {
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
     closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
-      { env, cwd: overrides.cwd, gemini, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(stateDir, 'app-server.log') });
+      { env, cwd: overrides.cwd, gemini, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') });
     const client = [...overrides.client];
     if (!userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
       try {

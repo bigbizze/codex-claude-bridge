@@ -832,7 +832,7 @@ is built (Q7).
 | `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/goal/get`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
-| `model/list` | Forward unchanged. Codex paginates the sorted launcher catalog. |
+| `model/list` | Clear the Antigravity provider filter so Codex can return the combined catalog. Forward other filters and pagination unchanged. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
 | `thread/settings/update` | 3.2. `model: null` keeps the held selection. |
 | `turn/start` | Route (3.2). Always return a turn. |

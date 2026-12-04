@@ -78,7 +78,8 @@ test('an unavailable backend log leaves the connection usable and records a warn
   assert.match(await readFile(warnings, 'utf8'), /Cannot open backend log/);
 });
 
-test('compaction waits for the Gemini turn to settle before entering native history recovery', async t => {
+for (const unsubscribe of [false, true]) test(
+  unsubscribe ? 'unsubscribe cancels queued compaction' : 'compaction waits for Gemini sync before native history recovery', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bridge-compact-'));
   const id = randomUUID();
   const model = 'gemini/gemini-4-neon';
@@ -88,6 +89,7 @@ test('compaction waits for the Gemini turn to settle before entering native hist
   const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'neon-low' } }] }, dir,
     send: message => events.push(message.method),
     call: async method => {
+      if (method === 'thread/unsubscribe') return {};
       assert.equal(method, 'thread/name/set');
       started.resolve();
       return naming.promise;
@@ -100,8 +102,31 @@ test('compaction waits for the Gemini turn to settle before entering native hist
     .then(handled => { events.push('compact'); return handled; });
   await new Promise(resolve => setImmediate(resolve));
   const forwardedEarly = events.includes('compact');
+  const leaving = unsubscribe && router.handle({ id: 3, method: 'thread/unsubscribe', params: { threadId: id } });
   naming.reject(new Error('fixture turn interrupted'));
+  if (unsubscribe) {
+    await assert.rejects(compact, /unsubscribed/);
+    assert.equal(await leaving, true);
+    return;
+  }
   assert.equal(await compact, false);
   assert.equal(forwardedEarly, false);
   assert.deepEqual(events.slice(-2), ['turn/completed', 'compact']);
+});
+
+test('Gemini model listing retains pagination and other provider filters pass through', async () => {
+  const calls = [];
+  const router = geminiRouting({ dir: '/unused', send: () => {}, call: async (method, params) => calls.push(params) });
+  for (const provider of ['antigravity', 'openai']) {
+    const handled = await router.handle({ id: 1, method: 'model/list', params: { modelProvider: provider, cursor: 'page2', limit: 2 } });
+    assert.equal(handled, provider === 'antigravity');
+  }
+  assert.deepEqual(calls, [{ modelProvider: null, cursor: 'page2', limit: 2 }]);
+});
+
+test('both bypass aliases set the Codex sandbox and approval policy', () => {
+  for (const flag of ['--yolo', '--dangerously-bypass-approvals-and-sandbox']) {
+    assert.deepEqual(shimLaunch([flag], true, true, 'anthropic/test').backend.slice(2),
+      ['-c', 'sandbox_mode="danger-full-access"', '-c', 'approval_policy="never"']);
+  }
 });

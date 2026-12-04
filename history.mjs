@@ -131,19 +131,18 @@ function responseContent(parts, role) {
 // Gemini replies reach Claude and OpenAI models as plain assistant text. Without
 // a label they read them as their own words, so "I am Gemini" becomes a mistake
 // to correct, for example in a compaction summary.
-function labelForeignReplies(entries) {
-  let origin;
-  return entries.map(entry => {
-    if (entry.kind === 'origin') origin = entry;
-    if (origin?.provider !== 'google' || entry.kind !== 'message' || entry.role !== 'assistant') return entry;
-    return { ...entry, content: [{ kind: 'text', text: `[Reply written by ${origin.model || 'a Gemini model'}, a different model in this thread:]` }, ...entry.content] };
-  });
+function attributedContent(entry, origin) {
+  if (origin?.provider !== 'google' || entry.role !== 'assistant' || !entry.content.length) return entry.content;
+  const label = `[Reply written by ${origin.model || 'a Gemini model'}, a different model in this thread:]`;
+  return [{ kind: 'text', text: label }, ...entry.content];
 }
 
 export function toOpenAI(canonical) {
   assertRequest(canonical);
-  return labelForeignReplies(canonical.entries).flatMap(entry => {
-    if (entry.kind === 'origin' || (entry.refusal && entry.refusal.provider !== 'openai')) return [];
+  let origin;
+  return canonical.entries.flatMap(entry => {
+    if (entry.kind === 'origin') { origin = entry; return []; }
+    if (entry.refusal && entry.refusal.provider !== 'openai') return [];
     const native = canonical.source.format === 'responses' ? original(canonical, entry) : null;
     if (entry.kind === 'goal_objective') return [{ ...clone(native), output: typeof native?.output === 'string' && entry.content.every(part => part.kind === 'text')
       ? entry.content.map(part => part.text).join('') : responseContent(entry.content, 'user') }];
@@ -158,7 +157,7 @@ export function toOpenAI(canonical) {
       return text ? [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `Historical reasoning summary:\n${text}` }] }] : [];
     }
     if (entry.kind === 'message') return [{ ...extensions(native, ['type', 'role', 'content']), type: 'message', role: entry.role,
-      content: responseContent(entry.content, entry.role) }];
+      content: responseContent(attributedContent(entry, origin), entry.role) }];
     if (entry.kind === 'agent_message') return [{ ...extensions(native, ['type', 'author', 'recipient', 'content']), type: 'agent_message',
       ...(entry.author !== null ? { author: entry.author } : {}), ...(entry.recipient !== null ? { recipient: entry.recipient } : {}),
       content: responseContent(entry.content, 'user') }];
@@ -220,14 +219,16 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
     if (messages.at(-1)?.role !== 'assistant') messages.push({ role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, usage: emptyUsage(), stopReason: 'stop', timestamp });
     return messages.at(-1);
   };
-  for (let entry of labelForeignReplies(canonical.entries)) {
-    if (entry.kind === 'origin') continue;
+  let origin;
+  for (let entry of canonical.entries) {
+    if (entry.kind === 'origin') { origin = entry; continue; }
     if (entry.kind === 'message' && entry.role === 'assistant') {
       const parts = entry.content.filter(part => part.kind !== 'refusal');
       if (parts.length !== entry.content.length) {
         if (!parts.length) continue;
         entry = { ...entry, content: parts };
       } else if (entry.refusal && entry.refusal.provider !== 'anthropic') continue;
+      entry = { ...entry, content: attributedContent(entry, origin) };
     }
     if (entry.kind === 'tool_definitions') continue;
     if (entry.kind === 'goal_objective') {
