@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
+import { acpPrompt } from '../adapters/agy/prompt.mjs';
 import { acpCheck } from '../adapters/agy/acp-check.mjs';
 import { assertResumable, exportConversation, importConversation } from '../adapters/agy/guard.mjs';
 import { applyUpdate, endTurn } from '../adapters/agy/events.mjs';
@@ -82,7 +83,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
   }
   try {
     await recoverTerminal(ctx);
-    if (!turn.items[0].content.length || turn.items[0].content.some(part => part.type !== 'text')) throw new Error('Gemini accepts text prompts only.');
+    const prompt = await acpPrompt(turn.items[0].content, ctx.cwd, ctx.call);
     await prepareSyncThread(ctx, threadName(turn.items[0].content.map(part => part.text).join(' ')));
     const page = await ctx.call('thread/turns/list', { threadId: ctx.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
     lastTurn = page.data[0];
@@ -106,7 +107,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       signal.throwIfAborted();
       prompted = true;
       checkpoint();
-      const reply = await call('session/prompt', { sessionId, prompt: turn.items[0].content.map(({ text }) => ({ type: 'text', text })) }, {
+      const reply = await call('session/prompt', { sessionId, prompt }, {
         signal, update: update => apply(applyUpdate(turn, update, randomUUID(), Date.now())),
         permission: async request => {
           const cancelled = { outcome: { outcome: 'cancelled' } };
