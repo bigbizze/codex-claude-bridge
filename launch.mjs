@@ -150,12 +150,11 @@ async function main() {
     '-c', 'model_reasoning_effort="medium"',
     '-c', 'web_search="disabled"',
     ...(ready.backendPort ? ['-c', `chatgpt_base_url="https://localhost:${ready.backendPort}/${backendSecret}/backend-api/"`] : []),
-    '-m', model,
   ];
   if (userArgs.length === 1 && userArgs[0] === '--check') {
     const health = await fetch(`http://127.0.0.1:${ready.port}/health`, { headers: { authorization: `Bearer ${token}` } });
     if (!health.ok) throw new Error('Bridge health check failed.');
-    const check = child(stock, [...config, 'debug', 'models'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const check = child(stock, [...config, '-m', model, 'debug', 'models'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = ''; let stderr = '';
     check.process.stdout.on('data', chunk => { output += chunk; });
     check.process.stderr.on('data', chunk => { stderr += chunk; });
@@ -166,7 +165,7 @@ async function main() {
     const missing = openaiCatalog.models.filter(item => !(Array.isArray(parsed) ? parsed : parsed.models).some(loaded => loaded.slug === `openai/${item.slug}`));
     if (missing.length) throw new Error(`Codex did not load OpenAI models: ${missing.map(item => item.slug).join(', ')}`);
     console.log(`Ready: ${model}; medium effort; context ${entry.context_window}; ${openaiCatalog.models.length} OpenAI models; authenticated loopback proxy.`);
-    return await checkUsage(ready, token, config.slice(0, -2), env) ? 0 : 1;
+    return await checkUsage(ready, token, config, env) ? 0 : 1;
   }
   if (userArgs[0] === '--serve') {
     const path = userArgs[1];
@@ -178,7 +177,7 @@ async function main() {
     if (gemini?.families?.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const nativePath = join(runtimeDir, 'native.sock');
     const defaults = fullAccessDefault ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="danger-full-access"'] : [];
-    const native = child(stock, ['--no-daemon', ...config, ...defaults, 'app-server', '--listen', 'unix://' + nativePath],
+    const native = child(stock, ['--no-daemon', ...config, '-m', model, ...defaults, 'app-server', '--listen', 'unix://' + nativePath],
       { env, detached: true, stdio: ['ignore', 'ignore', 'inherit'] });
     const stopped = Promise.race([native.result, pi.result]).then(code => {
       if (closing) return code;
@@ -197,13 +196,13 @@ async function main() {
   }
   const overrides = shimLaunch(userArgs, process.env.CODEX_BRIDGE_GEMINI !== '0',
     process.stdin.isTTY && process.stdout.isTTY, model);
-  let args = [...config, ...userArgs];
+  let args = [...config, '-c', `model=${JSON.stringify(model)}`, ...userArgs];
   const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
   if (gemini?.families?.length) {
     writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
-    closeShim = await listenShim(socket, ['--no-daemon', ...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
+    closeShim = await listenShim(socket, ['--no-daemon', ...config, ...overrides.backend, 'app-server', '--stdio'],
       { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') }, stock);
     const client = [...overrides.client];
     if (client[0] === '-m' && !userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
