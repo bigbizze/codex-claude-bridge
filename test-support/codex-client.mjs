@@ -9,7 +9,7 @@ import { codexClient } from '../adapters/codex/client.mjs';
 import { listenShim } from '../session/shim.mjs';
 
 export async function testClient(args, options) {
-  if (options.env.CODEX_BRIDGE_SHARED_TEST === '1' && !options.gemini) {
+  if (options.env.CODEX_BRIDGE_SHARED_TEST === '1') {
     const native = join(options.cwd, 'native.sock'), path = join(options.cwd, 'shared.sock');
     const command = options.env.CODEX_BRIDGE_STOCK_CODEX || 'codex';
     const daemon = spawn(command, [...args, 'app-server', '--listen', 'unix://' + native],
@@ -56,14 +56,18 @@ export async function socketClient(path, route = '/', close = async () => {}) {
       }
     } finally { await replies.return(); }
   }
-  return { lines, call, answer(id, result) { socket.send(JSON.stringify({ id, result })); }, async initialize() {
-    await call('initialize', { clientInfo: { name: 'bridge-test', version: '1' }, capabilities: { experimentalApi: true } });
-    socket.send(JSON.stringify({ method: 'initialized' }));
-  }, async close() {
+  async function disconnect() {
     if (socket.readyState === WebSocket.CLOSED) return;
     const closed = once(socket, 'close');
     socket.close();
     await closed;
-    await close();
+  }
+  let shutdown;
+  return { lines, call, disconnect, answer(id, result) { socket.send(JSON.stringify({ id, result })); }, async initialize() {
+    await call('initialize', { clientInfo: { name: 'bridge-test', version: '1' }, capabilities: { experimentalApi: true } });
+    socket.send(JSON.stringify({ method: 'initialized' }));
+  }, async close() {
+    await disconnect();
+    await (shutdown ??= close());
   } };
 }

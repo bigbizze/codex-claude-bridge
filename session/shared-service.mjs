@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { dirname } from 'node:path';
 import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
 
+import { sharedGeminiRuntime } from './control.mjs';
 import { routeCodex } from '../adapters/codex/index.mjs';
 
 export async function listenSharedService(path, nativePath, options = {}) {
@@ -12,6 +13,8 @@ export async function listenSharedService(path, nativePath, options = {}) {
     throw new Error('The public socket needs a private directory owned by the current user.');
   }
   const server = createServer((_request, response) => response.writeHead(404).end());
+  const shared = sharedGeminiRuntime(nativePath);
+  const serviceOptions = { ...options, shared };
   const sockets = new WebSocketServer({ server });
   sockets.on('connection', client => {
     client.pause();
@@ -25,7 +28,7 @@ export async function listenSharedService(path, nativePath, options = {}) {
       const stream = createWebSocketStream(upstream, { encoding: 'utf8', decodeStrings: false, readableObjectMode: true });
       stream.on('drain', () => client.resume());
       stream.on('error', () => client.terminate());
-      routeCodex(client, options, {
+      routeCodex(client, serviceOptions, {
         lines: stream, exited: new Promise(resolve => upstream.once('close', resolve)),
         available: () => upstream.readyState === WebSocket.OPEN,
         write: line => stream.write(line), close: () => upstream.terminate(),
@@ -37,6 +40,7 @@ export async function listenSharedService(path, nativePath, options = {}) {
   await once(server, 'listening');
   const close = async () => {
     for (const client of sockets.clients) client.terminate();
+    await shared.close();
     sockets.close();
     await new Promise(resolve => server.close(resolve));
   };

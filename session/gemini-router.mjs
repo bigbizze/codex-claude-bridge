@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { beginTurn, endTurn } from '../adapters/agy/events.mjs';
 import { selectModel } from '../adapters/agy/models.mjs';
-import { readState, updateThreadState } from './sync.mjs';
+import { prepareSyncThread, readState, threadName, updateThreadState } from './sync.mjs';
 import { runGeminiTurn } from './gemini-turn.mjs';
 import { askQuestion, answerQuestion } from './questions.mjs';
 import { acquireWriter } from './writer.mjs';
@@ -18,10 +18,12 @@ function settings(base, choice) {
       model: choice.model, reasoning_effort: choice.effort } } };
 }
 
-export function geminiRouting({ backend, dir, ownerId, call, send, url, token }) {
-  const threads = new Map(), running = new Map(), questions = new Map();
+export function geminiRouting({ backend, dir, ownerId, call, send, url, token, shared }) {
+  const threads = shared?.threads ?? new Map(), running = shared?.running ?? new Map();
+  const questions = shared?.questions ?? new Map(), attached = new Set();
+  const publish = shared?.publish ?? send;
   const helpers = new Map();
-  const writers = new Map();
+  const writers = shared?.writers ?? new Map();
   function own(threadId) {
     if (!writers.has(threadId)) writers.set(threadId, acquireWriter(dir, threadId));
   }
@@ -31,7 +33,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
   }
   const defaultFile = join(dirname(dir), 'gemini-default.json');
   const reply = (id, result) => send({ id, result });
-  const notify = (method, params) => send({ method, params });
+  const notify = (method, params) => publish({ method, params });
   function defaultChoice() {
     try { return JSON.parse(readFileSync(defaultFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   }
@@ -41,10 +43,21 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     try { writeFileSync(tmp, JSON.stringify(choice), { mode: 0o600, flag: 'wx' }); renameSync(tmp, defaultFile); }
     finally { rmSync(tmp, { force: true }); }
   }
-  function start(id, params, thread, model) {
+  async function start(id, params, thread, model) {
     const threadId = params.threadId;
     if (running.has(threadId)) throw new Error('A Gemini turn is already active');
     const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+    let writer;
+    const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
+    const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
+    if (shared) {
+      if (sandbox?.type !== 'dangerFullAccess' || params.permissions ||
+          !['never', 'on-request'].includes(approvalPolicy)) {
+        throw new Error('Gemini requires full filesystem access and a supported approval policy.');
+      }
+      await prepareSyncThread({ path: thread.path, threadId, call }, threadName(params.input?.[0]?.text));
+      writer = await shared.openWriter(threadId);
+    }
     const turn = beginTurn(randomUUID(), params.input, randomUUID(), Date.now());
     const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
     reply(id, { turn: { ...turn, items: [] } });
@@ -59,12 +72,12 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
       let finished;
       try {
         own(threadId);
-        const ctx = { threadId, dir, ownerId, call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
-          approvalPolicy: params.approvalPolicy ?? thread.settings.approvalPolicy, url, token };
+        const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), call: writer?.call ?? call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
+          approvalPolicy, bypass: Boolean(shared && approvalPolicy === 'never'), url, token };
         finished = await runGeminiTurn(ctx, backend, choice, turn, controller.signal, emit,
-          (...args) => askQuestion(questions, send, threadId, turn.id, controller.signal, ...args));
+          (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args));
       } catch (error) { finished = endTurn(turn, 'failed', error, Date.now()).turn; }
-      finally { running.delete(threadId); controller.abort(); }
+      finally { running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
       emit('turn/completed', { turn: finished });
     })();
   }
@@ -75,6 +88,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
       return base;
     }
     const threadId = base.thread.id;
+    attached.add(threadId);
+    shared?.subscribe(threadId, send);
     const state = readState(dir, threadId);
     const saved = state.selection;
     const preferred = defaultChoice();
@@ -89,7 +104,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
       environments: null, summary: null, collaborationMode: base.collaborationMode ?? { mode: 'default', settings: { model: base.model, reasoning_effort: base.reasoningEffort, developer_instructions: null } },
       personality: null };
     if (choice || saved || state.segments.length || state.terminal) own(threadId);
-    if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
+    if ((choice || saved) && !running.has(threadId)) updateThreadState(dir, threadId, { selection: choice });
     threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
     if (!choice) return base;
     return { ...base, model: choice.model, modelProvider: 'antigravity', reasoningEffort: choice.effort,
@@ -99,6 +114,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
   async function handle(message) {
     const { id, method } = message;
     const params = message.params ?? {};
+    if (shared?.requests.has(id) && !attached.has(shared.requests.get(id).params.threadId)) return true;
     if (answerQuestion(questions, message)) return true;
     if (method === 'model/list' && params.modelProvider === 'antigravity') {
       reply(id, await call(method, { ...params, modelProvider: null })); return true;
@@ -116,7 +132,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
       }
       if (edit && defaultChoice()) { const result = await call(method, params); saveDefault(null); reply(id, result); return true; }
     }
-    const thread = threads.get(params.threadId);
+    const thread = attached.has(params.threadId) ? threads.get(params.threadId) : undefined;
     if (!thread && isGemini(selected(params)) && ['thread/settings/update','turn/start'].includes(method)) {
       const model = helpers.get(params.threadId);
       if (!model) throw new Error('Resume the Codex thread before selecting Gemini');
@@ -126,6 +142,12 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     if (!thread) return false;
     const active = running.get(params.threadId);
     if (method === 'thread/unsubscribe') {
+      if (shared) {
+        const result = await call(method, params);
+        attached.delete(params.threadId);
+        shared.detach(params.threadId, send);
+        reply(id, result); return true;
+      }
       thread.unsubscribing = true;
       try {
         if (active) { active.controller.abort(); await active.done; }
@@ -145,7 +167,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     }
     if (active) {
       if (method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
-      if (['thread/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start', 'thread/resume'].includes(method) ||
+      if (['thread/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start'].includes(method) || method === 'thread/resume' && !shared ||
           method === 'turn/steer' || method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
         throw new Error('Finish or interrupt the active Gemini turn first');
       }
@@ -175,7 +197,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
       }
     }
     if (method === 'turn/start' && isGemini(selected(params) ?? thread.choice?.model)) {
-      start(id, params, thread, selected(params) ?? thread.choice.model); return true;
+      await start(id, params, thread, selected(params) ?? thread.choice.model); return true;
     }
     return false;
   }
@@ -188,6 +210,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     return message;
   }
   function beginUnsubscribe(id) {
+    if (shared) return;
     const thread = threads.get(id);
     if (thread && running.has(id)) {
       thread.unsubscribing = true;
@@ -195,6 +218,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token })
     }
   }
   return { handle, opened, notification, own, beginUnsubscribe, isRunning: id => running.has(id), async close() {
+    if (shared) { for (const id of attached) shared.detach(id, send); attached.clear(); return; }
     for (const { controller } of running.values()) controller.abort();
     await Promise.allSettled([...running.values()].map(turn => turn.done));
     for (const threadId of writers.keys()) release(threadId);

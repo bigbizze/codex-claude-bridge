@@ -59,6 +59,9 @@ for (const mode of ['partial', 'absent', 'task_started', 'turn_aborted']) {
       assert.ok(pendingSegment(dir, threadId));
       assert.equal(retries.length, 0);
     } else {
+      await assert.rejects(recoverSync({ ...next, sharedServer: true }), /may still commit/);
+      assert.equal(retries.length, 0);
+      assert.equal(readLedger(dir, threadId).length, 0);
       await recoverSync(next);
       await recoverSync(next);
       assert.equal(retries.length, 1);

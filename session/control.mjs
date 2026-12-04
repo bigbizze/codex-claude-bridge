@@ -1,0 +1,75 @@
+import { once } from 'node:events';
+import WebSocket from 'ws';
+
+// The service owns this subscription until it finishes writing the Gemini turn.
+export async function openRunWriter(nativePath, threadId) {
+  const socket = new WebSocket('ws+unix://' + nativePath + ':/', { handshakeTimeout: 10000 });
+  const pending = new Map();
+  let sequence = 0;
+  function disconnect() {
+    for (const { reject } of pending.values()) reject(new Error('Native history writer disconnected'));
+    pending.clear();
+  }
+  socket.on('error', disconnect);
+  socket.once('close', disconnect);
+  socket.on('message', data => {
+    const message = JSON.parse(data);
+    if (message.method || message.id === undefined) return;
+    const request = pending.get(message.id);
+    if (message.error) request?.reject(new Error(message.error.message));
+    else request?.resolve(message.result);
+  });
+  async function call(method, params) {
+    if (socket.readyState !== WebSocket.OPEN) throw new Error('Native history writer disconnected');
+    const id = ++sequence;
+    const request = Promise.withResolvers();
+    pending.set(id, request);
+    const timer = setTimeout(() => {
+      request.reject(new Error('Native history writer timed out on ' + method));
+      socket.terminate();
+    }, 30000);
+    try {
+      socket.send(JSON.stringify({ id, method, params }));
+      return await request.promise;
+    } finally { clearTimeout(timer); pending.delete(id); }
+  }
+  try {
+    await once(socket, 'open');
+    await call('initialize', { clientInfo: { name: 'bridge-writer', version: '1' }, capabilities: { experimentalApi: true } });
+    socket.send(JSON.stringify({ method: 'initialized' }));
+    await call('thread/resume', { threadId, excludeTurns: true });
+    return { call, close: () => socket.close() };
+  } catch (error) { socket.terminate(); throw error; }
+}
+
+export function sharedGeminiRuntime(nativePath) {
+  const running = new Map(), threads = new Map(), writers = new Map(), subscribers = new Map();
+  const requests = new Map();
+  function release(id) {
+    if (subscribers.get(id)?.size || running.has(id)) return;
+    writers.get(id)?.();
+    writers.delete(id);
+    threads.delete(id);
+    subscribers.delete(id);
+  }
+  function publish(message) {
+    const id = message.params.threadId;
+    if (message.id !== undefined) requests.set(message.id, message);
+    if (message.method === 'serverRequest/resolved') requests.delete(message.params.requestId);
+    for (const send of subscribers.get(id) ?? []) send(message);
+  }
+  return { running, threads, writers, questions: new Map(), pending: new Map(), requests,
+    openWriter: id => openRunWriter(nativePath, id), release, publish,
+    subscribe(id, send) {
+      if (!subscribers.has(id)) subscribers.set(id, new Set());
+      subscribers.get(id).add(send);
+    },
+    detach(id, send) { subscribers.get(id)?.delete(send); release(id); },
+    async close() {
+      for (const { controller } of running.values()) controller.abort();
+      await Promise.allSettled([...running.values()].map(run => run.done));
+      for (const releaseWriter of writers.values()) releaseWriter();
+      writers.clear();
+    },
+  };
+}

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-export async function acpCheck(facts, home, cwd, operation, isolated, signal) {
+export async function acpCheck(facts, home, cwd, operation, isolated, signal, bypass = false) {
   signal?.throwIfAborted();
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(facts.binary, { signal })) hash.update(chunk);
@@ -13,6 +13,7 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal) {
   signal?.throwIfAborted();
   const env = isolated ? process.env : { ...process.env, HOME: home };
   const args = isolated ? ['acp', '--gemini-dir', join(home, '.gemini')] : ['acp'];
+  if (bypass) args.push('--dangerously-skip-permissions');
   const agent = spawn(facts.binary, args, { env, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
   let failure;
   agent.on('error', error => { failure = error; });

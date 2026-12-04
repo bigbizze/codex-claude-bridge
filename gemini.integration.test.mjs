@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { on, once } from 'node:events';
 import { catalog, createBridge, createCodec } from './proxy/bridge.mjs';
-import { testClient } from './test-support/codex-client.mjs';
+import { socketClient, testClient } from './test-support/codex-client.mjs';
 import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 import { readState } from './session/sync.mjs';
 import { databasePath } from './adapters/agy/store.mjs';
@@ -46,7 +47,9 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   const { data } = await client.call('model/list');
   const model = 'gemini/gemini-4-neon';
   assert.ok(data.some(item => item.model === model));
-  const { thread } = await client.call('thread/start', { cwd, historyMode: 'paginated' });
+  const shared = env.CODEX_BRIDGE_SHARED_TEST === '1';
+  const { thread } = await client.call('thread/start', { cwd, historyMode: 'paginated',
+    ...(shared && { sandbox: 'danger-full-access', approvalPolicy: 'never' }) });
   const threadId = thread.id;
   t.after(() => {
     for (const segment of readState(join(cwd, 'threads'), threadId).segments) {
@@ -74,11 +77,40 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   }
   await prompt('Give me the fixture code.');
   await client.call('thread/settings/update', { threadId, model, effort: 'low' });
-  const terminal = await prompt('Reply with the fixture code from the previous assistant message. Do not use tools.');
+  let terminal;
+  if (shared) {
+    const service = client;
+    t.after(() => service.close());
+    const socket = join(cwd, 'shared.sock');
+    const observer = await socketClient(socket);
+    t.after(() => observer.close());
+    await observer.initialize();
+    await observer.call('thread/resume', { threadId });
+    const updates = on(observer.lines, 'line', { signal: AbortSignal.timeout(90000) });
+    const signal = AbortSignal.timeout(90000);
+    try {
+      const { turn } = await client.call('turn/start', { threadId, input: [{ type: 'text',
+        text: 'First use your terminal to run sleep 3. Then reply with only the fixture code from the previous assistant message.' }] });
+      for await (const [line] of updates) {
+        const message = JSON.parse(line);
+        if (message.method === 'turn/completed') assert.fail('Gemini completed before the disconnect test');
+        if (message.method === 'item/started' && message.params.item.type === 'dynamicToolCall') break;
+      }
+      await Promise.all([client.disconnect(), observer.close()]);
+      function saved() {
+        return readState(join(cwd, 'threads'), threadId).segments.flatMap(s => s.display ?? [])
+          .find(record => record.turn.id === turn.id)?.turn;
+      }
+      while (!(terminal = saved())) await sleep(100, undefined, { signal });
+    } finally { await updates.return(); }
+    client = await socketClient(socket);
+  } else {
+    terminal = await prompt('Reply with the fixture code from the previous assistant message. Do not use tools.');
+    await client.close();
+    client = await testClient(args, options);
+  }
   assert.ok(terminal.items.some(item => item.type === 'agentMessage' && item.text.includes(word)));
   assert.equal(calls.length, 1);
-  await client.close();
-  client = await testClient(args, options);
   await client.initialize();
   const resumed = await client.call('thread/resume', { threadId, excludeTurns: true, initialTurnsPage: { limit: 1 } });
   assert.equal(resumed.model, model);
@@ -90,4 +122,8 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   await prompt('Read the previous turn.');
   assert.equal(calls.length, 2);
   assert.match(JSON.stringify(calls[1].messages), /previous assistant message/);
+  if (shared) {
+    const replies = calls[1].messages.filter(m => m.role === 'assistant').flatMap(m => m.content);
+    assert.equal(replies.filter(part => part.type === 'text' && part.text.trim() === word).length, 1);
+  }
 });

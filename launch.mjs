@@ -164,6 +164,10 @@ async function main() {
   if (userArgs[0] === '--serve') {
     const path = userArgs[1];
     if (userArgs.length !== 2 || !path || !isAbsolute(path)) throw new Error('Usage: --serve /absolute/path/to/socket');
+    const gemini = process.env.CODEX_BRIDGE_GEMINI !== '0' && await discoverGemini().catch(error => {
+      console.error('Gemini unavailable: ' + error.message);
+    });
+    if (gemini?.families.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const nativePath = join(runtimeDir, 'native.sock');
     const native = child(stock, ['--no-daemon', ...config, 'app-server', '--listen', 'unix://' + nativePath],
       { env, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -176,7 +180,7 @@ async function main() {
       await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, 50))]);
     }
     const { listenSharedService } = await import('./session/shared-service.mjs');
-    closeShim = await listenSharedService(path, nativePath, { env });
+    closeShim = await listenSharedService(path, nativePath, { env, gemini, captureUrl: `http://127.0.0.1:${ready.port}` });
     console.error('Shared app-server listening on ' + path);
     return stopped;
   }
