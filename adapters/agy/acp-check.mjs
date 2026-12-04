@@ -8,10 +8,10 @@ export async function acpCheck(facts, home, cwd, operation, isolated) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(facts.binary)) hash.update(chunk);
   if (hash.digest('hex') !== facts.binaryHash) throw new Error('Antigravity binary changed after verification');
-  const env = isolated ? { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, 'config'),
-    XDG_CACHE_HOME: join(home, 'cache'), XDG_STATE_HOME: join(home, 'state'), XDG_DATA_HOME: join(home, 'data') }
-    : { ...process.env, HOME: home };
-  const agent = spawn(facts.binary, ['acp'], { env, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
+  // HOME stays real so agy can read its login (the macOS keychain); --gemini-dir keeps its files in the temp home.
+  const env = isolated ? process.env : { ...process.env, HOME: home };
+  const args = isolated ? ['acp', '--gemini-dir', join(home, '.gemini')] : ['acp'];
+  const agent = spawn(facts.binary, args, { env, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
   let failure;
   agent.on('error', error => { failure = error; });
   agent.stdin.on('error', error => { failure = error; });
