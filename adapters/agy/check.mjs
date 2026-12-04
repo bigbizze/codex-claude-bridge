@@ -14,16 +14,22 @@ async function liveCheck(facts) {
   const home = homedir();
   const user = 'Remember user marker ' + randomUUID();
   const assistant = 'Assistant marker ' + randomUUID();
-  const result = 'Tool result marker ' + randomUUID();
-  const callId = randomUUID();
-  const args = { cmd: 'echo fixture' };
   const text = value => [{ kind: 'text', text: value }];
+  const tools = [
+    { name: 'read_file', args: { Path: 'fixture.txt' } },
+    { name: 'exec_command', args: { cmd: 'echo fixture' } },
+    { name: 'apply_patch', args: { input: 'fixture patch' } },
+    { name: 'run_command', args: { CommandLine: 'echo fixture' } },
+    { name: 'read_file', args: { Path: 'empty.txt' }, result: '' },
+  ].map(tool => ({ id: randomUUID(), result: 'Tool result marker ' + randomUUID(), ...tool }));
   let conversationId;
   try {
     ({ conversationId } = await importConversation({ version: 1, scope: 'request', entries: [
       { kind: 'message', role: 'user', content: text(user) },
-      { kind: 'tool_call', callId, name: 'exec_command', arguments: { encoding: 'json', value: JSON.stringify(args) } },
-      { kind: 'tool_result', callId, content: text(result) },
+      ...tools.flatMap(tool => [
+        { kind: 'tool_call', callId: tool.id, name: tool.name, arguments: { encoding: 'json', value: JSON.stringify(tool.args) } },
+        { kind: 'tool_result', callId: tool.id, content: text(tool.result) },
+      ]),
       { kind: 'message', role: 'assistant', content: text(assistant) },
     ] }, { cwd }));
     const params = { sessionId: conversationId };
@@ -43,8 +49,9 @@ async function liveCheck(facts) {
       const row = db.prepare('SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1').get();
       const prompts = row && fromBinary(generationSchema, row.data).chatModel?.messagePrompts;
       if (!prompts?.some(message => message.prompt.includes(user)) || !prompts.some(message => message.prompt.includes(assistant)) ||
-        !prompts.some(message => message.toolCalls.some(tool => tool.id === callId && tool.name === 'exec_command' && JSON.parse(tool.argumentsJson).cmd === args.cmd)) ||
-        !prompts.some(message => message.toolCallId === callId && message.prompt.includes(result))) {
+        !tools.every(tool => prompts.some(message => message.toolCalls.some(call => call.id === tool.id && call.name === tool.name &&
+          call.argumentsJson === JSON.stringify(tool.args))) &&
+          prompts.some(message => message.toolCallId === tool.id && message.prompt.includes(tool.result)))) {
         throw new Error('Antigravity generation metadata did not contain the complete linked fixture');
       }
     } finally { db.close(); }

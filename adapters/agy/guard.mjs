@@ -65,7 +65,7 @@ export function replayEvents(updates) {
   return events;
 }
 
-async function checkReplay(facts, home, cwd, id, plan, isolated) {
+async function checkReplay(facts, home, cwd, id, plan, isolated, signal) {
   const rows = readRows(databasePath(home, id), id);
   if (rows.length !== plan.steps.length || rows.some((row, index) => {
     const step = plan.steps[index];
@@ -93,7 +93,7 @@ async function checkReplay(facts, home, cwd, id, plan, isolated) {
     if (mismatch >= 0 || replay.length !== expected.length) {
       throw new Error(`Antigravity replay differs at event ${mismatch < 0 ? expected.length : mismatch} (${replay.length}/${expected.length} events)`);
     }
-  }, isolated);
+  }, isolated, signal);
 }
 
 const message = (role, text) => ({ kind: 'message', role, content: [{ kind: 'text', text }] });
@@ -110,6 +110,7 @@ function fixtures() {
 }
 
 export async function verifyInstallation(options = {}) {
+  options.signal?.throwIfAborted();
   const facts = installation(options);
   if (existsSync(facts.cache)) return facts;
   const home = mkdtempSync(join(tmpdir(), 'agy-guard-'));
@@ -120,14 +121,14 @@ export async function verifyInstallation(options = {}) {
       const { result } = await call('session/new', { cwd: home, mcpServers: [] });
       const file = databasePath(home, result.sessionId);
       const deadline = Date.now() + 5000;
-      while (!existsSync(file) && Date.now() < deadline) await delay(50);
+      while (!existsSync(file) && Date.now() < deadline) await delay(50, undefined, { signal: options.signal });
       await snapshot(file, template);
       if (readRows(template, result.sessionId).length) throw new Error('Expected an empty Antigravity template');
-    }, true);
+    }, true, options.signal);
     for (const entries of fixtures()) {
       const plan = planImport({ version: 1, scope: 'request', entries });
       const { conversationId } = writeConversation(home, template, plan.steps);
-      await checkReplay(facts, home, home, conversationId, plan, true);
+      await checkReplay(facts, home, home, conversationId, plan, true, options.signal);
     }
     writeFileSync(join(pending, 'verified.json'), JSON.stringify({ key: facts.key, version: facts.version,
       templateHash: hash(readFileSync(template)) }), { mode: 0o600 });
@@ -147,7 +148,7 @@ export async function importConversation(history, options = {}) {
   const home = options.home ?? homedir();
   const imported = writeConversation(home, facts.template, plan.steps);
   try {
-    await checkReplay(facts, home, resolve(options.cwd ?? process.cwd()), imported.conversationId, plan, false);
+    await checkReplay(facts, home, resolve(options.cwd ?? process.cwd()), imported.conversationId, plan, false, options.signal);
     return imported;
   } catch (error) {
     const path = databasePath(home, imported.conversationId);
