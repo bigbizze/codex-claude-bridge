@@ -501,7 +501,7 @@ Continuing after a resume:
 - `agy` manages its own context inside a Gemini segment. The shim does not
   trigger it.
 - While the selected model is `gemini/*`, `/compact` (`thread/compact/start`)
-  runs on the thread's Backend A model, which is never `gemini/*`. The shim
+  waits for the active Gemini turn to finish syncing, then runs on the thread's Backend A model, which is never `gemini/*`. The shim
   rejects `/review` (`review/start`) with a clear message.
 
 **Reading the active Backend A history (Q11, answered).** An import needs the
@@ -839,7 +839,7 @@ is built (Q7).
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |
 | `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. Reject during a Gemini turn. |
-| `thread/compact/start` | Forward. |
+| `thread/compact/start` | Wait for any active Gemini turn to finish syncing, then forward. |
 | `review/start` | Forward. Reject while the selection is `gemini/*`. |
 | `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. |
 | `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments: reject in the first version, with a clear message. |

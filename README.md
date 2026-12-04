@@ -97,7 +97,9 @@ Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 Antigravity runs its own tools under its own permissions. Codex displays tool
 activity and permission requests. Press Esc to interrupt. Finish the active
 turn before changing providers. Fork and revert are unavailable in mixed
-threads. Select OpenAI or Claude before using `/compact` or `/review`.
+threads. While Gemini is selected, `/compact` waits for an active Gemini turn to
+finish syncing. The thread’s backing Claude or OpenAI model then summarizes the
+history. Switch to Claude or OpenAI before using `/review`.
 
 Google expressly permits wrapping the unmodified runtime with a third-party
 UI over ACP. The bridge leaves Google credentials and live tool execution
@@ -122,14 +124,12 @@ choices come from the installed Codex binary's bundled catalog. Upgrade Codex
 and restart the bridge to update that list.
 
 Picker names are the exact provider-prefixed slugs (`anthropic/claude-opus-5-5`,
-`openai/gpt-6-astra`). The order is latest Anthropic families (Fable, Opus,
-Sonnet, Haiku), latest OpenAI families (Astra, Sol, Terra, Luna), and latest
-available Gemini families (Carbon, Neon, Hydrogen first), then unrecognized models grouped by
-provider, then known older Anthropic models and older
-OpenAI models. New names in either catalog are retained automatically, with
-unrecognized names in provider priority order ahead of known older models.
-Anthropic families use descending versions; older OpenAI models
-retain their native catalog priority. Latest entries are selected from available
+`openai/gpt-6-astra`). The picker starts with the latest available release of each
+pinned family, in this order: Claude Fable, Claude Opus, GPT Astra, Gemini
+Carbon, Gemini Neon. Other current families follow, then unrecognized names,
+then older releases. Missing families are skipped. Older Claude releases are
+sorted by family and version; older OpenAI releases keep their catalog priority.
+Latest entries are selected from available
 models, not a fixed list of releases. Hidden models remain hidden. The bridge
 strips `openai/` for upstream requests; existing sessions using unprefixed OpenAI
 slugs still work.
