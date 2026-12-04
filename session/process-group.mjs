@@ -5,7 +5,8 @@ export async function stopProcessGroup(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return;
   function signal(value) {
     try { process.kill(-pid, value); return true; }
-    catch (error) { if (error.code !== 'ESRCH') throw error; return false; }
+    // macOS returns EPERM for a group whose members have all exited but are not yet reaped.
+    catch (error) { if (!['ESRCH', 'EPERM'].includes(error.code)) throw error; return false; }
   }
   for (const action of ['SIGTERM', 'SIGKILL']) {
     if (!signal(action)) return;
