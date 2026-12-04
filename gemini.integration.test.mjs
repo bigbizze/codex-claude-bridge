@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -10,7 +10,17 @@ import { catalog, createBridge, createCodec } from './proxy/bridge.mjs';
 import { socketClient, testClient } from './test-support/codex-client.mjs';
 import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 import { readState } from './session/sync.mjs';
+import { acpPrompt } from './adapters/agy/prompt.mjs';
 import { databasePath } from './adapters/agy/store.mjs';
+
+test('Gemini expands only enabled skills with a matching name and path in the current workspace', async () => {
+  const skill = { type: 'skill', name: 'test', path: '/other/SKILL.md' };
+  const catalog = { data: [
+    { cwd: '/current', skills: [{ ...skill, enabled: false }, { ...skill, path: '/current/SKILL.md', enabled: true }] },
+    { cwd: '/other', skills: [{ ...skill, enabled: true }] },
+  ] };
+  await assert.rejects(acpPrompt([skill], '/current', async () => catalog), /skill is unavailable/);
+});
 
 test('stock app-server client selects Gemini, gets a live turn and resumes its saved items', {
   skip: process.env.CODEX_AGY_LIVE !== '1' || process.env.CODEX_BRIDGE_AGY_IMPORT === '0', timeout: 180000,
@@ -18,6 +28,11 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   const cwd = mkdtempSync(join(tmpdir(), 'bridge-gemini-live-'));
   const env = { ...process.env, CODEX_BRIDGE_GEMINI: '1', CODEX_HOME: cwd, OPENAI_API_KEY: 'local-fixture',
     CODEX_PI_STATE_KEY_FILE: join(cwd, 'key'), CODEX_PI_BRIDGE_TOKEN: 'fixture' };
+  const skillDir = join(cwd, 'skills', 'reply-marker');
+  mkdirSync(skillDir, { recursive: true });
+  const skillPath = join(skillDir, 'SKILL.md');
+  const skillWord = randomBytes(6).toString('hex');
+  writeFileSync(skillPath, '---\nname: reply-marker\ndescription: Return the fixture marker.\n---\nReply with exactly ' + skillWord);
   const gemini = await discoverGemini();
   const claude = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages', input: ['text'], reasoning: true, contextWindow: 1000000 };
   const claudeId = 'anthropic/claude-test';
@@ -58,10 +73,10 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
     }
     rmSync(cwd, { recursive: true, force: true });
   });
-  async function prompt(text) {
+  async function prompt(text, extra = []) {
     const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(110000) });
     try {
-    const result = await client.call('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }] });
+    const result = await client.call('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }, ...extra] });
     for await (const [line] of updates) {
       const message = JSON.parse(line);
       assert.notEqual(message.method, 'item/commandExecution/requestApproval');
@@ -148,4 +163,9 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
     const replies = calls[1].messages.filter(m => m.role === 'assistant').flatMap(m => m.content);
     assert.equal(replies.filter(part => part.type === 'text' && part.text.trim() === word).length, 1);
   }
+  await client.call('thread/settings/update', { threadId, model, effort: 'low' });
+  const skill = { type: 'skill', name: 'reply-marker', path: skillPath };
+  const reply = await prompt('Use the selected skill. Reply with its marker only.', [skill]);
+  assert.ok(reply.items.some(item => item.type === 'agentMessage' && item.text.includes(skillWord)));
+  assert.deepEqual(reply.items[0].content.at(-1), skill);
 });
