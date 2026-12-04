@@ -78,7 +78,18 @@ async function checkReplay(facts, home, cwd, id, plan, isolated) {
   await acpCheck(facts, home, cwd, async call => {
     const { updates } = await call('session/load', { sessionId: id, cwd, mcpServers: [] });
     const replay = replayEvents(updates);
-    const mismatch = expected.findIndex((event, index) => !isDeepStrictEqual(event, replay[index]));
+    const mismatch = expected.findIndex((event, index) => {
+      const actual = replay[index];
+      if (event.kind !== 'tool' || !actual || !Object.hasOwn(event, 'text')) return !isDeepStrictEqual(event, actual);
+      // ACP renders tool results for the UI. The stored payload above carries
+      // the complete result even for tool kinds without an ACP output renderer.
+      const { text, ...header } = event;
+      if (!Object.hasOwn(actual, 'text')) return !isDeepStrictEqual(header, actual);
+      if (event.name === 'run_command' && typeof actual.text === 'object') {
+        return !isDeepStrictEqual({ ...header, text: { output: text } }, actual);
+      }
+      return !isDeepStrictEqual(event, actual);
+    });
     if (mismatch >= 0 || replay.length !== expected.length) {
       throw new Error(`Antigravity replay differs at event ${mismatch < 0 ? expected.length : mismatch} (${replay.length}/${expected.length} events)`);
     }
@@ -90,7 +101,11 @@ function fixtures() {
   const user = message('user', 'Read the fixture.');
   const call = { kind: 'tool_call', callId: 'bridge-fixture', name: 'read_file', arguments: { encoding: 'json', value: '{"Path":"fixture.txt"}' } };
   const result = { kind: 'tool_result', callId: call.callId, content: [{ kind: 'text', text: 'fixture result' }] };
-  return [[user, message('assistant', 'Fixture answer.')], [user, call, result], [user, call],
+  const tools = ['exec_command', 'apply_patch', 'run_command', 'read_file'].flatMap((name, index) => {
+    const callId = 'check-' + index;
+    return [{ ...call, name, callId }, { ...result, callId, content: [{ kind: 'text', text: name === 'read_file' ? '' : 'ok' }] }];
+  });
+  return [[user, ...tools], [user, message('assistant', 'Fixture answer.')], [user, call, result], [user, call],
     Array.from({ length: 128 }, (_, index) => message(index % 2 ? 'assistant' : 'user', 'Replay fixture ' + index))];
 }
 

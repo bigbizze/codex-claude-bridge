@@ -16,13 +16,13 @@ async function liveCheck(facts) {
   const assistant = 'Assistant marker ' + randomUUID();
   const result = 'Tool result marker ' + randomUUID();
   const callId = randomUUID();
-  const args = { Path: 'fixture.txt' };
+  const args = { cmd: 'echo fixture' };
   const text = value => [{ kind: 'text', text: value }];
   let conversationId;
   try {
     ({ conversationId } = await importConversation({ version: 1, scope: 'request', entries: [
       { kind: 'message', role: 'user', content: text(user) },
-      { kind: 'tool_call', callId, name: 'read_file', arguments: { encoding: 'json', value: JSON.stringify(args) } },
+      { kind: 'tool_call', callId, name: 'exec_command', arguments: { encoding: 'json', value: JSON.stringify(args) } },
       { kind: 'tool_result', callId, content: text(result) },
       { kind: 'message', role: 'assistant', content: text(assistant) },
     ] }, { cwd }));
@@ -43,7 +43,7 @@ async function liveCheck(facts) {
       const row = db.prepare('SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1').get();
       const prompts = row && fromBinary(generationSchema, row.data).chatModel?.messagePrompts;
       if (!prompts?.some(message => message.prompt.includes(user)) || !prompts.some(message => message.prompt.includes(assistant)) ||
-        !prompts.some(message => message.toolCalls.some(tool => tool.id === callId && tool.name === 'read_file' && JSON.parse(tool.argumentsJson).Path === args.Path)) ||
+        !prompts.some(message => message.toolCalls.some(tool => tool.id === callId && tool.name === 'exec_command' && JSON.parse(tool.argumentsJson).cmd === args.cmd)) ||
         !prompts.some(message => message.toolCallId === callId && message.prompt.includes(result))) {
         throw new Error('Antigravity generation metadata did not contain the complete linked fixture');
       }
