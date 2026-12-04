@@ -7,8 +7,13 @@ export async function stopProcessGroup(pid) {
     try { process.kill(-pid, value); return true; }
     catch (error) { if (error.code !== 'ESRCH') throw error; return false; }
   }
-  if (!signal('SIGTERM')) return;
-  const deadline = Date.now() + 2000;
-  while (signal(0) && Date.now() < deadline) await delay(25);
-  if (Date.now() >= deadline) signal('SIGKILL');
+  for (const action of ['SIGTERM', 'SIGKILL']) {
+    if (!signal(action)) return;
+    const deadline = Date.now() + 2000;
+    do {
+      if (!signal(0)) return;
+      await delay(25);
+    } while (Date.now() < deadline);
+  }
+  if (signal(0)) throw new Error('Could not confirm app-server process group exit: ' + pid);
 }

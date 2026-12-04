@@ -41,7 +41,7 @@ async function cleanup() {
     if (closeShim) await closeShim();
     for (const entry of [...children].reverse()) {
       if (entry.detached) {
-        await stopProcessGroup(entry.process.pid);
+        await stopProcessGroup(entry.process.pid).catch(error => console.error(error.message));
         await entry.result.catch(() => {});
         continue;
       }

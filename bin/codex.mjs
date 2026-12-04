@@ -16,7 +16,8 @@ async function main() {
     if (!launch.stock) {
       lease = new WebSocket('ws+unix://' + socket + ':/launch', { handshakeTimeout: 5000 });
       await once(lease, 'open');
-      const options = { signal: AbortSignal.timeout(5000) };
+      const handshake = new AbortController();
+      const options = { signal: AbortSignal.any([handshake.signal, AbortSignal.timeout(5000)]) };
       const reply = Promise.race([once(lease, 'message', options), once(lease, 'close', options).then(([code, reason]) => {
         throw new Error(reason.toString() || 'Launch connection closed (' + code + ')');
       })]);
@@ -24,8 +25,10 @@ async function main() {
       const [data] = await reply.catch(error => {
         if (options.signal.aborted) throw new Error('Timed out waiting for the bridge launch socket');
         throw error;
-      });
+      }).finally(() => handshake.abort());
       socket = JSON.parse(data).socket;
+      // A lease can fail after the handshake timer and its temporary listeners expire.
+      lease.on('error', error => console.error('codex: launch connection failed: ' + error.message));
     }
     child = spawn(stock, launch.stock ? args : ['--remote', 'unix://' + socket, ...launch.client], { stdio: 'inherit' });
     const terminate = () => child.kill('SIGTERM');

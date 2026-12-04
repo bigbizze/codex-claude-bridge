@@ -53,17 +53,21 @@ export function connectCodex(socket, command, args, options) {
   backend.on('error', error => { console.error(error.message); socket.terminate(); });
   backend.stdin.on('error', () => socket.terminate());
   backend.stdin.on('drain', () => socket.resume());
-  let stopping;
+  // Either endpoint can exit first. Helpers can keep stdout open after the backend exits.
+  const stopping = new Promise(resolve => {
+    backend.once('exit', resolve);
+    backend.once('error', resolve);
+    socket.once('close', resolve);
+  }).then(() => stopProcessGroup(backend.pid));
   const routed = routeCodex(socket, { ...options, writerGroup: backend.pid }, {
     lines, exited, available: () => backend.exitCode === null && !backend.signalCode && !backend.stdin.destroyed,
     write: line => backend.stdin.write(line + '\n'),
     close() {
       lines.close();
       backend.stdin.end();
-      stopping = stopProcessGroup(backend.pid);
     },
   });
-  return routed.then(() => stopping);
+  return Promise.all([routed, stopping]);
 }
 
 export function routeCodex(socket, options, transport) {
@@ -105,13 +109,13 @@ export function routeCodex(socket, options, transport) {
   const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message } });
   const disconnect = () => socket.terminate();
   socket.on('error', disconnect);
-  let closing;
-  socket.once('close', () => {
-    closing = gemini?.close();
+  const closing = new Promise(resolve => socket.once('close', () => {
+    const closed = gemini?.close();
     for (const settle of internal.values()) settle({ error: { message: 'Codex writer disconnected' } });
     internal.clear();
     transport.close();
-  });
+    resolve(closed);
+  }));
   async function dispatch(line, message) {
     if (socket.readyState !== socket.OPEN) return;
     const { method, id } = message;
@@ -273,5 +277,5 @@ export function routeCodex(socket, options, transport) {
       socket.close();
     } catch { disconnect(); }
   })();
-  return exited.then(() => closing);
+  return Promise.all([exited, closing]);
 }

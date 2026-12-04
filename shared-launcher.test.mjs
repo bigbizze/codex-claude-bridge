@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { WebSocketServer } from 'ws';
 
-test('launcher holds the lease until the foreground child finishes handling SIGINT', { timeout: 10000 }, async t => {
+test('launcher lets the foreground child finish after SIGINT and a lease protocol error', { timeout: 10000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bridge-interrupt-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const socket = join(dir, 'bridge.sock');
@@ -44,6 +44,9 @@ test('launcher holds the lease until the foreground child finishes handling SIGI
   process.kill(-launcher.pid, 'SIGINT');
   assert.equal(String((await interrupted)[0]).trim(), 'interrupted');
   assert.equal(lease.readyState, lease.OPEN);
+  const lost = once(lease, 'close');
+  lease.send(Buffer.from([0xff]), { binary: false });
+  await lost;
   launcher.stdin.end('finish');
   assert.deepEqual(await exit, [42, null]);
 });

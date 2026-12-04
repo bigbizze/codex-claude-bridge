@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { once, on } from 'node:events';
+import { EventEmitter, once, on } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import { connectCodex } from './adapters/codex/index.mjs';
 import { listenShim } from './session/shim.mjs';
 import { randomUUID } from 'node:crypto';
 import { sharedGeminiRuntime } from './session/control.mjs';
@@ -239,4 +240,32 @@ test('a failed resume cannot receive or answer a Gemini approval; a successful r
   await router.handle(response);
   assert.equal(await answer, 'yes');
   assert.equal(events.at(-1).method, 'serverRequest/resolved');
+});
+
+test('stdio shutdown waits for the socket and for a helper left behind by the backend', { timeout: 10000 }, async t => {
+  const socket = new EventEmitter();
+  const closing = Promise.withResolvers();
+  let group;
+  Object.assign(socket, {
+    send(line, done) { group = Number(line); done(); },
+    close() { closing.resolve(); },
+    terminate() { socket.emit('close'); },
+  });
+  const helper = "process.on('SIGTERM', () => {}); process.send('ready'); setInterval(() => {}, 1000);";
+  const fixture = `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}],
+      { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    child.once('message', () => { console.log(process.pid); child.disconnect(); child.unref(); });
+  `;
+  const closed = connectCodex(socket, process.execPath, ['-e', fixture], {});
+  t.after(() => {
+    if (group > 1) {
+      try { process.kill(-group, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  });
+  await closing.promise;
+  assert.ok(group > 1);
+  socket.emit('close');
+  await closed;
+  assert.throws(() => process.kill(-group, 0), { code: 'ESRCH' });
 });
