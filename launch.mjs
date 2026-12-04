@@ -3,10 +3,12 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync, readFileSync, chmodSync, mkdtempSync, rmSync, existsSync, linkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { createLocalCertificates } from './certs.mjs';
 import { codexClient } from './adapters/codex/client.mjs';
 import { createDiagnostics, readWarnings } from './warnings.mjs';
+import { stopProcessGroup } from './session/process-group.mjs';
+import { stockCodex } from './session/stock.mjs';
 import { shimLaunch } from './session/router.mjs';
 import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
@@ -28,7 +30,7 @@ function child(command, args, options) {
   });
   // Avoid unhandled rejections if startup fails before the caller awaits result.
   result.catch(() => {});
-  const entry = { process, result };
+  const entry = { process, result, detached: options.detached };
   children.push(entry);
   return entry;
 }
@@ -38,6 +40,11 @@ async function cleanup() {
   closing = (async () => {
     if (closeShim) await closeShim();
     for (const entry of [...children].reverse()) {
+      if (entry.detached) {
+        await stopProcessGroup(entry.process.pid).catch(error => console.error(error.message));
+        await entry.result.catch(() => {});
+        continue;
+      }
       if (entry.process.exitCode !== null || entry.process.signalCode !== null) continue;
       entry.process.kill('SIGTERM');
       const timer = setTimeout(() => entry.process.kill('SIGKILL'), 2000);
@@ -60,10 +67,11 @@ for (const [signal, code] of [['SIGHUP', 129], ['SIGTERM', 143]]) {
 process.on('SIGINT', () => { if (!codex) cleanup().then(() => process.exit(130)); });
 
 async function main() {
+  const stock = stockCodex();
   const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'codex-claude-bridge');
   if (userArgs.length === 1 && ['--version', '-V', '--help', '-h'].includes(userArgs[0])) {
     if (['--help', '-h'].includes(userArgs[0])) console.log('Bridge check: codex-claude --check');
-    codex = child('codex', userArgs, { stdio: 'inherit' });
+    codex = child(stock, userArgs, { stdio: 'inherit' });
     return codex.result;
   }
   if (!model.startsWith('anthropic/')) throw new Error('CODEX_CLAUDE_MODEL must name an anthropic/ model.');
@@ -80,7 +88,7 @@ async function main() {
   if (readFileSync(keyFile).length !== 32) throw new Error('The bridge reasoning key must contain 32 bytes.');
   chmodSync(keyFile, 0o600);
   runtimeDir = mkdtempSync(join(tmpdir(), 'codex-claude-'));
-  const nativeModels = child('codex', ['-c', 'model_provider="openai"', 'debug', 'models', '--bundled'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const nativeModels = child(stock, ['-c', 'model_provider="openai"', 'debug', 'models', '--bundled'], { stdio: ['ignore', 'pipe', 'pipe'] });
   let nativeCatalogText = '';
   let nativeCatalogError = '';
   nativeModels.process.stdout.on('data', chunk => { nativeCatalogText += chunk; });
@@ -147,7 +155,7 @@ async function main() {
   if (userArgs.length === 1 && userArgs[0] === '--check') {
     const health = await fetch(`http://127.0.0.1:${ready.port}/health`, { headers: { authorization: `Bearer ${token}` } });
     if (!health.ok) throw new Error('Bridge health check failed.');
-    const check = child('codex', [...config, 'debug', 'models'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const check = child(stock, [...config, 'debug', 'models'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = ''; let stderr = '';
     check.process.stdout.on('data', chunk => { output += chunk; });
     check.process.stderr.on('data', chunk => { stderr += chunk; });
@@ -160,16 +168,43 @@ async function main() {
     console.log(`Ready: ${model}; medium effort; context ${entry.context_window}; ${openaiCatalog.models.length} OpenAI models; authenticated loopback proxy.`);
     return await checkUsage(ready, token, config.slice(0, -2), env) ? 0 : 1;
   }
+  if (userArgs[0] === '--serve') {
+    const path = userArgs[1];
+    const fullAccessDefault = userArgs.length === 3 && userArgs[2] === '--yolo';
+    if ((!fullAccessDefault && userArgs.length !== 2) || !path || !isAbsolute(path)) throw new Error('Usage: --serve /absolute/path/to/socket [--yolo]');
+    const gemini = process.env.CODEX_BRIDGE_GEMINI === '0' ? undefined : await discoverGemini().catch(error => {
+      console.error('Gemini unavailable: ' + error.message);
+    });
+    if (gemini?.families?.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
+    const nativePath = join(runtimeDir, 'native.sock');
+    const defaults = fullAccessDefault ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="danger-full-access"'] : [];
+    const native = child(stock, ['--no-daemon', ...config, ...defaults, 'app-server', '--listen', 'unix://' + nativePath],
+      { env, detached: true, stdio: ['ignore', 'ignore', 'inherit'] });
+    const stopped = Promise.race([native.result, pi.result]).then(code => {
+      if (closing) return code;
+      throw new Error('Shared service backend exited with code ' + code);
+    });
+    stopped.catch(() => {});
+    const deadline = Date.now() + 30000;
+    while (!existsSync(nativePath)) {
+      if (Date.now() >= deadline) throw new Error('Timed out waiting for the native app-server socket');
+      await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, 50))]);
+    }
+    const { listenSharedService } = await import('./session/shared-service.mjs');
+    closeShim = await listenSharedService(path, nativePath, { env, fullAccessDefault, gemini: gemini ?? { families: [] }, writerGroup: native.process.pid, captureUrl: `http://127.0.0.1:${ready.port}` });
+    console.error('Shared app-server listening on ' + path);
+    return stopped;
+  }
   const overrides = shimLaunch(userArgs, process.env.CODEX_BRIDGE_GEMINI !== '0',
     process.stdin.isTTY && process.stdout.isTTY, model);
   let args = [...config, ...userArgs];
   const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
-  if (gemini?.families.length) {
+  if (gemini?.families?.length) {
     writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
-    closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
-      { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') });
+    closeShim = await listenShim(socket, ['--no-daemon', ...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
+      { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') }, stock);
     const client = [...overrides.client];
     if (client[0] === '-m' && !userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
       try {
@@ -181,7 +216,7 @@ async function main() {
   } else if (overrides && process.env.CODEX_PI_DEBUG) {
     console.error('agy acp initialization unavailable. Starting Codex directly.');
   }
-  codex = child('codex', args, { env, stdio: 'inherit' });
+  codex = child(stock, args, { env, stdio: 'inherit' });
   // If Pi fails during the session, terminate the client instead of leaving it retrying a dead port.
   pi.result.then(() => { if (!closing && codex.process.exitCode === null) codex.process.kill('SIGTERM'); });
   return codex.result;

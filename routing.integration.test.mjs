@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { testClient } from './test-support/codex-client.mjs';
+import { socketClient, testClient } from './test-support/codex-client.mjs';
 import { createBridge, createCodec, catalog } from './proxy/bridge.mjs';
 import { mergeCatalogs } from './proxy/model-catalog.mjs';
 import { pathToFileURL } from 'node:url';
@@ -141,6 +141,21 @@ test(`real Codex lists both providers and switches the same persisted thread wit
     } finally { clearTimeout(timer); client.lines.off('line', onLine); }
   }
   for (const [index, selected] of [modelId, openaiId, openaiId, modelId, openaiId, modelId].entries()) {
+    if (index === 1 && env.CODEX_BRIDGE_SHARED_TEST === '1') {
+      const owner = client;
+      const attached = await socketClient(join(dir, 'shared.sock'));
+      try {
+        await attached.initialize();
+        await attached.call('thread/resume', { threadId: source.id });
+        client = attached;
+        turnIds.push(await runTurn('turn/start', { threadId: source.id, model: selected,
+          input: [{ type: 'text', text: 'Recall the marker.' }] }));
+      } finally {
+        client = owner;
+        await attached.close();
+      }
+      continue;
+    }
     if (index === 3 || index === 5) {
       await client.close();
       client = await testClient(args, { env, cwd: dir });

@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { once, on } from 'node:events';
+import { EventEmitter, once, on } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import { connectCodex } from './adapters/codex/index.mjs';
 import { listenShim } from './session/shim.mjs';
 import { randomUUID } from 'node:crypto';
+import { sharedGeminiRuntime } from './session/control.mjs';
+import { askQuestion } from './session/questions.mjs';
 import { geminiRouting } from './session/gemini-router.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
 import { selectModel } from './adapters/agy/models.mjs';
@@ -100,6 +103,10 @@ for (const unsubscribe of [false, true]) test(
   router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
   await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'hello' }] } });
   await started.promise;
+  const count = events.length;
+  await assert.rejects(router.handle({ id: 5, method: 'turn/start',
+    params: { threadId: id, model, input: [{ type: 'text', text: 'busy' }] } }), /already active/);
+  assert.equal(events.length, count);
   for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert']) {
     await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn/);
   }
@@ -158,8 +165,12 @@ test('resume validates saved models and honors an explicit native selection unde
     assert.equal(readState(dir, threadId).selection, null);
     await second.close();
     updateThreadState(dir, threadId, { selection: { model: 'gemini/removed' } });
-    assert.equal(first.opened('thread/resume', {}, base).model, base.model);
-    assert.equal(readState(dir, threadId).selection, null);
+    const resumed = first.opened('thread/resume', {}, base);
+    assert.equal(resumed.model, 'gemini/removed');
+    assert.equal(resumed.collaborationMode.settings.model, resumed.model);
+    assert.equal(readState(dir, threadId).selection.model, 'gemini/removed');
+    await assert.rejects(first.handle({ id: 2, method: 'turn/start',
+      params: { threadId, input: [{ type: 'text', text: 'continue' }] } }), /unavailable/);
   } finally { await first.close(); await second.close(); }
 });
 
@@ -198,4 +209,63 @@ test('pipelined turn uses the native model after a switch and receives one nativ
     if (msg.id === 3) { assert.equal(msg.result.routed, 'native'); break; }
   }
   assert.deepEqual(settings, ['native']);
+});
+
+test('a failed resume cannot receive or answer a Gemini approval; a successful retry can', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-approval-'));
+  const threadId = randomUUID(), turnId = randomUUID();
+  const base = { thread: { id: threadId }, model: 'openai/test' };
+  const shared = sharedGeminiRuntime();
+  const events = [];
+  const send = message => events.push(message);
+  const router = geminiRouting({ dir, shared, backend: { families: [] }, send });
+  t.after(async () => { await router.close(); await shared.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const failed = shared.stageAttach(threadId, send);
+  assert.throws(() => router.opened('thread/resume', { model: 'gemini/missing' }, base), /unavailable/);
+  failed(false);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const answer = askQuestion(shared.questions, shared.publish, threadId, turnId, controller.signal, 'item', 'Allow?', ['yes']);
+  const [requestId] = shared.requests.keys();
+  const response = { id: requestId, result: { answers: { choice: { answers: ['yes'] } } } };
+  await router.handle(response);
+  assert.ok(shared.questions.has(requestId));
+  assert.deepEqual(events, []);
+
+  const retry = shared.stageAttach(threadId, send);
+  router.opened('thread/resume', {}, base);
+  retry(true);
+  assert.deepEqual(events.map(m => m.id), [requestId]);
+  await router.handle(response);
+  assert.equal(await answer, 'yes');
+  assert.equal(events.at(-1).method, 'serverRequest/resolved');
+});
+
+test('stdio shutdown waits for the socket and for a helper left behind by the backend', { timeout: 10000 }, async t => {
+  const socket = new EventEmitter();
+  const closing = Promise.withResolvers();
+  let group;
+  Object.assign(socket, {
+    send(line, done) { group = Number(line); done(); },
+    close() { closing.resolve(); },
+    terminate() { socket.emit('close'); },
+  });
+  const helper = "process.on('SIGTERM', () => {}); process.send('ready'); setInterval(() => {}, 1000);";
+  const fixture = `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}],
+      { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    child.once('message', () => { console.log(process.pid); child.disconnect(); child.unref(); });
+  `;
+  const closed = connectCodex(socket, process.execPath, ['-e', fixture], {});
+  t.after(() => {
+    if (group > 1) {
+      try { process.kill(-group, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  });
+  await closing.promise;
+  assert.ok(group > 1);
+  socket.emit('close');
+  await closed;
+  assert.throws(() => process.kill(-group, 0), { code: 'ESRCH' });
 });

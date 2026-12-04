@@ -24,7 +24,7 @@ export function planImport(history) {
   const replay = [];
   const calls = new Map();
   const answered = new Set();
-  let origin;
+  let origin, assistantSpoke = false;
   function result(call, text, failed) {
     const args = JSON.parse(call.argumentsJson);
     steps.push({ type: stepTypes.CORTEX_STEP_TYPE_GENERIC, status: failed ? error : done, metadata: { toolCall: call },
@@ -50,7 +50,9 @@ export function planImport(history) {
       const user = entry.role === 'user';
       steps.push(user ? { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done, userInput: { userResponse: text, items: [{ text }] } }
         : { type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE, status: done, plannerResponse: { response: text } });
-      replay.push({ kind: entry.role, text });
+      // ACP separates successive assistant messages in a user turn with a blank line.
+      replay.push({ kind: entry.role, text: !user && assistantSpoke ? '\n\n' + text : text });
+      assistantSpoke = !user;
     } else if (entry.kind === 'tool_call') {
       const call = toolCall(entry);
       if (!call.id || !call.name || calls.has(call.id)) throw new Error('Invalid or duplicate tool call');

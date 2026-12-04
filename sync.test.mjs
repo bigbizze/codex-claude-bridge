@@ -59,6 +59,9 @@ for (const mode of ['partial', 'absent', 'task_started', 'turn_aborted']) {
       assert.ok(pendingSegment(dir, threadId));
       assert.equal(retries.length, 0);
     } else {
+      await assert.rejects(recoverSync({ ...next, sharedServer: true }), /may still commit/);
+      assert.equal(retries.length, 0);
+      assert.equal(readLedger(dir, threadId).length, 0);
       await recoverSync(next);
       await recoverSync(next);
       assert.equal(retries.length, 1);
@@ -84,7 +87,7 @@ test('the shim resumes a new thread after a disconnect before its very first inj
     t.after(() => client.close());
     await client.initialize();
     const { thread } = await client.call('thread/start', { cwd });
-    const ctx = { dir, path: thread.path, threadId: thread.id, ownerId: randomUUID(), call: (method, params) => {
+    const ctx = { dir, path: thread.path, threadId: thread.id, ownerId: randomUUID(), writerGroup: client.writerGroup, call: (method, params) => {
       if (method === 'thread/inject_items') throw new Error('disconnected');
       return client.call(method, params);
     } };

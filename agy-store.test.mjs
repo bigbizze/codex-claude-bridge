@@ -58,7 +58,7 @@ test('Gemini import retains same-provider refusals and the ordinary text of mixe
   const own = { ...mixed, content: [refusal], refusal: { provider: 'google' } };
   const foreign = { ...mixed, content: [refusal] };
   const input = history([foreign, mixed, own]);
-  assert.deepEqual(planImport(input).replay.map(e => e.text), ['visible','declined']);
+  assert.deepEqual(planImport(input).steps.map(step => step.plannerResponse.response), ['visible','declined']);
   assert.equal(mixed.content.length, 2);
   assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'image' }, refusal] }])), /requires text/);
 });

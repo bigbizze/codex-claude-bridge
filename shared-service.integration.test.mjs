@@ -1,0 +1,199 @@
+import WebSocket from 'ws';
+import { createServer } from 'node:http';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once, on } from 'node:events';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { test } from 'node:test';
+import { launchPolicy } from './session/launch-policy.mjs';
+import { acquireWriter } from './session/writer.mjs';
+import { updateThreadState } from './session/sync.mjs';
+import { listenSharedService } from './session/shared-service.mjs';
+import { testClient, socketClient } from './test-support/codex-client.mjs';
+
+test('two clients share a loaded native thread when Gemini is disabled', {
+  skip: process.env.CODEX_ROUTING_INTEGRATION !== '1', timeout: 45000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-shared-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const home = join(dir, 'codex');
+  await mkdir(home);
+  await writeFile(join(home, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }));
+  const socket = join(dir, 'bridge.sock');
+  const service = spawn(process.execPath, [new URL('./launch.mjs', import.meta.url).pathname, '--serve', socket, '--yolo'], {
+    cwd: dir, stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: join(dir, 'state'), CODEX_BRIDGE_GEMINI: '0',
+      PI_CODING_AGENT_DIR: join(dir, 'pi'), ANTHROPIC_API_KEY: 'fixture', OPENAI_API_KEY: 'fixture' },
+  });
+  const closed = once(service, 'close');
+  t.after(async () => { service.kill(); await closed; });
+  const lines = createInterface({ input: service.stderr });
+  let ready = false, log = '';
+  for await (const line of lines) {
+    log += line + '\n';
+    if (line === 'Shared app-server listening on ' + socket) { ready = true; break; }
+  }
+  assert.ok(ready, log);
+  async function launcher(args) {
+    const lease = new WebSocket('ws+unix://' + socket + ':/launch');
+    t.after(() => lease.close());
+    await once(lease, 'open');
+    const leased = once(lease, 'message');
+    lease.send(JSON.stringify(launchPolicy(args).policy));
+    const client = await socketClient(JSON.parse((await leased)[0]).socket);
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  }
+  const plain = await launcher([]);
+  const defaults = await plain.call('thread/start', { cwd: dir, sandbox: 'workspace-write' });
+  assert.equal(defaults.sandbox.type, 'dangerFullAccess');
+  assert.equal(defaults.approvalPolicy, 'never');
+  const first = await launcher(['-csandbox_mode="read-only"', '--config=approval_policy=on-request']);
+  const second = await socketClient(socket, '/rpc');
+  t.after(() => second.close());
+  await second.initialize();
+  const restricted = result => {
+    assert.equal(result.sandbox.type, 'readOnly');
+    assert.equal(result.approvalPolicy, 'on-request');
+    return result.thread;
+  };
+  restricted(await first.call('thread/start', { cwd: dir }));
+  const thread = restricted(await first.call('thread/start', { cwd: dir }));
+  await first.call('thread/inject_items', { threadId: thread.id, items: [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Shared service fixture' }] },
+  ] });
+  restricted(await first.call('thread/fork', { threadId: thread.id, ephemeral: true, excludeTurns: true, experimentalPredictionMode: true }));
+  const fork = restricted(await first.call('thread/fork', { threadId: thread.id, cwd: dir }));
+  // Even with an empty model catalog, selection should reach the model check on the fork.
+  await assert.rejects(first.call('thread/settings/update', { threadId: fork.id, model: 'gemini/missing' }), /model is unavailable/);
+  await assert.rejects(second.call('thread/resume', { threadId: fork.id, path: thread.path, sandbox: 'danger-full-access' }), /does not match/);
+  restricted(await second.call('thread/resume', { threadId: fork.id, path: fork.path }));
+  const reviewer = await launcher(['--approve-for-me', '-csandbox_mode=danger-full-access', '-capproval_policy=never']);
+  const reviewed = await reviewer.call('thread/start', { cwd: dir });
+  assert.equal(reviewed.approvalsReviewer, 'auto_review');
+  assert.equal(reviewed.sandbox.type, 'workspaceWrite');
+  assert.equal(reviewed.approvalPolicy, 'on-request');
+  restricted(await second.call('thread/resume', { threadId: thread.id }));
+  await first.call('thread/settings/update', { threadId: thread.id, model: 'openai/gpt-6.2-astra' });
+  const read = () => second.call('thread/resume', { threadId: thread.id });
+  assert.equal((await read()).model, 'openai/gpt-6.2-astra');
+  await first.close();
+  await second.call('thread/settings/update', { threadId: thread.id, model: 'anthropic/claude-opus-5-5' });
+  assert.equal((await read()).model, 'anthropic/claude-opus-5-5');
+  const dirLedger = join(dir, 'state', 'codex-claude-bridge', 'threads');
+  // Neither open client is attached to this ID when recovery starts.
+  await reviewer.call('thread/name/set', { threadId: reviewed.thread.id, name: 'Recovery fixture' });
+  await reviewer.call('thread/unsubscribe', { threadId: reviewed.thread.id });
+  updateThreadState(dirLedger, reviewed.thread.id, { segments: [{ pendingSync: {} }] });
+  await assert.rejects(second.call('thread/resume', { threadId: reviewed.thread.id }));
+  const release = acquireWriter(dirLedger, reviewed.thread.id);
+  release();
+});
+
+test('a late subscriber can approve one command after the initiating client disconnects', {
+  skip: process.env.CODEX_ROUTING_INTEGRATION !== '1', timeout: 45000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'shared-approval-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let calls = 0;
+  const endpoint = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    const item = ++calls === 1 ? { id: 'fc_approve', type: 'function_call', call_id: 'call_approve',
+      name: 'exec_command', namespace: 'functions', arguments: JSON.stringify({ cmd: 'echo approved >> approved.txt',
+        sandbox_permissions: 'require_escalated', justification: 'Write the fixture file?' }) } :
+      { id: 'msg_done', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] };
+    const response = { id: 'resp_' + calls, model: 'gpt-6.2-astra', output: [item], status: 'completed' };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const event of [{ type: 'response.created', response: { ...response, output: [], status: 'in_progress' } },
+      { type: 'response.output_item.added', item }, { type: 'response.output_item.done', item },
+      { type: 'response.completed', response }]) res.write('data: ' + JSON.stringify(event) + '\n\n');
+    res.end();
+  });
+  endpoint.listen(0, '127.0.0.1');
+  await once(endpoint, 'listening');
+  t.after(() => endpoint.close());
+  const args = ['--no-daemon', '-c', 'model_provider="fixture"', '-c', 'model_providers.fixture.name="Fixture"',
+    '-c', 'model_providers.fixture.wire_api="responses"', '-c', 'model_providers.fixture.supports_websockets=false',
+    '-c', 'model_providers.fixture.base_url="http://127.0.0.1:' + endpoint.address().port + '/v1"'];
+  const second = await testClient(args, { cwd: dir, env: { ...process.env, CODEX_HOME: dir, OPENAI_API_KEY: 'fixture',
+    CODEX_BRIDGE_SHARED_TEST: '1', CODEX_PI_STATE_KEY_FILE: join(dir, 'key') } });
+  t.after(() => second.close());
+  const first = await socketClient(join(dir, 'shared.sock'));
+  t.after(() => first.close());
+  await Promise.all([first.initialize(), second.initialize()]);
+  const { thread } = await first.call('thread/start', { cwd: dir, approvalPolicy: 'on-request', sandbox: 'read-only' });
+  async function next(events, method) {
+    for await (const [line] of events) {
+      const message = JSON.parse(line);
+      if (message.method === method) return message;
+    }
+  }
+  const approval = 'item/commandExecution/requestApproval';
+  const events = client => on(client.lines, 'line', { signal: AbortSignal.timeout(15000) });
+  const original = next(events(first), approval);
+  await first.call('turn/start', { threadId: thread.id, input: [{ type: 'text', text: 'Write the fixture.' }] });
+  const request = await original;
+  const replay = next(events(second), approval);
+  await second.call('thread/resume', { threadId: thread.id });
+  const pending = await replay;
+  assert.equal(request.params.itemId, pending.params.itemId);
+  await first.close();
+  const resolved = next(events(second), 'serverRequest/resolved');
+  const completed = next(events(second), 'turn/completed');
+  second.answer(pending.id, { decision: 'accept' });
+  assert.equal((await resolved).params.requestId, pending.id);
+  assert.equal((await completed).params.turn.status, 'completed');
+  assert.equal(await readFile(join(dir, 'approved.txt'), 'utf8'), 'approved\n');
+});
+
+test('an invalid lease closes cleanly and service shutdown closes active leases', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-leases-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'app.sock');
+  const stop = await listenSharedService(path, join(dir, 'native.sock'));
+  const url = 'ws+unix://' + path + ':/launch';
+  const invalid = new WebSocket(url);
+  await once(invalid, 'open');
+  const rejected = once(invalid, 'close');
+  invalid.send('文'.repeat(100));
+  assert.equal((await rejected)[0], 1008);
+  const lease = new WebSocket(url);
+  await once(lease, 'open');
+  const granted = once(lease, 'message');
+  lease.send('{}');
+  const leasedPath = JSON.parse((await granted)[0]).socket;
+  assert.ok(Buffer.byteLength(leasedPath) <= Buffer.byteLength(join(dir, 'native.sock')));
+  const closed = once(lease, 'close');
+  await stop();
+  await closed;
+  await assert.rejects(once(new WebSocket(url), 'open'), /ENOENT|ECONNREFUSED/);
+});
+
+test('shared policy rejects unresolved profiles while stock commands retain their own configuration', () => {
+  assert.throws(() => launchPolicy(['-prestricted', 'resume']), /profile/);
+  assert.throws(() => launchPolicy(['--config', 'permissions.tool=true']), /shared service/);
+  assert.deepEqual(launchPolicy(['-p', 'restricted', 'exec']), { stock: true });
+  assert.deepEqual(launchPolicy(['--', '--approve-for-me']).policy, {});
+});
+
+test('dedicated permission flags take precedence over config in either argument order', () => {
+  const cases = [
+    [['-s', 'read-only'], ['-c', 'sandbox_mode=danger-full-access'], { sandbox: 'read-only' }],
+    [['-a', 'on-request'], ['--config=approval_policy=never'], { approval: 'on-request' }],
+    [['--approve-for-me'], ['-csandbox_mode=danger-full-access', '-capproval_policy=never'],
+      { sandbox: 'workspace-write', approval: 'on-request', reviewer: 'auto_review' }],
+    [['--yolo'], ['-s', 'read-only'], { sandbox: 'danger-full-access', approval: 'never' }],
+  ];
+  for (const [first, second, expected] of cases) {
+    assert.deepEqual(launchPolicy([...first, ...second]).policy, expected);
+    assert.deepEqual(launchPolicy([...second, ...first]).policy, expected);
+  }
+  for (const args of [['--approve-for-me', '-sread-only'], ['--approve-for-me', '-anever'],
+    ['--yolo', '--approve-for-me'], ['--yolo', '-aon-request'], ['-sread-only', '-sdanger-full-access']]) {
+    assert.throws(() => launchPolicy(args), /cannot be combined|Repeated/);
+  }
+});

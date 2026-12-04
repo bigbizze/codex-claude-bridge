@@ -8,7 +8,9 @@ export async function listenShim(path, args, options, command = 'codex') {
   const sockets = new WebSocketServer({ server, path: '/rpc' });
   const connections = new Set();
   sockets.on('connection', socket => {
-    const exited = connectCodex(socket, command, args, options);
+    const exited = connectCodex(socket, command, args, options).catch(error => {
+      console.error('Codex connection cleanup failed: ' + error.message);
+    });
     connections.add(exited);
     exited.then(() => connections.delete(exited));
   });

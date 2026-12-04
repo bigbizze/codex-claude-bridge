@@ -129,7 +129,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
         },
       });
       stopReason = reply.result.stopReason;
-    }, false, signal);
+    }, false, signal, ctx.bypass);
   } catch (cause) { error = cause; }
   apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
   if (prompted) {
