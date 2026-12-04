@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { listenShim } from './session/shim.mjs';
 import { randomUUID } from 'node:crypto';
+import { sharedGeminiRuntime } from './session/control.mjs';
+import { askQuestion } from './session/questions.mjs';
 import { geminiRouting } from './session/gemini-router.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
 import { selectModel } from './adapters/agy/models.mjs';
@@ -206,4 +208,35 @@ test('pipelined turn uses the native model after a switch and receives one nativ
     if (msg.id === 3) { assert.equal(msg.result.routed, 'native'); break; }
   }
   assert.deepEqual(settings, ['native']);
+});
+
+test('a failed resume cannot receive or answer a Gemini approval; a successful retry can', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-approval-'));
+  const threadId = randomUUID(), turnId = randomUUID();
+  const base = { thread: { id: threadId }, model: 'openai/test' };
+  const shared = sharedGeminiRuntime();
+  const events = [];
+  const send = message => events.push(message);
+  const router = geminiRouting({ dir, shared, backend: { families: [] }, send });
+  t.after(async () => { await router.close(); await shared.close(); await rm(dir, { recursive: true, force: true }); });
+
+  const failed = shared.stageAttach(threadId, send);
+  assert.throws(() => router.opened('thread/resume', { model: 'gemini/missing' }, base), /unavailable/);
+  failed(false);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const answer = askQuestion(shared.questions, shared.publish, threadId, turnId, controller.signal, 'item', 'Allow?', ['yes']);
+  const [requestId] = shared.requests.keys();
+  const response = { id: requestId, result: { answers: { choice: { answers: ['yes'] } } } };
+  await router.handle(response);
+  assert.ok(shared.questions.has(requestId));
+  assert.deepEqual(events, []);
+
+  const retry = shared.stageAttach(threadId, send);
+  router.opened('thread/resume', {}, base);
+  retry(true);
+  assert.deepEqual(events.map(m => m.id), [requestId]);
+  await router.handle(response);
+  assert.equal(await answer, 'yes');
+  assert.equal(events.at(-1).method, 'serverRequest/resolved');
 });

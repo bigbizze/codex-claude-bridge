@@ -47,6 +47,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const threadId = params.threadId;
     if (running.has(threadId)) throw new Error('A Gemini turn is already active');
     const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+    const turn = beginTurn(randomUUID(), params.input, randomUUID(), Date.now());
     let writer;
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
@@ -55,10 +56,19 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
           !['never', 'on-request'].includes(approvalPolicy)) {
         throw new Error('Gemini requires full filesystem access and a supported approval policy.');
       }
-      await prepareSyncThread({ path: thread.path, threadId, call }, threadName(params.input?.[0]?.text));
-      writer = await shared.openWriter(threadId);
+      shared.starting.add(threadId);
+      try {
+        await prepareSyncThread({ path: thread.path, threadId, call }, threadName(params.input?.[0]?.text));
+        writer = await shared.openWriter(threadId);
+        if (shared.closing) throw new Error('Shared service is shutting down');
+      } finally {
+        shared.starting.delete(threadId);
+        if (!writer || shared.closing) {
+          writer?.close();
+          shared.release(threadId);
+        }
+      }
     }
-    const turn = beginTurn(randomUUID(), params.input, randomUUID(), Date.now());
     const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
     reply(id, { turn: { ...turn, items: [] } });
     emit('turn/started', { turn: { ...turn, items: [] } });
@@ -66,7 +76,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     emit('item/started', { item, startedAtMs: item.startedAtMs });
     emit('item/completed', { item, completedAtMs: item.completedAtMs });
     const controller = new AbortController();
-    const active = { controller, id: turn.id };
+    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy };
     running.set(threadId, active);
     active.done = (async () => {
       let finished;
@@ -88,8 +98,21 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       return base;
     }
     const threadId = base.thread.id;
-    attached.add(threadId);
-    shared?.subscribe(threadId, send);
+    function subscribe() {
+      attached.add(threadId);
+      shared?.subscribe(threadId, send);
+    }
+    function result(choice, threadSettings) {
+      if (!choice) return base;
+      return { ...base, model: choice.model, modelProvider: 'antigravity', reasoningEffort: choice.effort,
+        collaborationMode: settings(threadSettings, choice).collaborationMode,
+        thread: { ...base.thread, model: choice.model, modelProvider: 'antigravity' } };
+    }
+    if (running.has(threadId)) {
+      const current = threads.get(threadId);
+      subscribe();
+      return result(running.get(threadId).choice, current.settings);
+    }
     const state = readState(dir, threadId);
     const saved = state.selection;
     const preferred = defaultChoice();
@@ -104,12 +127,10 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       environments: null, summary: null, collaborationMode: base.collaborationMode ?? { mode: 'default', settings: { model: base.model, reasoning_effort: base.reasoningEffort, developer_instructions: null } },
       personality: null };
     if (choice || saved || state.segments.length || state.terminal) own(threadId);
-    if ((choice || saved) && !running.has(threadId)) updateThreadState(dir, threadId, { selection: choice });
+    if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
     threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
-    if (!choice) return base;
-    return { ...base, model: choice.model, modelProvider: 'antigravity', reasoningEffort: choice.effort,
-      collaborationMode: settings(threadSettings, choice).collaborationMode,
-      thread: { ...base.thread, model: choice.model, modelProvider: 'antigravity' } };
+    subscribe();
+    return result(choice, threadSettings);
   }
   // Return true only when this connection owns the reply.
   async function handle(message) {
@@ -157,6 +178,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       } finally { thread.unsubscribing = false; }
     }
     if (method === 'thread/compact/start') {
+      if (shared && active) throw new Error('Finish or interrupt the active Gemini turn before compacting');
       let writer = active;
       while (writer && !thread.unsubscribing) {
         await writer.done;

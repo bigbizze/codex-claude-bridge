@@ -44,9 +44,9 @@ export async function openRunWriter(nativePath, threadId) {
 
 export function sharedGeminiRuntime(nativePath) {
   const running = new Map(), threads = new Map(), writers = new Map(), subscribers = new Map();
-  const requests = new Map(), streams = new Map();
+  const requests = new Map(), streams = new Map(), starting = new Set();
   function release(id) {
-    if (subscribers.get(id)?.size || running.has(id)) return;
+    if (subscribers.get(id)?.size || running.has(id) || starting.has(id)) return;
     writers.get(id)?.();
     writers.delete(id);
     threads.delete(id);
@@ -63,7 +63,9 @@ export function sharedGeminiRuntime(nativePath) {
     if (message.method === 'serverRequest/resolved') requests.delete(message.params.requestId);
     for (const send of subscribers.get(id) ?? []) send(message);
   }
-  return { running, threads, writers, questions: new Map(), pending: new Map(), requests,
+  const pending = new Map();
+  let closing = false;
+  return { get closing() { return closing; }, starting, running, threads, writers, questions: new Map(), pending, requests,
     openWriter: id => openRunWriter(nativePath, id), release, publish,
     subscribe(id, send) {
       if (!subscribers.has(id)) subscribers.set(id, new Set());
@@ -84,8 +86,10 @@ export function sharedGeminiRuntime(nativePath) {
     },
     detach(id, send) { subscribers.get(id)?.delete(send); release(id); },
     async close() {
+      closing = true;
       for (const { controller } of running.values()) controller.abort();
       await Promise.allSettled([...running.values()].map(run => run.done));
+      await Promise.allSettled(pending.values());
       for (const releaseWriter of writers.values()) releaseWriter();
       writers.clear();
     },

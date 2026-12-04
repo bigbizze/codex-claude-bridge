@@ -13,7 +13,7 @@ export function launchPolicy(args) {
     if (arg === '--') { client.push(...args.slice(i)); break; }
     const equals = arg.indexOf('=');
     const flag = equals > 0 ? arg.slice(0, equals) : arg;
-    if (['--version', '-V', '--help', '-h', '--remote', '--cloud'].includes(flag) ||
+    if (['--version', '-V', '--help', '-h', '--remote', '--cloud', '--no-daemon'].includes(flag) ||
       !positional && stockCommands.has(arg)) return { stock: true };
     if (['--yolo', '--dangerously-bypass-approvals-and-sandbox'].includes(arg)) {
       policy.sandbox = 'danger-full-access'; policy.approval = 'never'; continue;

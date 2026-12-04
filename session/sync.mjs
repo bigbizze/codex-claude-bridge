@@ -134,7 +134,7 @@ async function finish(ctx, state, segment) {
   const fenced = pending.ownerId && writerGroupExited(pending);
   const present = batchPresent(rollout(path, threadId), pending);
   if (!present) {
-    if (pending.ownerId && !fenced && (ctx.sharedServer || pending.sharedServer)) {
+    if (pending.ownerId && !fenced && (ctx.sharedServer || pending.sharedServer || pending.writerGroup)) {
       throw new Error('Gemini history append is unconfirmed. The previous app-server may still commit it.');
     }
     if (pending.ownerId === ownerId) throw new Error('Gemini sync acknowledgement missing. Reconnect before retrying.');

@@ -47,8 +47,10 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
     client.on('error', () => client.terminate());
     upstream.on('error', () => client.terminate());
     client.once('close', () => upstream.terminate());
-    upstream.once('close', () => client.terminate());
+    const closedBeforeOpen = () => client.terminate();
+    upstream.once('close', closedBeforeOpen);
     upstream.once('open', () => {
+      upstream.off('close', closedBeforeOpen);
       if (client.readyState !== WebSocket.OPEN) return upstream.terminate();
       const stream = createWebSocketStream(upstream, { encoding: 'utf8', decodeStrings: false, readableObjectMode: true });
       stream.on('drain', () => client.resume());

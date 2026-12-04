@@ -175,8 +175,10 @@ async function main() {
     const native = child(stock, ['--no-daemon', ...config, ...defaults, 'app-server', '--listen', 'unix://' + nativePath],
       { env, detached: true, stdio: ['ignore', 'ignore', 'inherit'] });
     const stopped = Promise.race([native.result, pi.result]).then(code => {
+      if (closing) return code;
       throw new Error('Shared service backend exited with code ' + code);
     });
+    stopped.catch(() => {});
     const deadline = Date.now() + 30000;
     while (!existsSync(nativePath)) {
       if (Date.now() >= deadline) throw new Error('Timed out waiting for the native app-server socket');
@@ -195,7 +197,7 @@ async function main() {
     writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
-    closeShim = await listenShim(socket, [...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
+    closeShim = await listenShim(socket, ['--no-daemon', ...config.slice(0, -2), ...overrides.backend, 'app-server', '--stdio'],
       { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') }, stock);
     const client = [...overrides.client];
     if (client[0] === '-m' && !userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {

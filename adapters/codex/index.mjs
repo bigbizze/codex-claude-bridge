@@ -26,14 +26,14 @@ export function connectCodex(socket, command, args, options) {
     }
   }
   let backend;
-  try { backend = spawn(command, args, { ...options, stdio: ['pipe', 'pipe', log] }); }
+  try { backend = spawn(command, args, { ...options, detached: true, stdio: ['pipe', 'pipe', log] }); }
   finally { if (typeof log === 'number') closeSync(log); }
   const exited = new Promise(resolve => backend.once('close', resolve));
   const lines = createInterface({ input: backend.stdout, crlfDelay: Infinity });
   backend.on('error', error => { console.error(error.message); socket.terminate(); });
   backend.stdin.on('error', () => socket.terminate());
   backend.stdin.on('drain', () => socket.resume());
-  return routeCodex(socket, options, {
+  return routeCodex(socket, { ...options, writerGroup: backend.pid }, {
     lines, exited, available: () => backend.exitCode === null && !backend.signalCode && !backend.stdin.destroyed,
     write: line => backend.stdin.write(line + '\n'),
     close() {
@@ -99,6 +99,9 @@ export function routeCodex(socket, options, transport) {
     let finishAttach;
     try {
       if (ledgerDir && method) {
+        if (options.shared && method === 'thread/settings/update' && gemini?.isRunning(params?.threadId)) {
+          throw new Error('Finish or interrupt the active Gemini turn first');
+        }
         if (gemini && await gemini.handle(message)) return;
         if (method === 'initialize' && gemini) line = JSON.stringify({ ...message, params: { ...params,
           capabilities: { ...params.capabilities, experimentalApi: true } } });
@@ -106,15 +109,29 @@ export function routeCodex(socket, options, transport) {
           const selection = method === 'thread/resume' && resumeModel && !params?.model ? { ...params, model: resumeModel } : params ?? {};
           const forwarded = gemini && selection.model?.startsWith('gemini/') ? { ...selection, model: null } : selection;
           const launch = options.launch;
-          const personalDefault = method === 'thread/start' && options.fullAccessDefault && launch?.settings;
-          const settings = personalDefault ? { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...launch.settings } : launch?.settings;
           const userThread = !forwarded.ephemeral && (!forwarded.threadSource || forwarded.threadSource === 'user');
-          const starting = method === 'thread/start' && settings && userThread;
-          const defaults = options.fullAccessDefault && method === 'thread/start' && userThread
+          const starting = method === 'thread/start' && userThread;
+          const settings = starting && launch && options.fullAccessDefault
+            ? { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...launch.settings }
+            : userThread && launch?.settings;
+          const active = method === 'thread/resume' && options.shared?.running.get(params?.threadId);
+          if (method === 'thread/resume' && options.shared?.running.size && !params?.threadId) {
+            throw new Error('Resume by thread ID while a Gemini turn is active');
+          }
+          if (active) {
+            const readFields = ['threadId', 'excludeTurns', 'initialTurnsPage', 'historyMode', 'persistExtendedHistory'];
+            if ((settings?.sandboxPolicy && settings.sandboxPolicy.type !== active.sandbox?.type) ||
+                (settings?.approvalPolicy && settings.approvalPolicy !== active.approvalPolicy) ||
+                Object.entries(selection).some(([key, value]) => value != null && !readFields.includes(key))) {
+              throw new Error('Resume the active Gemini thread by ID without overrides');
+            }
+          }
+          const defaults = starting && options.fullAccessDefault
             ? { ...(!forwarded.permissions && !forwarded.sandbox && { sandbox: 'danger-full-access' }), ...(!forwarded.approvalPolicy && { approvalPolicy: 'never' }) } : {};
           const base = await call(method, starting ? { ...forwarded, ...defaults,
-            ...(settings.sandboxPolicy && { permissions: null, sandbox: launch.sandbox ?? 'danger-full-access' }), ...(settings.approvalPolicy && { approvalPolicy: settings.approvalPolicy }) } : { ...forwarded, ...defaults });
-          if (settings && userThread && (!base.thread.threadSource || base.thread.threadSource === 'user')) {
+            ...(settings?.sandboxPolicy && { permissions: null, sandbox: launch.sandbox ?? 'danger-full-access' }),
+            ...(settings?.approvalPolicy && { approvalPolicy: settings.approvalPolicy }) } : forwarded);
+          if (!active && settings && (!base.thread.threadSource || base.thread.threadSource === 'user')) {
             if (method === 'thread/resume' && Object.keys(settings).length) {
               const threadId = base.thread.id;
               await call('thread/settings/update', { threadId, ...settings });
@@ -126,7 +143,6 @@ export function routeCodex(socket, options, transport) {
                 (settings.sandboxPolicy && settings.sandboxPolicy.type !== base.sandbox?.type)) {
               throw new Error('Codex did not apply the requested permissions');
             }
-            launch.settings = undefined;
           }
           const thread = base.thread;
           if (!options.shared && gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
@@ -158,7 +174,11 @@ export function routeCodex(socket, options, transport) {
           if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
           if (method === 'thread/fork' || method === 'thread/revert') {
             if (displaySegments(ledgerDir, params.threadId).length) throw new Error('Fork and revert are unavailable on a thread with Gemini turns');
-            send({ id, result: await changeHistory(ledgerDir, method, params, call) }); return;
+            const policy = method === 'thread/fork' && options.launch;
+            const forkParams = policy ? { ...params,
+              ...(policy.sandbox && { permissions: null, sandbox: policy.sandbox }),
+              ...(policy.settings.approvalPolicy && { approvalPolicy: policy.settings.approvalPolicy }) } : params;
+            send({ id, result: await changeHistory(ledgerDir, method, forkParams, call) }); return;
           }
         }
       } else if (gemini && await gemini.handle(message)) return;

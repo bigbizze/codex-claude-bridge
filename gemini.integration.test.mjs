@@ -95,6 +95,8 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
         if (message.method === 'turn/completed') assert.fail('Gemini completed before the disconnect test');
         if (message.method === 'item/started' && message.params.item.type === 'dynamicToolCall') break;
       }
+      await assert.rejects(client.call('thread/compact/start', { threadId }), /active Gemini turn/);
+      await assert.rejects(observer.call('thread/resume', { threadId, sandbox: 'read-only' }), /without overrides/);
       const replay = on(observer.lines, 'line', { signal });
       try {
         await observer.call('thread/resume', { threadId });

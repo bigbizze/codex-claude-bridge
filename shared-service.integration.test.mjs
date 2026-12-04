@@ -1,3 +1,4 @@
+import WebSocket from 'ws';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -18,7 +19,7 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   await mkdir(home);
   await writeFile(join(home, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }));
   const socket = join(dir, 'bridge.sock');
-  const service = spawn(process.execPath, [new URL('./launch.mjs', import.meta.url).pathname, '--serve', socket], {
+  const service = spawn(process.execPath, [new URL('./launch.mjs', import.meta.url).pathname, '--serve', socket, '--yolo'], {
     cwd: dir, stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: join(dir, 'state'), CODEX_BRIDGE_GEMINI: '0',
       PI_CODING_AGENT_DIR: join(dir, 'pi'), ANTHROPIC_API_KEY: 'fixture', OPENAI_API_KEY: 'fixture' },
@@ -32,16 +33,28 @@ test('two clients share a loaded native thread when Gemini is disabled', {
     if (line === 'Shared app-server listening on ' + socket) { ready = true; break; }
   }
   assert.ok(ready, log);
-  const first = await socketClient(socket);
+  const lease = new WebSocket('ws+unix://' + socket + ':/launch');
+  t.after(() => lease.close());
+  await once(lease, 'open');
+  const leased = once(lease, 'message');
+  lease.send(JSON.stringify({ sandbox: 'read-only', approval: 'on-request' }));
+  const first = await socketClient(JSON.parse((await leased)[0]).socket);
   t.after(() => first.close());
   const second = await socketClient(socket, '/rpc');
   t.after(() => second.close());
   await Promise.all([first.initialize(), second.initialize()]);
-  const { thread } = await first.call('thread/start', { cwd: dir });
+  const restricted = result => {
+    assert.equal(result.sandbox.type, 'readOnly');
+    assert.equal(result.approvalPolicy, 'on-request');
+    return result.thread;
+  };
+  restricted(await first.call('thread/start', { cwd: dir }));
+  const thread = restricted(await first.call('thread/start', { cwd: dir }));
   await first.call('thread/inject_items', { threadId: thread.id, items: [
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Shared service fixture' }] },
   ] });
-  await second.call('thread/resume', { threadId: thread.id });
+  restricted(await first.call('thread/fork', { threadId: thread.id, cwd: dir }));
+  restricted(await second.call('thread/resume', { threadId: thread.id }));
   await first.call('thread/settings/update', { threadId: thread.id, model: 'openai/gpt-6.2-astra' });
   const read = () => second.call('thread/resume', { threadId: thread.id });
   assert.equal((await read()).model, 'openai/gpt-6.2-astra');
