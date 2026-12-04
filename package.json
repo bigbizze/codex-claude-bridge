@@ -9,5 +9,6 @@
     "check": "node launch.mjs --check",
     "test": "node --test *.test.mjs"
   },
+  "dependencies": { "@bufbuild/protobuf": "^2.15.0", "ws": "^8.23.1" },
   "engines": { "node": ">=22" }
 }

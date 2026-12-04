@@ -1,0 +1,116 @@
+{
+  "messages": {
+    ".exa.cortex_pb.CortexStepGeneratorMetadata": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": { "chat_model": [1, 11, 1, ".exa.cortex_pb.ChatModelMetadata"] }
+    },
+    ".exa.cortex_pb.ChatModelMetadata": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": { "message_prompts": [2, 11, 3, ".exa.chat_pb.ChatMessagePrompt"] }
+    },
+    ".exa.chat_pb.ChatMessagePrompt": {
+      "file": "third_party/jetski/chat_pb/chat.proto",
+      "fields": {
+        "prompt": [3, 9, 1, ""],
+        "tool_calls": [6, 11, 3, ".exa.codeium_common_pb.ChatToolCall"],
+        "tool_call_id": [7, 9, 1, ""]
+      }
+    },
+    ".gemini_coder.Step": {
+      "file": "third_party/gemini_coder/proto/trajectory.proto",
+      "fields": {
+        "type": [1, 14, 1, ".exa.cortex_pb.CortexStepType"],
+        "status": [4, 14, 1, ".exa.cortex_pb.CortexStepStatus"],
+        "metadata": [5, 11, 1, ".exa.cortex_pb.CortexStepMetadata"],
+        "generic": [140, 11, 1, ".exa.cortex_pb.CortexStepGeneric"],
+        "user_input": [19, 11, 1, ".exa.cortex_pb.CortexStepUserInput"],
+        "planner_response": [20, 11, 1, ".exa.cortex_pb.CortexStepPlannerResponse"]
+      }
+    },
+    ".exa.cortex_pb.CortexStepMetadata": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": {
+        "tool_call": [4, 11, 1, ".exa.codeium_common_pb.ChatToolCall"]
+      }
+    },
+    ".exa.cortex_pb.CortexStepGeneric": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": {
+        "args": [1, 11, 3, ".exa.cortex_pb.CortexStepGeneric.ArgsEntry"],
+        "result": [2, 11, 1, ".exa.cortex_pb.GenericStepResult"]
+      }
+    },
+    ".exa.cortex_pb.CortexStepUserInput": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": {
+        "items": [3, 11, 3, ".exa.codeium_common_pb.TextOrScopeItem"],
+        "user_response": [2, 9, 1, ""]
+      }
+    },
+    ".exa.cortex_pb.CortexStepPlannerResponse": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": {
+        "response": [1, 9, 1, ""],
+        "thinking": [3, 9, 1, ""],
+        "tool_calls": [7, 11, 3, ".exa.codeium_common_pb.ChatToolCall"]
+      }
+    },
+    ".exa.codeium_common_pb.ChatToolCall": {
+      "file": "third_party/jetski/codeium_common_pb/codeium_common.proto",
+      "fields": {
+        "id": [1, 9, 1, ""],
+        "name": [2, 9, 1, ""],
+        "arguments_json": [3, 9, 1, ""]
+      }
+    },
+    ".exa.cortex_pb.CortexStepGeneric.ArgsEntry": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": {
+        "key": [1, 9, 1, ""],
+        "value": [2, 9, 1, ""]
+      }
+    },
+    ".exa.cortex_pb.GenericStepResult": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "fields": {
+        "result": [1, 9, 1, ""],
+        "payload": [6, 11, 1, ".google.protobuf.Any"]
+      }
+    },
+    ".exa.codeium_common_pb.TextOrScopeItem": {
+      "file": "third_party/jetski/codeium_common_pb/codeium_common.proto",
+      "fields": {
+        "text": [1, 9, 1, ""]
+      }
+    },
+    ".google.protobuf.Any": {
+      "file": "google/protobuf/any.proto",
+      "fields": {
+        "type_url": [1, 9, 1, ""],
+        "value": [2, 12, 1, ""]
+      }
+    }
+  },
+  "enums": {
+    ".exa.cortex_pb.CortexStepType": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "values": {
+        "CORTEX_STEP_TYPE_ERROR_MESSAGE": 17,
+        "CORTEX_STEP_TYPE_SYSTEM_MESSAGE": 101,
+        "CORTEX_STEP_TYPE_GENERIC": 132,
+        "CORTEX_STEP_TYPE_USER_INPUT": 14,
+        "CORTEX_STEP_TYPE_PLANNER_RESPONSE": 15,
+        "CORTEX_STEP_TYPE_CHECKPOINT": 23
+      }
+    },
+    ".exa.cortex_pb.CortexStepStatus": {
+      "file": "third_party/jetski/cortex_pb/cortex.proto",
+      "values": {
+        "CORTEX_STEP_STATUS_DONE": 3,
+        "CORTEX_STEP_STATUS_CANCELED": 6,
+        "CORTEX_STEP_STATUS_ERROR": 7,
+        "CORTEX_STEP_STATUS_INTERRUPTED": 12
+      }
+    }
+  }
+}
