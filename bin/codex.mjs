@@ -25,7 +25,9 @@ async function requestLease(socket, request, signal) {
       if (timeout.aborted) throw new Error('Timed out waiting for the bridge launch socket');
       throw error;
     }).finally(() => handshake.abort());
-    return { lease, socket: JSON.parse(data).socket };
+    const { socket: granted } = JSON.parse(data);
+    if (typeof granted !== 'string' || !granted) throw new Error('The bridge did not return a launch socket');
+    return { lease, socket: granted };
   } catch (error) { lease.on('error', () => {}); lease.terminate(); throw error; }
 }
 
@@ -37,13 +39,16 @@ async function main() {
   // so the TUI reconnects by itself after a service restart.
   const request = { lease: randomBytes(8).toString('base64url'), ...launch.policy };
   const exited = new AbortController();
-  let lease, child;
+  let lease, child, socket;
   // Renew the lease until the service accepts it again or Codex exits.
   async function renew() {
     while (!exited.signal.aborted) {
       try {
         await delay(1000, undefined, { signal: exited.signal });
-        keep((await requestLease(service, request, exited.signal)).lease);
+        const granted = await requestLease(service, request, exited.signal);
+        // The running TUI reconnects only to the socket path it was started with.
+        if (granted.socket !== socket) { granted.lease.terminate(); continue; }
+        keep(granted.lease);
         return;
       } catch {}
     }
@@ -55,7 +60,6 @@ async function main() {
     lease.once('close', () => { if (!exited.signal.aborted) void renew(); });
   }
   try {
-    let socket;
     if (!launch.stock) {
       const granted = await requestLease(service, request, exited.signal);
       socket = granted.socket;

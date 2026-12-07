@@ -174,6 +174,31 @@ test('an invalid lease closes cleanly and service shutdown closes active leases'
   await assert.rejects(once(new WebSocket(url), 'open'), /ENOENT|ECONNREFUSED/);
 });
 
+test('a restart removes a killed service socket, a second service cannot take the directory, and a failed lease bind is survivable', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-restart-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'app.sock');
+  // A SIGKILLed listener leaves its socket file behind.
+  const killed = spawn(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => console.log('up'))", path]);
+  await once(killed.stdout, 'data');
+  killed.kill('SIGKILL');
+  await once(killed, 'exit');
+  const stop = await listenSharedService(path, join(dir, 'native.sock'));
+  t.after(stop);
+  await assert.rejects(listenSharedService(path, join(dir, 'native.sock')), /Another bridge service/);
+  const url = 'ws+unix://' + path + ':/launch';
+  async function lease(id) {
+    const client = new WebSocket(url);
+    await once(client, 'open');
+    const reply = Promise.race([once(client, 'message').then(([data]) => JSON.parse(data).socket), once(client, 'close').then(([code]) => code)]);
+    client.send(JSON.stringify({ lease: id }));
+    return reply;
+  }
+  await writeFile(join(dir, 'fixture-002'), 'not a socket');
+  assert.equal(await lease('fixture-002'), 1008);
+  assert.equal(await lease('fixture-003'), join(dir, 'fixture-003'));
+});
+
 test('shared policy rejects unresolved profiles while stock commands retain their own configuration', () => {
   assert.throws(() => launchPolicy(['-prestricted', 'resume']), /profile/);
   assert.throws(() => launchPolicy(['--config', 'permissions.tool=true']), /shared service/);

@@ -1,6 +1,7 @@
 import { once } from 'node:events';
-import { chmod, lstat, rm, stat } from 'node:fs/promises';
-import { createConnection } from 'node:net';
+import { createHash } from 'node:crypto';
+import { chmod, lstat, realpath, rm, stat } from 'node:fs/promises';
+import { createConnection, createServer as createNetServer } from 'node:net';
 import { createServer } from 'node:http';
 import { validatePolicy } from './launch-policy.mjs';
 import { basename, dirname, join } from 'node:path';
@@ -14,9 +15,21 @@ export async function listenSharedService(path, nativePath, options = {}) {
   if (directory.uid !== process.getuid() || (directory.mode & 0o077) !== 0) {
     throw new Error('The public socket needs a private directory owned by the current user.');
   }
+  // Only one service may remove and bind sockets in this directory. The kernel releases an abstract
+  // socket when its process dies, so a killed service never leaves this lock behind.
+  const lock = createNetServer();
+  const name = createHash('sha256').update(await realpath(dirname(path))).digest('hex').slice(0, 32);
+  lock.listen('\0codex-bridge-' + name);
+  try { await once(lock, 'listening'); }
+  catch (error) {
+    if (error.code === 'EADDRINUSE') throw new Error('Another bridge service is running in ' + dirname(path));
+    throw error;
+  }
   const shared = sharedGeminiRuntime(nativePath);
-  const close = await listen(path, nativePath, { ...options, shared }, true);
-  return async () => { await close(); await shared.close(); };
+  try {
+    const close = await listen(path, nativePath, { ...options, shared }, true);
+    return async () => { await close(); await shared.close(); lock.close(); };
+  } catch (error) { await shared.close(); lock.close(); throw error; }
 }
 
 // A killed service leaves its socket files behind, and systemd keeps the runtime
