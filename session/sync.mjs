@@ -41,7 +41,7 @@ export function displaySegments(dir, id) {
   return readState(dir, id).segments.filter(segment => segment.display?.length);
 }
 
-function rollout(path, threadId, allowMissing) {
+function readRollout(path, threadId, allowMissing) {
   let bytes;
   try { bytes = readFileSync(path); }
   catch (error) { if (allowMissing && error.code === 'ENOENT') return Buffer.alloc(0); throw error; }
@@ -50,6 +50,17 @@ function rollout(path, threadId, allowMissing) {
   const head = JSON.parse(bytes.subarray(0, newline));
   if (head.type !== 'session_meta' || head.payload.id !== threadId) throw new Error('Unexpected Codex rollout identity');
   return bytes;
+}
+
+// Codex appends rollout lines asynchronously, so a read can land mid-line.
+async function rollout(path, threadId, allowMissing) {
+  for (let attempt = 0; ; attempt++) {
+    try { return readRollout(path, threadId, allowMissing); }
+    catch (error) {
+      if (error.message !== 'Incomplete Codex rollout' || attempt >= 40) throw error;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
 }
 
 export function threadName(text) {
@@ -65,7 +76,7 @@ export function threadName(text) {
 }
 
 export async function prepareSyncThread(ctx, name = 'Gemini') {
-  const bytes = rollout(ctx.path, ctx.threadId, true);
+  const bytes = await rollout(ctx.path, ctx.threadId, true);
   if (bytes.length) return bytes;
   // A new Codex thread without a rollout cannot be resumed after a crash.
   // Naming it persists the empty thread without injecting a model message.
@@ -132,7 +143,7 @@ async function finish(ctx, state, segment) {
     pending.items.some((item,i) => syncKey(item) !== pending.keys[i])) throw new Error('Invalid Gemini sync journal');
   // Establish that the previous writer exited before examining its final rollout.
   const fenced = pending.ownerId && writerGroupExited(pending);
-  const present = batchPresent(rollout(path, threadId), pending);
+  const present = batchPresent(await rollout(path, threadId), pending);
   if (!present) {
     if (pending.ownerId && !fenced && (ctx.sharedServer || pending.sharedServer || pending.writerGroup)) {
       throw new Error('Gemini history append is unconfirmed. The previous app-server may still commit it.');
@@ -141,7 +152,7 @@ async function finish(ctx, state, segment) {
     segment.pendingSync = { ...pending, ownerId, sharedServer: ctx.sharedServer || undefined, writerGroup: ctx.writerGroup, host: hostname() };
     save(dir, threadId, state);
     await call('thread/inject_items', { threadId, items: pending.items });
-    if (!batchPresent(rollout(path, threadId), pending)) throw new Error('Codex acknowledged Gemini sync without persisting its items');
+    if (!batchPresent(await rollout(path, threadId), pending)) throw new Error('Codex acknowledged Gemini sync without persisting its items');
   }
   recordBatch(dir, threadId, pending);
   segment.syncedStepCount = pending.end;
