@@ -72,3 +72,24 @@ export function writeConversation(home, template, steps, id = randomUUID()) {
     return { conversationId: id, importedStepCount: steps.length };
   } finally { rmSync(temp, { recursive: true, force: true }); }
 }
+
+// A forked Codex thread continues the Gemini conversation in its own copy.
+export async function copyConversation(home, sourceId, id = randomUUID()) {
+  if (process.env.CODEX_BRIDGE_AGY_IMPORT === '0') throw new Error('Antigravity import is off (CODEX_BRIDGE_AGY_IMPORT=0)');
+  const target = databasePath(home, id);
+  const temp = mkdtempSync(join(conversations(home), '.bridge-'));
+  const file = join(temp, 'pending');
+  try {
+    await snapshot(databasePath(home, sourceId), file);
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      if (db.prepare('UPDATE trajectory_meta SET cascade_id=?,trajectory_id=? WHERE cascade_id=?').run(id, randomUUID(), sourceId).changes !== 1) {
+        throw new Error('Antigravity conversation ID mismatch');
+      }
+      db.exec('DELETE FROM trajectory_metadata_blob; COMMIT');
+    } finally { db.close(); }
+    linkSync(file, target);
+    return id;
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+}

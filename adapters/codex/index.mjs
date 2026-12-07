@@ -7,7 +7,7 @@ import { changeHistory } from '../../session/ledger-events.mjs';
 import { displaySegments, pendingSegment, readState, syncInProgress } from '../../session/sync.mjs';
 import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
-import { pickerPage, timelineRequest } from './timeline.mjs';
+import { pickerPage, revertedTimeline, timelineRequest } from './timeline.mjs';
 import { geminiRouting } from '../../session/gemini-router.mjs';
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
@@ -206,17 +206,27 @@ export function routeCodex(socket, options, transport) {
           if (syncInProgress(ledgerDir, params.threadId)) throw new Error('Gemini sync in progress for this thread');
           if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
           if (method === 'thread/fork' || method === 'thread/revert') {
-            if (displaySegments(ledgerDir, params.threadId).length) throw new Error('Fork and revert are unavailable on a thread with Gemini turns');
             if (method === 'thread/revert') {
-              send({ id, result: await changeHistory(ledgerDir, method, params, call) }); return;
+              const base = await changeHistory(ledgerDir, method, params, call);
+              send({ id, result: await revertedTimeline(ledgerDir, params.threadId, base, call) }); return;
             }
-            const forwarded = gemini && params.model?.startsWith('gemini/') ? { ...params, model: null } : params;
+            // Codex cannot open a Gemini model. Keep an explicit non-Gemini model.
+            const geminiModel = params.model?.startsWith('gemini/');
+            const forwarded = gemini && (geminiModel || params.modelProvider === 'antigravity')
+              ? { ...params, model: geminiModel ? null : params.model, modelProvider: null } : params;
             const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call);
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
             paths.set(openedId, base.thread.path);
-            send({ id, result: gemini ? gemini.opened(method, params, base) : base }); return;
+            // Add the fork's Gemini turns to the reply, as thread/resume does. Read them before
+            // gemini.opened takes the thread, so a failed read leaves no lock or subscription.
+            const merged = await timelineRequest(ledgerDir, 'thread/read', { threadId: openedId, includeTurns: !params.excludeTurns },
+              (name, args) => name === 'thread/read' ? { thread: base.thread } : call(name, args));
+            if (socket.readyState !== socket.OPEN) return;
+            const result = gemini ? gemini.opened(method, params, base) : base;
+            if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            send({ id, result }); return;
           }
           if (options.shared?.writers.has(params.threadId)) {
             send({ id, result: await call(method, params) }); return;

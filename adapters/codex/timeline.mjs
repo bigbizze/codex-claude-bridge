@@ -59,11 +59,24 @@ async function readTimeline(method, params, call, segments, records, onResume) {
   if (method === 'thread/read') return result;
   const p = params.initialTurnsPage;
   if (p) result.initialTurnsPage = historyPage(await merged(p.itemsView ?? 'summary'), 'turns', { threadId, ...p });
-  // Both resume cursors include the newest row on a descending read.
-  result.turnsBackwardsCursor = historyPage(turns.slice(-1), 'turns', { threadId, sortDirection: 'asc' }).backwardsCursor;
-  const items = await allItems(turns);
-  result.itemsBackwardsCursor = historyPage(items.slice(-1), 'items', { threadId, sortDirection: 'asc' }).backwardsCursor;
-  return result;
+  return { ...result, ...backwardsCursors(threadId, turns, await allItems(turns)) };
+}
+
+// Both cursors include the newest row on a descending read.
+function backwardsCursors(threadId, turns, items) {
+  return { turnsBackwardsCursor: historyPage(turns.slice(-1), 'turns', { threadId, sortDirection: 'asc' }).backwardsCursor,
+    itemsBackwardsCursor: historyPage(items.slice(-1), 'items', { threadId, sortDirection: 'asc' }).backwardsCursor };
+}
+
+// After a revert the TUI pages the merged timeline from the reply's cursors.
+export async function revertedTimeline(dir, threadId, base, call) {
+  const segments = displaySegments(dir, threadId);
+  if (!segments.length) return base;
+  const records = new Map(segments.flatMap(segment => segment.display.map(record => [record.turn.id, record])));
+  const turns = mergeTurns(await collect(call, 'thread/turns/list', { threadId, itemsView: 'notLoaded' }), segments, 'notLoaded');
+  const grouped = Map.groupBy(await collect(call, 'thread/items/list', { threadId }), entry => entry.turnId);
+  const items = turns.flatMap(turn => records.has(turn.id) ? itemEntries(records.get(turn.id).turn) : grouped.get(turn.id) ?? []);
+  return { ...base, ...backwardsCursors(threadId, turns, items) };
 }
 
 export async function pickerPage(dir, page, call) {
