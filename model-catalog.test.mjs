@@ -96,6 +96,8 @@ test('picker places one visible release of each family ahead of older releases a
     'gemini-4-hydrogen', 'claude-fable-5-1', 'gemini-3-carbon',
   ]);
   assert.deepEqual(models[3].supported_reasoning_levels.map(level => level.effort), ['low', 'high']);
+  assert.deepEqual(models[3].input_modalities, ['text']);
+  assert.deepEqual(withGeminiModels(base, families, true).models[3].input_modalities, ['text', 'image']);
 });
 
 test('a variant cannot displace an exact pinned family or fill a missing pin', () => {
