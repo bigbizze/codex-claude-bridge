@@ -99,8 +99,9 @@ activity and permission requests. With `--yolo` or an approval policy of
 `never`, the bridge denies Gemini tool requests that require approval and shows
 a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
 directory. The launcher removes that directory on exit. Press Esc to interrupt. Finish the active
-turn before changing providers. Fork and revert are unavailable in mixed
-threads. While Gemini is selected, `/compact` waits for an active Gemini turn to
+turn before changing providers. Fork, `/side` and revert keep the Gemini turns
+before the cut point. A fork continues the Gemini conversation in its own copy.
+While Gemini is selected, `/compact` waits for an active Gemini turn to
 finish syncing. The thread’s backing Claude or OpenAI model then summarizes the
 history. Switch to Claude or OpenAI before using `/review`.
 

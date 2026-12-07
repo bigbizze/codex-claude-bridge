@@ -1,12 +1,13 @@
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fromResponses } from '../history.mjs';
 import { displayRecord } from './timeline.mjs';
 import { exportConversation } from '../adapters/agy/guard.mjs';
+import { copyConversation } from '../adapters/agy/store.mjs';
 import { syncKey, toInjectItems } from '../adapters/codex/project.mjs';
-import { appendRecord, itemKey, nextRecord, readLedger, validId } from './ledger.mjs';
+import { appendRecord, itemKey, ledgerRevision, nextRecord, readLedger, validId } from './ledger.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function statePath(dir, id) {
@@ -36,6 +37,24 @@ export function pendingSegment(dir, id) {
 export function updateThreadState(dir, id, patch) {
   if (syncInProgress(dir, id)) throw new Error('Gemini sync in progress for this thread');
   save(dir, id, { ...readState(dir, id), ...patch });
+}
+// Codex keeps Gemini items injected after a kept turn and removes the ones after
+// a removed turn. Each kept segment still matches its agy conversation. A fork
+// gets its own copy of the latest one, or imports the Codex history again if
+// the copy fails.
+export async function cutGeminiHistory(dir, source, target, cutAnchors) {
+  const { selection, segments } = readState(dir, source);
+  if (!selection && !segments.length) return [];
+  const removed = segments.filter(segment => cutAnchors.includes(segment.afterCodexTurnId));
+  const kept = segments.filter(segment => !removed.includes(segment));
+  const latest = kept.findLast(segment => segment.agyConversationId);
+  if (source !== target && latest) {
+    const index = kept.indexOf(latest);
+    try { kept[index] = { ...latest, agyConversationId: await copyConversation(homedir(), latest.agyConversationId) }; }
+    catch { kept[index] = { ...latest, agyConversationId: undefined }; }
+  }
+  updateThreadState(dir, target, { selection, segments: kept });
+  return removed.flatMap(segment => segment.display?.map(record => record.turn.id) ?? []);
 }
 export function displaySegments(dir, id) {
   return readState(dir, id).segments.filter(segment => segment.display?.length);
@@ -156,7 +175,7 @@ async function finish(ctx, state, segment) {
   }
   recordBatch(dir, threadId, pending);
   segment.syncedStepCount = pending.end;
-  segment.ledgerRevision = readLedger(dir, threadId).findLast(row => row.kind === 'item')?.chain ?? null;
+  segment.ledgerRevision = ledgerRevision(dir, threadId);
   if (state.terminal?.turnId === pending.turnId) delete state.terminal;
   if (pending.display) (segment.display ??= []).push(pending.display);
   delete segment.pendingSync;
@@ -214,7 +233,7 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
     const end = fromStep + rows.length;
     if (!items.length) {
       if (state.terminal?.turnId === turnId) delete state.terminal;
-      segment.ledgerRevision = readLedger(ctx.dir, ctx.threadId).findLast(row => row.kind === 'item')?.chain ?? null;
+      segment.ledgerRevision = ledgerRevision(ctx.dir, ctx.threadId);
       if (display) (segment.display ??= []).push(display);
       segment.syncedStepCount = end;
       save(ctx.dir, ctx.threadId, state);

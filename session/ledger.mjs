@@ -57,6 +57,11 @@ export function activeRecords(records) {
     .map(record => refused.has(record.chain) ? { ...record, refusal: refused.get(record.chain) } : record);
 }
 
+// The chain of the newest item that a revert has not removed.
+export function ledgerRevision(dir, id) {
+  return activeRecords(readLedger(dir, id)).at(-1)?.chain ?? null;
+}
+
 export function nextRecord(previousChain, key, itemId, origin, refusal) {
   return { kind: 'item', key, chain: digest((previousChain || '') + key), itemId, ...origin, refusal };
 }

@@ -6,7 +6,7 @@ import { assertResumable, exportConversation, importConversation } from '../adap
 import { applyUpdate, endTurn } from '../adapters/agy/events.mjs';
 import { captureHistory } from './capture.mjs';
 import { prepareSyncThread, readState, recoverSync, syncGeminiTurn, threadName, updateThreadState } from './sync.mjs';
-import { readLedger } from './ledger.mjs';
+import { ledgerRevision } from './ledger.mjs';
 import { syncKey } from '../adapters/codex/project.mjs';
 import { displayRecord } from './timeline.mjs';
 
@@ -45,7 +45,7 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
   const anchor = lastTurn?.id ?? null;
   try {
     if (segment && segment.afterCodexTurnId === anchor && segment.cwd === ctx.cwd &&
-      segment.ledgerRevision === (readLedger(ctx.dir, ctx.threadId).findLast(row => row.kind === 'item')?.chain ?? null)) {
+      segment.ledgerRevision === ledgerRevision(ctx.dir, ctx.threadId)) {
       await assertResumable(segment.agyConversationId, { ...backend.facts, signal });
       const extra = await exportConversation(segment.agyConversationId, { ...backend.facts, fromStep: segment.syncedStepCount });
       if (!extra.source.value.length) return { ...segment };

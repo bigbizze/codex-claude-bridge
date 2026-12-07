@@ -7,7 +7,7 @@ import { changeHistory } from '../../session/ledger-events.mjs';
 import { displaySegments, pendingSegment, readState, syncInProgress } from '../../session/sync.mjs';
 import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
-import { pickerPage, timelineRequest } from './timeline.mjs';
+import { pickerPage, revertedTimeline, timelineRequest } from './timeline.mjs';
 import { geminiRouting } from '../../session/gemini-router.mjs';
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
@@ -205,11 +205,12 @@ export function routeCodex(socket, options, transport) {
           if (syncInProgress(ledgerDir, params.threadId)) throw new Error('Gemini sync in progress for this thread');
           if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
           if (method === 'thread/fork' || method === 'thread/revert') {
-            if (displaySegments(ledgerDir, params.threadId).length) throw new Error('Fork and revert are unavailable on a thread with Gemini turns');
             if (method === 'thread/revert') {
-              send({ id, result: await changeHistory(ledgerDir, method, params, call) }); return;
+              const base = await changeHistory(ledgerDir, method, params, call);
+              send({ id, result: await revertedTimeline(ledgerDir, params.threadId, base, call) }); return;
             }
-            const forwarded = gemini && params.model?.startsWith('gemini/') ? { ...params, model: null } : params;
+            const forwarded = gemini && (params.model?.startsWith('gemini/') || params.modelProvider === 'antigravity')
+              ? { ...params, model: null, modelProvider: null } : params;
             const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call);
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;

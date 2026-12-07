@@ -842,7 +842,7 @@ is built (Q7).
 | `thread/compact/start` | Wait for any active Gemini turn to finish syncing, then forward. |
 | `review/start` | Forward. Reject while the selection is `gemini/*`. |
 | `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. |
-| `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments: reject in the first version, with a clear message. |
+| `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments, the shim first lists the native turns from the newest turn back to the cut turn. Segments anchored after a removed turn are removed, and their display turn IDs go into the `revert` record. A fork through `lastTurnId` keeps the segment after that turn. A fork copies the latest kept agy conversation to a new ID so that the two threads do not share agy steps. If the copy fails, the fork imports the Codex history again on its next Gemini turn. |
 | `thread/unsubscribe` | Forward. Close the `agy` session of the thread. |
 | Server requests from Backend A | Forward both ways with the ID mapping in 3.7. |
 
