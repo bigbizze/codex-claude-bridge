@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-export async function acpCheck(facts, home, cwd, operation, isolated, signal, bypass = false) {
+export async function acpCheck(facts, home, cwd, operation, isolated, signal, extraArgs = []) {
   signal?.throwIfAborted();
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(facts.binary, { signal })) hash.update(chunk);
@@ -12,8 +12,7 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, by
   // HOME stays real so agy can read its login (the macOS keychain); --gemini-dir keeps its files in the temp home.
   signal?.throwIfAborted();
   const env = isolated ? process.env : { ...process.env, HOME: home };
-  const args = isolated ? ['acp', '--gemini-dir', join(home, '.gemini')] : ['acp'];
-  if (bypass) args.push('--dangerously-skip-permissions');
+  const args = [...(isolated ? ['acp', '--gemini-dir', join(home, '.gemini')] : ['acp']), ...extraArgs];
   const agent = spawn(facts.binary, args, { env, cwd, stdio: ['pipe', 'pipe', 'ignore'] });
   let failure;
   agent.on('error', error => { failure = error; });

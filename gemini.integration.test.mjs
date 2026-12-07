@@ -20,7 +20,7 @@ test('Gemini expands only enabled skills with a matching name and path in the cu
       { ...skill, path: '/current/SKILL.md', enabled: true }] },
     { cwd: '/other', skills: [{ ...skill, enabled: true }] },
   ] };
-  await assert.rejects(acpPrompt([skill], '/current', async () => catalog), /skill is unavailable/);
+  await assert.rejects(acpPrompt([skill], '/current', catalog.data[0].skills), /skill is unavailable/);
 });
 
 test('skill expansion preserves the order of surrounding ACP text blocks', async t => {
@@ -30,7 +30,7 @@ test('skill expansion preserves the order of surrounding ACP text blocks', async
   writeFileSync(skill.path, 'Instructions from the selected file.');
   const before = { type: 'text', text: 'before' }, after = { type: 'text', text: 'after' };
   const catalog = { data: [{ cwd, skills: [{ ...skill, enabled: true }] }] };
-  const blocks = await acpPrompt([before, skill, after], cwd, async () => catalog);
+  const blocks = await acpPrompt([before, skill, after], cwd, catalog.data[0].skills);
   assert.equal(blocks.length, 3);
   assert.deepEqual(blocks[0], before);
   assert.ok(blocks[1].text.includes('Instructions from the selected file.'));

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
+import { dirname } from 'node:path';
 import { acpPrompt } from '../adapters/agy/prompt.mjs';
+import { geminiSkills } from '../adapters/agy/skills.mjs';
 import { acpCheck } from '../adapters/agy/acp-check.mjs';
 import { assertResumable, exportConversation, importConversation } from '../adapters/agy/guard.mjs';
 import { applyUpdate, endTurn } from '../adapters/agy/events.mjs';
@@ -84,8 +86,15 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
   }
   try {
     await recoverTerminal(ctx);
-    const prompt = await acpPrompt(turn.items[0].content, ctx.cwd, ctx.call);
     await prepareSyncThread(ctx, threadName(turn.items[0].content.map(part => part.text).join(' ')));
+    const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd] })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
+    // ctx.dir is the threads folder in the bridge state folder.
+    const skills = geminiSkills(catalog, ctx.cwd, { stateDir: dirname(ctx.dir) });
+    for (const message of skills.warnings) {
+      warnings.push(message);
+      emit('warning', { message });
+    }
+    const prompt = await acpPrompt(turn.items[0].content, ctx.cwd, catalog, skills.names);
     const page = await ctx.call('thread/turns/list', { threadId: ctx.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
     lastTurn = page.data[0];
     if (lastTurn?.status === 'inProgress') throw new Error('Wait for the Codex turn to finish.');
@@ -134,7 +143,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
         },
       });
       stopReason = reply.result.stopReason;
-    }, false, signal, ctx.bypass);
+    }, false, signal, [...(ctx.bypass ? ['--dangerously-skip-permissions'] : []), '--add-dir', skills.dir]);
   } catch (cause) { error = cause; }
   apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
   if (prompted) {

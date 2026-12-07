@@ -36,3 +36,30 @@ test('inline images are saved once by content and the turn keeps only their path
   assert.deepEqual(text, { type: 'text', text: 'hi' });
   assert.deepEqual(await acpPrompt([first], dir), [{ type: 'image', mimeType: 'image/png', data: png.toString('base64') }]);
 });
+
+test('Codex skills reach agy in Gemini format and skip names that agy already has', async t => {
+  const { mkdirSync, readFileSync, readdirSync, writeFileSync } = await import('node:fs');
+  const { geminiSkills, mapMentions } = await import('./adapters/agy/skills.mjs');
+  const root = await mkdtemp(join(tmpdir(), 'bridge-skills-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skill = (dir, name, scope, extra = {}) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: Use $relay and $pr:review:no-file, keep $HOME.\nargument-hint: <pr>\n---\nRun $relay.\n`);
+    return { name, scope, enabled: true, path: join(dir, 'SKILL.md'), ...extra };
+  };
+  const home = join(root, 'home'), cwd = join(root, 'ws');
+  mkdirSync(cwd);
+  skill(join(home, '.gemini', 'config', 'skills', 'relay'), 'relay', 'user');
+  const catalog = [
+    skill(join(root, 'codex', 'pr-review'), 'pr:review:no-file', 'user'),
+    skill(join(root, 'codex', 'relay'), 'relay', 'user'),
+    skill(join(root, 'codex', 'sys'), 'system-skill', 'system'),
+    skill(join(root, 'codex', 'plugin'), 'plugin-skill', 'user', { pluginId: 'p' }),
+  ];
+  const result = geminiSkills(catalog, cwd, { home, stateDir: join(root, 'state') });
+  assert.deepEqual([...result.names], [['pr:review:no-file', 'pr-review-no-file'], ['relay', 'relay']]);
+  assert.deepEqual(readdirSync(join(result.dir, '.agents', 'skills')), ['pr-review-no-file']);
+  assert.equal(readFileSync(join(result.dir, '.agents', 'skills', 'pr-review-no-file', 'SKILL.md'), 'utf8'),
+    '---\nname: pr-review-no-file\ndescription: Use /relay and /pr-review-no-file, keep $HOME.\n---\nRun /relay.\n');
+  assert.equal(mapMentions('try $pr:review:no-file: now', result.names), 'try /pr-review-no-file: now');
+});

@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseImageData } from '../../image-data.mjs';
+import { mapMentions } from './skills.mjs';
 
 // Take the type from the file's magic bytes. A wrong extension would give a type that Claude later refuses.
 function sniffImageType(bytes) {
@@ -24,19 +25,17 @@ async function imageBlock(part, cwd) {
   return { type: 'image', mimeType, data: bytes.toString('base64') };
 }
 
-// Keep Codex's structured user item for replay. Expand selected skills only in the ACP request.
-export async function acpPrompt(input, cwd, call) {
+// Keep Codex's structured user item for replay. In the ACP request, a mention of a skill that agy loads becomes
+// its /name. Other skills, such as Codex system and plugin skills, are expanded into the prompt.
+export async function acpPrompt(input, cwd, skills, names = new Map()) {
   if (!input.length) throw new Error('Gemini needs a prompt');
   const unsupported = input.find(part => !['text', 'skill', 'image', 'localImage'].includes(part.type));
   if (unsupported) throw new Error('Gemini does not support this input type: ' + unsupported.type);
 
-  const hasSkills = input.some(part => part.type === 'skill');
-  const catalog = hasSkills ? await call('skills/list', { cwds: [cwd] }) : undefined;
-  const skills = catalog?.data.find(entry => entry.cwd === cwd)?.skills ?? [];
   const prompt = [];
   for (const part of input) {
     if (part.type === 'text') {
-      prompt.push({ type: 'text', text: part.text });
+      prompt.push({ type: 'text', text: mapMentions(part.text, names) });
       continue;
     }
     if (part.type === 'image' || part.type === 'localImage') {
@@ -45,6 +44,11 @@ export async function acpPrompt(input, cwd, call) {
     }
     const skill = skills.find(s => s.enabled && s.name === part.name && s.path === part.path);
     if (!skill) throw new Error('Codex skill is unavailable in this workspace: ' + part.name);
+    if (names.has(skill.name)) {
+      const mention = '/' + names.get(skill.name);
+      if (!prompt.some(block => block.type === 'text' && block.text.includes(mention))) prompt.push({ type: 'text', text: mention });
+      continue;
+    }
     const instructions = await readFile(skill.path, 'utf8');
     prompt.push({ type: 'text', text: '\n<skill>\n<name>' + skill.name + '</name>\n<path>' +
       skill.path + '</path>\n' + instructions + '\n</skill>\n' });

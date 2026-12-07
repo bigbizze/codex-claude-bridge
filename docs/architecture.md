@@ -435,6 +435,20 @@ them in its conversation. Export reads the bytes back from `agy`, so the other
 models see the image after sync. The image type comes from the file's magic
 bytes. A wrong extension cannot give a type that another provider refuses.
 
+Codex skills reach `agy` as `agy` skills. On each turn the shim reads
+`skills/list` and copies each enabled user or repository skill into a folder
+under the state directory, named by the hash of its content. `agy` loads that
+folder with `--add-dir`, which is a supported `agy` customization path. The copy
+uses the `agy` name, where each `:` becomes `-`. Its front matter keeps only
+`name` and `description`, and `$name` mentions of known skills become `/name`.
+`agy` ignores symbolic links in that folder, so the files are real copies. A
+skill whose `agy` name `agy` already finds by itself, in the workspace
+`.agents/skills` folders, `~/.gemini/config/skills` or its built-in skills, is
+not copied, and a mention of it goes to that existing skill. A skill item in
+the prompt becomes the `/name` text for copied and existing skills. System and
+plugin skills are not copied and still go to `agy` as `<skill>` text. A folder
+that no turn used for seven days is removed.
+
 The filter:
 
 | Canonical entry from `agy` | In the injected items |
@@ -669,6 +683,8 @@ which process sees a tool call.
   `gemini/*` model to Backend A (3.2).
 - The bridge never reads or uses Antigravity credentials. It only starts the
   unmodified `agy` binary through its ACP interface.
+- Codex skills reach `agy` as skill files in a folder given with `--add-dir`,
+  a documented `agy` option. `agy` reads and runs them with its own loop and tools.
 - Import and export happen only between completed turns.
 - A third-party UI through ACP is permitted by the terms (checked 2026-12-03).
   The terms do not address a write of a new conversation file into the private
