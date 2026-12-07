@@ -197,6 +197,58 @@ The launcher generates a Codex model catalog using Pi's model names, input modal
 
 Thinking blocks and provider signatures are encrypted into Responses reasoning items so tool loops can continue after a restart. The encryption key is stored at `${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/reasoning.key` with mode 0600. Keep this key if you need to resume bridge sessions. Pi OAuth credentials remain in Pi's own auth store.
 
+## Shared service
+
+`launch.mjs --serve <socket>` runs one bridge for all `codex` launches. The
+`codex` launcher in `bin/codex.mjs` connects to
+`$XDG_RUNTIME_DIR/codex-bridge/app.sock` on Linux or
+`$TMPDIR/codex-bridge/app.sock` on macOS. Set `CODEX_BRIDGE_SOCKET` to use
+another path. The socket folder must be private (`0700`) and owned by you. If
+the service restarts, open TUIs reconnect by themselves when the socket folder
+stays in place.
+
+On Linux, run it as a systemd user unit, for example
+`~/.config/systemd/user/codex-bridge.service`:
+
+```ini
+[Service]
+Environment="CODEX_BRIDGE_STOCK_CODEX=/path/to/stock/codex"
+RuntimeDirectory=codex-bridge
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+WorkingDirectory=%h
+ExecStart=/path/to/node /path/to/codex-claude-bridge/launch.mjs --serve %t/codex-bridge/app.sock --yolo
+Restart=on-failure
+[Install]
+WantedBy=default.target
+```
+
+On macOS, run it as a launchd agent. Create the socket folder first with
+`mkdir -m 700 "$TMPDIR/codex-bridge"`, then save
+`~/Library/LaunchAgents/codex-bridge.plist` and load it with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/codex-bridge.plist`.
+Use the full `$TMPDIR` path in the plist, because launchd does not expand
+variables:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>codex-bridge</string>
+  <key>ProgramArguments</key><array>
+    <string>/path/to/node</string><string>/path/to/codex-claude-bridge/launch.mjs</string>
+    <string>--serve</string><string>/var/folders/.../T/codex-bridge/app.sock</string><string>--yolo</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>CODEX_BRIDGE_STOCK_CODEX</key><string>/path/to/stock/codex</string>
+    <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>WorkingDirectory</key><string>/Users/you</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+```
+
 ## Usage limits
 
 `/status` shows your Claude subscription limits (5-hour and weekly) below the

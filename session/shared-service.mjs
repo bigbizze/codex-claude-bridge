@@ -1,7 +1,7 @@
 import { once } from 'node:events';
-import { createHash } from 'node:crypto';
 import { chmod, lstat, realpath, rm, stat } from 'node:fs/promises';
-import { createConnection, createServer as createNetServer } from 'node:net';
+import { createConnection } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:http';
 import { validatePolicy } from './launch-policy.mjs';
 import { basename, dirname, join } from 'node:path';
@@ -17,14 +17,14 @@ export async function listenSharedService(requestedPath, nativePath, options = {
   if (directory.uid !== process.getuid() || (directory.mode & 0o077) !== 0) {
     throw new Error('The public socket needs a private directory owned by the current user.');
   }
-  // Only one service may remove and bind sockets in this directory. The kernel releases an abstract
-  // socket when its process dies, so a killed service never leaves this lock behind.
-  const lock = createNetServer();
-  const name = createHash('sha256').update(dirname(path)).digest('hex').slice(0, 32);
-  lock.listen('\0codex-bridge-' + name);
-  try { await once(lock, 'listening'); }
+  // Only one service may remove and bind sockets in this directory. SQLite holds an exclusive
+  // POSIX lock on a file in the private directory, on Linux and macOS. The kernel releases it
+  // when the process dies, so a killed service never leaves this lock behind.
+  const lock = new DatabaseSync(join(dirname(path), 'service.lock'), { timeout: 0 });
+  try { lock.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE'); }
   catch (error) {
-    if (error.code === 'EADDRINUSE') throw new Error('Another bridge service is running in ' + dirname(path));
+    lock.close();
+    if (error.errcode === 5) throw new Error('Another bridge service is running in ' + dirname(path));
     throw error;
   }
   const shared = sharedGeminiRuntime(nativePath);
