@@ -94,7 +94,7 @@ export function routeCodex(socket, options, transport) {
       }, 30000);
       internal.set(id, message => {
         clearTimeout(timer);
-        if (message.error) reject(Object.assign(new Error(message.error.message), { code: message.error.code })); else resolve(message.result);
+        if (message.error) reject(Object.assign(new Error(message.error.message), { code: message.error.code, data: message.error.data })); else resolve(message.result);
       });
       transport.write(JSON.stringify({ method, id, params }));
     });
@@ -107,7 +107,7 @@ export function routeCodex(socket, options, transport) {
     return recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call, sharedServer: Boolean(options.shared), writerGroup: options.writerGroup });
   }
   const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message,
-    ...(error.data && { data: error.data }) } });
+    ...(error.data !== undefined && { data: error.data }) } });
   const disconnect = () => socket.terminate();
   socket.on('error', disconnect);
   const closing = new Promise(resolve => socket.once('close', () => {
