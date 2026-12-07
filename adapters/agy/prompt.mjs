@@ -1,8 +1,14 @@
 import { readFile } from 'node:fs/promises';
-import { extname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { parseImageData } from '../../image-data.mjs';
 
-const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+// Take the type from the file's magic bytes. A wrong extension would give a type that Claude later refuses.
+function sniffImageType(bytes) {
+  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
+  if (['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+}
 
 async function imageBlock(part, cwd) {
   if (part.type === 'image') {
@@ -12,10 +18,9 @@ async function imageBlock(part, cwd) {
   }
   if (typeof part.path !== 'string' || !part.path) throw new Error('Gemini local images need a file path');
   const file = resolve(cwd, part.path);
-  const mimeType = imageTypes[extname(file).toLowerCase()];
-  if (!mimeType) throw new Error('Unsupported image file type: ' + part.path);
   const bytes = await readFile(file);
-  if (!bytes.length) throw new Error('Image file is empty: ' + part.path);
+  const mimeType = sniffImageType(bytes);
+  if (!mimeType) throw new Error('Not a PNG, JPEG, GIF or WebP image: ' + part.path);
   return { type: 'image', mimeType, data: bytes.toString('base64') };
 }
 

@@ -4,8 +4,8 @@ import { unknownOutcome } from './import.mjs';
 
 const text = value => [{ kind: 'text', text: value }];
 // Media also covers files stored by reference and non-image types. Export only inline images.
-const image = media => /^image\/[\w.+-]+$/.test(media.mimeType) && media.inlineData.length
-  ? [{ kind: 'image', url: 'data:' + media.mimeType + ';base64,' + Buffer.from(media.inlineData).toString('base64') }]
+const image = media => /^image\/[\w.+-]+$/i.test(media.mimeType) && media.inlineData.length
+  ? [{ kind: 'image', url: 'data:' + media.mimeType.toLowerCase() + ';base64,' + Buffer.from(media.inlineData).toString('base64') }]
   : [];
 
 export function fromAgyRows(rows) {
@@ -21,7 +21,10 @@ export function fromAgyRows(rows) {
     const artifact = () => add({ kind: 'artifact', provider: 'google', artifactType: step.type, status: step.status });
     if (step.type === stepTypes.CORTEX_STEP_TYPE_USER_INPUT && step.userInput) {
       const media = step.userInput.media.flatMap(image);
-      const body = step.userInput.userResponse || !media.length ? text(step.userInput.userResponse) : [];
+      // A step with only non-image media still needs content, or the history cannot be imported again.
+      const omitted = step.userInput.media.length - media.length;
+      const caption = step.userInput.userResponse || (media.length ? '' : omitted ? '[' + omitted + ' attachment(s) not shared with other models]' : '');
+      const body = caption || !media.length ? text(caption) : [];
       add({ kind: 'message', role: 'user', content: [...body, ...media] });
     } else if (step.type === stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE && step.plannerResponse) {
       const { thinking, response, toolCalls } = step.plannerResponse;

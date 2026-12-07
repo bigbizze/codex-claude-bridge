@@ -83,7 +83,7 @@ test('interrupt stops a pending ACP setup request', { timeout: 4000 }, async t =
   const source = `#!/usr/bin/env node
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
       const {method, id} = JSON.parse(line);
-      if (method === 'initialize') console.log(JSON.stringify({id, result:{protocolVersion:1, agentCapabilities:{loadSession:true}}}));
+      if (method === 'initialize') console.log(JSON.stringify({id, result:{protocolVersion:1, agentCapabilities:{loadSession:true, promptCapabilities:{image:true}}}}));
     });
   `;
   writeFileSync(binary, source, { mode: 0o700 });
