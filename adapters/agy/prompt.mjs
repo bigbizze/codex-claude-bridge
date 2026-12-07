@@ -1,17 +1,21 @@
 import { readFile } from 'node:fs/promises';
-import { extname } from 'node:path';
+import { extname, resolve } from 'node:path';
+import { parseImageData } from '../../image-data.mjs';
 
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 
-async function imageBlock(part) {
+async function imageBlock(part, cwd) {
   if (part.type === 'image') {
-    const match = /^data:([^;,]+);base64,(.*)$/s.exec(part.url);
-    if (!match) throw new Error('Gemini accepts only inline or local images');
-    return { type: 'image', mimeType: match[1], data: match[2] };
+    const image = parseImageData(part.url);
+    if (!image) throw new Error('Gemini accepts only base64 image data URLs or local images');
+    return { type: 'image', mimeType: image.mimeType, data: image.data };
   }
-  const mimeType = imageTypes[extname(part.path).toLowerCase()];
+  const file = resolve(cwd, part.path);
+  const mimeType = imageTypes[extname(file).toLowerCase()];
   if (!mimeType) throw new Error('Unsupported image file type: ' + part.path);
-  return { type: 'image', mimeType, data: (await readFile(part.path)).toString('base64') };
+  const bytes = await readFile(file);
+  if (!bytes.length) throw new Error('Image file is empty: ' + part.path);
+  return { type: 'image', mimeType, data: bytes.toString('base64') };
 }
 
 // Keep Codex's structured user item for replay. Expand selected skills only in the ACP request.
@@ -30,7 +34,7 @@ export async function acpPrompt(input, cwd, call) {
       continue;
     }
     if (part.type === 'image' || part.type === 'localImage') {
-      prompt.push(await imageBlock(part));
+      prompt.push(await imageBlock(part, cwd));
       continue;
     }
     const skill = skills.find(s => s.enabled && s.name === part.name && s.path === part.path);

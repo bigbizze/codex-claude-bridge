@@ -1,4 +1,5 @@
 import { statuses, stepTypes } from './descriptors.mjs';
+import { parseImageData } from '../../image-data.mjs';
 
 export const unknownOutcome = 'The tool outcome is unknown.';
 const done = statuses.CORTEX_STEP_STATUS_DONE;
@@ -12,9 +13,9 @@ function textOf(parts) {
 }
 
 function mediaOf(part) {
-  const match = /^data:([^;,]+);base64,(.*)$/s.exec(part.url ?? '');
-  if (!match) throw new Error('Antigravity import requires inline image data');
-  return { mimeType: match[1], inlineData: Buffer.from(match[2], 'base64') };
+  const image = parseImageData(part.url);
+  if (!image) throw new Error('Antigravity import requires base64 image data');
+  return { mimeType: image.mimeType, inlineData: image.bytes };
 }
 
 function toolCall(entry) {
@@ -56,11 +57,14 @@ export function planImport(history) {
       const text = textOf(parts.filter(part => !images.includes(part)));
       if (!text && !images.length) throw new Error('Cannot replay an empty message');
       steps.push(user ? { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done,
-        userInput: { userResponse: text, items: [{ text }], media: images.map(mediaOf) } }
+        userInput: { userResponse: text, items: text ? [{ text }] : [], media: images.map(mediaOf) } }
         : { type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE, status: done, plannerResponse: { response: text } });
-      // ACP separates successive assistant messages in a user turn with a blank line.
-      replay.push({ kind: entry.role, text: !user && assistantSpoke ? '\n\n' + text : text });
-      assistantSpoke = !user;
+      // session/load replays no chunk for an image-only user step, and the assistant separator continues across it.
+      if (text) {
+        // ACP separates successive assistant messages in a user turn with a blank line.
+        replay.push({ kind: entry.role, text: !user && assistantSpoke ? '\n\n' + text : text });
+        assistantSpoke = !user;
+      }
     } else if (entry.kind === 'tool_call') {
       const call = toolCall(entry);
       if (!call.id || !call.name || calls.has(call.id)) throw new Error('Invalid or duplicate tool call');

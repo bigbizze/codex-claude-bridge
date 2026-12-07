@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 export { fromAgyRows } from './adapters/agy/export.mjs';
+import { parseImageData } from './image-data.mjs';
 
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const clone = value => structuredClone(value);
@@ -184,9 +185,9 @@ function piContent(parts) {
   return parts.map(part => {
     if (part.kind === 'text') return { type: 'text', text: part.text };
     if (part.kind === 'image') {
-      const match = /^data:(image\/[\w.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(part.url || '');
-      if (!match) throw new Error('Images must use base64 data URLs. Remote image URLs and file IDs are not supported.');
-      return { type: 'image', mimeType: match[1], data: match[2] };
+      const image = parseImageData(part.url);
+      if (!image) throw new Error('Images must use base64 data URLs. Remote image URLs and file IDs are not supported.');
+      return { type: 'image', mimeType: image.mimeType, data: image.data };
     }
     throw new Error(`Unsupported message content: ${part.value?.type || part.kind}`);
   });
