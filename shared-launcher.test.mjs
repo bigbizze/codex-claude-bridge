@@ -58,11 +58,15 @@ test('launcher renews a dropped lease at the same path and stops renewing when C
   const server = createServer();
   const clients = new WebSocketServer({ server });
   const requests = [];
+  let wrongClosed = false;
   clients.on('connection', ws => ws.once('message', data => {
     requests.push(JSON.parse(data).lease);
-    ws.send(JSON.stringify({ socket: join(dir, 'lease') }));
-    // Drop the first lease, as a service restart does.
+    // Drop the first lease, as a service restart does. Then offer a different path, which the
+    // running TUI cannot use, so the launcher must close it and ask again.
+    const wrong = requests.length === 2;
+    ws.send(JSON.stringify({ socket: join(dir, wrong ? 'other' : 'lease') }));
     if (requests.length === 1) setTimeout(() => ws.terminate(), 50);
+    if (wrong) ws.once('close', () => { wrongClosed = true; });
   }));
   server.listen(socket);
   await once(server, 'listening');
@@ -77,8 +81,9 @@ test('launcher renews a dropped lease at the same path and stops renewing when C
   const launcher = spawn(process.execPath, [new URL('./bin/codex.mjs', import.meta.url).pathname], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   t.after(() => launcher.kill('SIGKILL'));
   await once(launcher.stdout, 'data');
-  while (requests.length < 2) await new Promise(resolve => setTimeout(resolve, 50));
-  assert.equal(requests[0], requests[1]);
+  while (requests.length < 3) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(new Set(requests).size, 1);
+  assert.ok(wrongClosed);
   // With the service gone, the launcher retries every second. Exit must cancel the wait.
   for (const client of clients.clients) client.terminate();
   await new Promise(resolve => server.close(resolve));

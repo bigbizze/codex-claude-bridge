@@ -10,7 +10,9 @@ import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
 import { sharedGeminiRuntime } from './control.mjs';
 import { routeCodex } from '../adapters/codex/index.mjs';
 
-export async function listenSharedService(path, nativePath, options = {}) {
+export async function listenSharedService(requestedPath, nativePath, options = {}) {
+  // Use the real folder path, so lease paths stay the same when a restart names the folder through a symlink.
+  const path = join(await realpath(dirname(requestedPath)), basename(requestedPath));
   const directory = await stat(dirname(path));
   if (directory.uid !== process.getuid() || (directory.mode & 0o077) !== 0) {
     throw new Error('The public socket needs a private directory owned by the current user.');
@@ -18,7 +20,7 @@ export async function listenSharedService(path, nativePath, options = {}) {
   // Only one service may remove and bind sockets in this directory. The kernel releases an abstract
   // socket when its process dies, so a killed service never leaves this lock behind.
   const lock = createNetServer();
-  const name = createHash('sha256').update(await realpath(dirname(path))).digest('hex').slice(0, 32);
+  const name = createHash('sha256').update(dirname(path)).digest('hex').slice(0, 32);
   lock.listen('\0codex-bridge-' + name);
   try { await once(lock, 'listening'); }
   catch (error) {

@@ -196,6 +196,17 @@ test('a restart removes a killed service socket, a second service cannot take th
   }
   await writeFile(join(dir, 'fixture-002'), 'not a socket');
   assert.equal(await lease('fixture-002'), 1008);
+  // A real bind error: a lease socket path longer than the Unix socket limit.
+  // sun_path holds 107 bytes: 'a.sock' fits and an 11-character lease ID does not.
+  const deep = join(dir, 'd'.repeat(107 - dir.length - 1 - 1 - 'a.sock'.length));
+  await mkdir(deep, { mode: 0o700 });
+  const stopDeep = await listenSharedService(join(deep, 'a.sock'), join(dir, 'native.sock'));
+  t.after(stopDeep);
+  const deepLease = new WebSocket('ws+unix://' + join(deep, 'a.sock') + ':/launch');
+  await once(deepLease, 'open');
+  const refused = once(deepLease, 'close');
+  deepLease.send(JSON.stringify({ lease: 'fixture-004' }));
+  assert.equal((await refused)[0], 1008);
   assert.equal(await lease('fixture-003'), join(dir, 'fixture-003'));
 });
 
