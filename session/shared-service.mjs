@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { chmod, stat } from 'node:fs/promises';
+import { chmod, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { validatePolicy } from './launch-policy.mjs';
 import { dirname, join } from 'node:path';
@@ -21,24 +21,37 @@ export async function listenSharedService(path, nativePath, options = {}) {
 async function listen(path, nativePath, serviceOptions, allowLaunch) {
   const server = createServer((_request, response) => response.writeHead(404).end());
   const leases = new Set();
-  let nextLease = 0;
+  // Lease sockets live next to the public socket under a launcher-chosen ID, so their paths stay the same
+  // across a service restart. Remote TUIs reconnect to the same path when their launcher renews the lease.
+  const byId = new Map();
   const sockets = new WebSocketServer({ server });
   sockets.on('connection', (client, req) => {
     if (allowLaunch && req.url === '/launch') {
       const closed = once(client, 'close').catch(() => {});
+      const refuse = error => client.close(1008, Buffer.from(error.message).subarray(0, 120).toString('utf8'));
       client.once('message', data => {
+        let id, policy, settings;
+        try {
+          ({ lease: id, ...policy } = JSON.parse(data.toString()));
+          if (typeof id !== 'string' || !/^[\w-]{11}$/.test(id)) throw new Error('Invalid lease ID');
+          settings = validatePolicy(policy);
+        } catch (error) { refuse(error); return; }
+        const previous = byId.get(id);
         const lease = (async () => {
-          const policy = JSON.parse(data.toString());
-          const settings = validatePolicy(policy);
-          const socket = join(dirname(nativePath), 'l' + (++nextLease).toString(36));
+          if (previous) { previous.client.terminate(); await previous.lease; }
+          const socket = join(dirname(path), id);
           const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { settings, sandbox: policy.sandbox } }, false);
           try {
             if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket }));
             await closed;
           } finally { await stop(); }
-        })().catch(error => client.close(1008, Buffer.from(error.message).subarray(0, 120).toString('utf8')));
+        })().catch(refuse);
+        byId.set(id, { client, lease });
         leases.add(lease);
-        lease.finally(() => leases.delete(lease));
+        lease.finally(() => {
+          leases.delete(lease);
+          if (byId.get(id)?.lease === lease) byId.delete(id);
+        });
       });
       return;
     }
@@ -63,6 +76,8 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
       client.resume();
     });
   });
+  // A killed service leaves its socket files behind, and systemd keeps the runtime directory across restarts.
+  await rm(path, { force: true });
   server.listen(path);
   await once(server, 'listening');
   const close = async () => {

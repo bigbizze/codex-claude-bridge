@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once, on } from 'node:events';
@@ -42,7 +43,7 @@ test('two clients share a loaded native thread when Gemini is disabled', {
     t.after(() => lease.close());
     await once(lease, 'open');
     const leased = once(lease, 'message');
-    lease.send(JSON.stringify(launchPolicy(args).policy));
+    lease.send(JSON.stringify({ lease: randomBytes(8).toString('base64url'), ...launchPolicy(args).policy }));
     const client = await socketClient(JSON.parse((await leased)[0]).socket);
     t.after(() => client.close());
     await client.initialize();
@@ -164,7 +165,7 @@ test('an invalid lease closes cleanly and service shutdown closes active leases'
   const lease = new WebSocket(url);
   await once(lease, 'open');
   const granted = once(lease, 'message');
-  lease.send('{}');
+  lease.send(JSON.stringify({ lease: 'fixture-001' }));
   const leasedPath = JSON.parse((await granted)[0]).socket;
   assert.ok(Buffer.byteLength(leasedPath) <= Buffer.byteLength(join(dir, 'native.sock')));
   const closed = once(lease, 'close');
