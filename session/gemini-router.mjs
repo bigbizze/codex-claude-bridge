@@ -11,6 +11,14 @@ import { acquireWriter } from './writer.mjs';
 const selected = params => params.collaborationMode?.settings?.model ?? params.model;
 const isGemini = model => model?.startsWith('gemini/');
 const effortOf = params => params.collaborationMode?.settings?.reasoning_effort ?? params.effort;
+// Gemini cannot take input during a turn. Codex queues a steer refused with this error and sends it
+// as a new turn when the active turn ends. Any other error holds the message as unconfirmed and blocks the queue.
+// Codex accepts only `review` and `compact` as the turn kind.
+function notSteerable() {
+  const message = 'Gemini cannot take input during a turn. The message will be sent when the turn ends.';
+  return Object.assign(new Error(message), { code: -32602, data: { message,
+    codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } }, additionalDetails: null } });
+}
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
   return { ...base, model: choice.model, modelProvider: 'antigravity', effort: choice.effort,
@@ -194,8 +202,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
     if (active) {
       if (method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
+      if (method === 'turn/steer') throw notSteerable();
       if (['thread/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start'].includes(method) || method === 'thread/resume' && !shared ||
-          method === 'turn/steer' || method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
+          method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
         throw new Error('Finish or interrupt the active Gemini turn first');
       }
     }

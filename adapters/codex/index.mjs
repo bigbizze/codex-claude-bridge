@@ -106,7 +106,8 @@ export function routeCodex(socket, options, transport) {
     gemini?.own(threadId);
     return recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call, sharedServer: Boolean(options.shared), writerGroup: options.writerGroup });
   }
-  const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message } });
+  const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message,
+    ...(error.data && { data: error.data }) } });
   const disconnect = () => socket.terminate();
   socket.on('error', disconnect);
   const closing = new Promise(resolve => socket.once('close', () => {
