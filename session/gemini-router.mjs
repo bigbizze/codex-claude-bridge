@@ -16,8 +16,8 @@ const effortOf = params => params.collaborationMode?.settings?.reasoning_effort 
 // Codex accepts only `review` and `compact` as the turn kind.
 function notSteerable() {
   const message = 'Gemini cannot take input during a turn. The message will be sent when the turn ends.';
-  return Object.assign(new Error(message), { code: -32602, data: { message,
-    codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } }, additionalDetails: null } });
+  return Object.assign(new Error(message), { code: -32600, data: { message,
+    codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } }, additionalDetails: null, misalignment: null } });
 }
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
@@ -202,7 +202,14 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
     if (active) {
       if (method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
-      if (method === 'turn/steer') throw notSteerable();
+      if (method === 'turn/steer') {
+        // Check the precondition first, as Codex does, so a steer for an ended turn is not queued.
+        if (!params.expectedTurnId) throw Object.assign(new Error('expectedTurnId must not be empty'), { code: -32600 });
+        if (params.expectedTurnId !== active.id) {
+          throw Object.assign(new Error('expected active turn id `' + params.expectedTurnId + '` but found `' + active.id + '`'), { code: -32600 });
+        }
+        throw notSteerable();
+      }
       if (['thread/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start'].includes(method) || method === 'thread/resume' && !shared ||
           method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
         throw new Error('Finish or interrupt the active Gemini turn first');
