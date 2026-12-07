@@ -167,7 +167,7 @@ test('an invalid lease closes cleanly and service shutdown closes active leases'
   const granted = once(lease, 'message');
   lease.send(JSON.stringify({ lease: 'fixture-001' }));
   const leasedPath = JSON.parse((await granted)[0]).socket;
-  assert.ok(Buffer.byteLength(leasedPath) <= Buffer.byteLength(join(dir, 'native.sock')));
+  assert.equal(leasedPath, join(dir, 'fixture-001'));
   const closed = once(lease, 'close');
   await stop();
   await closed;

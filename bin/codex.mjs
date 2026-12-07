@@ -10,22 +10,23 @@ import WebSocket from 'ws';
 import { launchPolicy } from '../session/launch-policy.mjs';
 
 // Ask the shared service for a launch socket. The service keeps the lease while this connection is open.
-async function requestLease(socket, request) {
+async function requestLease(socket, request, signal) {
   const lease = new WebSocket('ws+unix://' + socket + ':/launch', { handshakeTimeout: 5000 });
   try {
-    await once(lease, 'open');
+    await once(lease, 'open', { signal });
     const handshake = new AbortController();
-    const options = { signal: AbortSignal.any([handshake.signal, AbortSignal.timeout(5000)]) };
+    const timeout = AbortSignal.timeout(5000);
+    const options = { signal: AbortSignal.any([handshake.signal, timeout, signal]) };
     const reply = Promise.race([once(lease, 'message', options), once(lease, 'close', options).then(([code, reason]) => {
       throw new Error(reason.toString() || 'Launch connection closed (' + code + ')');
     })]);
     lease.send(JSON.stringify(request));
     const [data] = await reply.catch(error => {
-      if (options.signal.aborted) throw new Error('Timed out waiting for the bridge launch socket');
+      if (timeout.aborted) throw new Error('Timed out waiting for the bridge launch socket');
       throw error;
     }).finally(() => handshake.abort());
     return { lease, socket: JSON.parse(data).socket };
-  } catch (error) { lease.terminate(); throw error; }
+  } catch (error) { lease.on('error', () => {}); lease.terminate(); throw error; }
 }
 
 async function main() {
@@ -35,28 +36,28 @@ async function main() {
   // The service names the lease socket after this ID. A renewed lease gets the same path,
   // so the TUI reconnects by itself after a service restart.
   const request = { lease: randomBytes(8).toString('base64url'), ...launch.policy };
-  let lease, child, exited = false;
+  const exited = new AbortController();
+  let lease, child;
   // Renew the lease until the service accepts it again or Codex exits.
   async function renew() {
-    while (!exited) {
-      await delay(1000);
+    while (!exited.signal.aborted) {
       try {
-        const renewed = await requestLease(service, request);
-        if (exited) { renewed.lease.close(); return; }
-        keep(renewed.lease);
+        await delay(1000, undefined, { signal: exited.signal });
+        keep((await requestLease(service, request, exited.signal)).lease);
         return;
       } catch {}
     }
   }
   function keep(current) {
+    current.on('error', () => {});
+    if (exited.signal.aborted) { current.terminate(); return; }
     lease = current;
-    lease.on('error', () => {});
-    lease.once('close', () => { if (!exited) void renew(); });
+    lease.once('close', () => { if (!exited.signal.aborted) void renew(); });
   }
   try {
     let socket;
     if (!launch.stock) {
-      const granted = await requestLease(service, request);
+      const granted = await requestLease(service, request, exited.signal);
       socket = granted.socket;
       keep(granted.lease);
     }
@@ -70,7 +71,7 @@ async function main() {
       const [code, signal] = await once(child, 'exit');
       return code ?? (signal === 'SIGINT' ? 130 : 143);
     } finally { process.off('SIGINT', keepLease); process.off('SIGTERM', terminate); }
-  } finally { exited = true; lease?.close(); }
+  } finally { exited.abort(); lease?.close(); }
 }
 try { process.exitCode = await main(); }
 catch (error) { console.error('codex: ' + error.message); process.exitCode = 1; }
