@@ -552,8 +552,14 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   the TUI that the request is resolved), wait for the terminal result of
   `session/prompt`, end the turn as `interrupted`, then sync the steps that
   `agy` wrote (3.3). Calls with no result get the unknown-outcome text.
-- During a Gemini turn, the shim rejects `turn/steer` and the `thread/queue/*`
-  methods with a clear message. (First version. Queuing can come later.)
+- During a Gemini turn, `agy` cannot take input. For `turn/steer`, the shim
+  first checks `expectedTurnId` as Codex does (error -32600 when it is empty or
+  does not match the active turn). Then it replies with error -32600 and the
+  `activeTurnNotSteerable` error data. That is the only error for which the TUI
+  queues the message and sends it as a new turn when the active turn ends. Codex
+  allows only the turn kinds `review` and `compact` in that data, so the shim
+  reports `review`. This depends on the TUI's queue behavior in Codex 0.174.0.
+  The `thread/queue/*` methods are still rejected during a Gemini turn.
 
 ### 3.7 Permissions and approvals
 
@@ -838,7 +844,7 @@ is built (Q7).
 | `turn/start` | Route (3.2). Always return a turn. |
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |
-| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. Reject during a Gemini turn. |
+| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, refuse `turn/steer` with `activeTurnNotSteerable` so the TUI queues it (3.6), and reject `thread/queue/*`. |
 | `thread/compact/start` | Wait for any active Gemini turn to finish syncing, then forward. |
 | `review/start` | Forward. Reject while the selection is `gemini/*`. |
 | `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. |
