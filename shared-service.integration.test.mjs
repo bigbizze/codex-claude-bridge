@@ -153,7 +153,8 @@ test('a late subscriber can approve one command after the initiating client disc
 });
 
 test('an invalid lease closes cleanly and service shutdown closes active leases', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-leases-'));
+  // macOS tmpdir() is under the /var symlink, and the service reports the resolved path.
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'bridge-leases-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'app.sock');
   const stop = await listenSharedService(path, join(dir, 'native.sock'));
