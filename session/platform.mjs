@@ -1,4 +1,4 @@
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // The only place that reads process.platform. Other modules use these values
@@ -12,8 +12,9 @@ const platforms = {
   },
   darwin: {
     socketPathMax: 103,
-    // macOS has no XDG_RUNTIME_DIR. tmpdir() is the per-user folder under /var/folders.
-    runtimeDir: () => process.env.XDG_RUNTIME_DIR || tmpdir(),
+    // macOS has no XDG_RUNTIME_DIR. The OS clears $TMPDIR at boot and removes files in it that
+    // are older than 3 days, which can include the service lock. ~/Library/Caches is per user and kept.
+    runtimeDir: () => process.env.XDG_RUNTIME_DIR || join(homedir(), 'Library', 'Caches'),
   },
 };
 

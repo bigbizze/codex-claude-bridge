@@ -182,7 +182,8 @@ on. A lease that fails to bind is refused, and the service keeps running.
 **Platform differences.** `session/platform.mjs` is the only module that reads
 `process.platform`. It supports Linux and macOS and gives the values that
 differ: the Unix socket path limit (107 bytes on Linux, 103 on macOS) and the
-default runtime directory (`XDG_RUNTIME_DIR` on Linux, `tmpdir()` on macOS).
+default runtime directory (`XDG_RUNTIME_DIR` when set, otherwise
+`tmpdir()/codex-<uid>` on Linux and `~/Library/Caches` on macOS).
 Other modules use these values and do not check the OS. Code that works the
 same way on both systems has no entry there.
 

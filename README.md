@@ -202,7 +202,9 @@ Thinking blocks and provider signatures are encrypted into Responses reasoning i
 `launch.mjs --serve <socket>` runs one bridge for all `codex` launches. The
 `codex` launcher in `bin/codex.mjs` connects to
 `$XDG_RUNTIME_DIR/codex-bridge/app.sock` on Linux or
-`$TMPDIR/codex-bridge/app.sock` on macOS. Set `CODEX_BRIDGE_SOCKET` to use
+`~/Library/Caches/codex-bridge/app.sock` on macOS. If `XDG_RUNTIME_DIR` is set,
+it is used on both systems. On Linux without it, the folder is under
+`$TMPDIR/codex-<uid>`. Set `CODEX_BRIDGE_SOCKET` to use
 another path. The socket folder must be private (`0700`) and owned by you. If
 the service restarts, open TUIs reconnect by themselves when the socket folder
 stays in place.
@@ -224,11 +226,12 @@ WantedBy=default.target
 ```
 
 On macOS, run it as a launchd agent. Create the socket folder first with
-`mkdir -m 700 "$TMPDIR/codex-bridge"`, then save
+`mkdir -m 700 ~/Library/Caches/codex-bridge`, then save
 `~/Library/LaunchAgents/codex-bridge.plist` and load it with
 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/codex-bridge.plist`.
-Use the full `$TMPDIR` path in the plist, because launchd does not expand
-variables:
+Use full paths in the plist, because launchd does not expand `~` or
+variables. Do not use `$TMPDIR` for the socket folder. macOS clears it at boot
+and removes files in it that are older than 3 days:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -237,7 +240,7 @@ variables:
   <key>Label</key><string>codex-bridge</string>
   <key>ProgramArguments</key><array>
     <string>/path/to/node</string><string>/path/to/codex-claude-bridge/launch.mjs</string>
-    <string>--serve</string><string>/var/folders/.../T/codex-bridge/app.sock</string><string>--yolo</string>
+    <string>--serve</string><string>/Users/you/Library/Caches/codex-bridge/app.sock</string><string>--yolo</string>
   </array>
   <key>EnvironmentVariables</key><dict>
     <key>CODEX_BRIDGE_STOCK_CODEX</key><string>/path/to/stock/codex</string>

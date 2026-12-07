@@ -30,8 +30,13 @@ export async function listenSharedService(requestedPath, nativePath, options = {
   const shared = sharedGeminiRuntime(nativePath);
   try {
     const close = await listen(path, nativePath, { ...options, shared }, true);
-    return async () => { await close(); await shared.close(); lock.close(); };
-  } catch (error) { await shared.close(); lock.close(); throw error; }
+    return async () => {
+      try { await close(); await shared.close(); } finally { lock.close(); }
+    };
+  } catch (error) {
+    try { await shared.close(); } finally { lock.close(); }
+    throw error;
+  }
 }
 
 // A killed service leaves its socket files behind, and systemd keeps the runtime

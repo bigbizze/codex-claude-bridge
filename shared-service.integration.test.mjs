@@ -181,9 +181,15 @@ test('a restart removes a killed service socket, a second service cannot take th
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'bridge-restart-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'app.sock');
-  // A SIGKILLed listener leaves its socket file behind.
-  const killed = spawn(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => console.log('up'))", path]);
+  // Another process holds the lock until it is SIGKILLed. That leaves its socket file
+  // and the SQLite journal behind, and the kernel releases the lock.
+  const module = new URL('./session/shared-service.mjs', import.meta.url).href;
+  const killed = spawn(process.execPath, ['--input-type=module', '-e',
+    `import { listenSharedService } from ${JSON.stringify(module)};
+     await listenSharedService(process.argv[1], process.argv[2]); console.log('up');`,
+    path, join(dir, 'native.sock')]);
   await once(killed.stdout, 'data');
+  await assert.rejects(listenSharedService(path, join(dir, 'native.sock')), /Another bridge service/);
   killed.kill('SIGKILL');
   await once(killed, 'exit');
   const stop = await listenSharedService(path, join(dir, 'native.sock'));
