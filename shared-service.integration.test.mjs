@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once, on } from 'node:events';
@@ -42,7 +43,7 @@ test('two clients share a loaded native thread when Gemini is disabled', {
     t.after(() => lease.close());
     await once(lease, 'open');
     const leased = once(lease, 'message');
-    lease.send(JSON.stringify(launchPolicy(args).policy));
+    lease.send(JSON.stringify({ lease: randomBytes(8).toString('base64url'), ...launchPolicy(args).policy }));
     const client = await socketClient(JSON.parse((await leased)[0]).socket);
     t.after(() => client.close());
     await client.initialize();
@@ -164,13 +165,49 @@ test('an invalid lease closes cleanly and service shutdown closes active leases'
   const lease = new WebSocket(url);
   await once(lease, 'open');
   const granted = once(lease, 'message');
-  lease.send('{}');
+  lease.send(JSON.stringify({ lease: 'fixture-001' }));
   const leasedPath = JSON.parse((await granted)[0]).socket;
-  assert.ok(Buffer.byteLength(leasedPath) <= Buffer.byteLength(join(dir, 'native.sock')));
+  assert.equal(leasedPath, join(dir, 'fixture-001'));
   const closed = once(lease, 'close');
   await stop();
   await closed;
   await assert.rejects(once(new WebSocket(url), 'open'), /ENOENT|ECONNREFUSED/);
+});
+
+test('a restart removes a killed service socket, a second service cannot take the directory, and a failed lease bind is survivable', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-restart-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'app.sock');
+  // A SIGKILLed listener leaves its socket file behind.
+  const killed = spawn(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => console.log('up'))", path]);
+  await once(killed.stdout, 'data');
+  killed.kill('SIGKILL');
+  await once(killed, 'exit');
+  const stop = await listenSharedService(path, join(dir, 'native.sock'));
+  t.after(stop);
+  await assert.rejects(listenSharedService(path, join(dir, 'native.sock')), /Another bridge service/);
+  const url = 'ws+unix://' + path + ':/launch';
+  async function lease(id) {
+    const client = new WebSocket(url);
+    await once(client, 'open');
+    const reply = Promise.race([once(client, 'message').then(([data]) => JSON.parse(data).socket), once(client, 'close').then(([code]) => code)]);
+    client.send(JSON.stringify({ lease: id }));
+    return reply;
+  }
+  await writeFile(join(dir, 'fixture-002'), 'not a socket');
+  assert.equal(await lease('fixture-002'), 1008);
+  // A real bind error: a lease socket path longer than the Unix socket limit.
+  // sun_path holds 107 bytes: 'a.sock' fits and an 11-character lease ID does not.
+  const deep = join(dir, 'd'.repeat(107 - dir.length - 1 - 1 - 'a.sock'.length));
+  await mkdir(deep, { mode: 0o700 });
+  const stopDeep = await listenSharedService(join(deep, 'a.sock'), join(dir, 'native.sock'));
+  t.after(stopDeep);
+  const deepLease = new WebSocket('ws+unix://' + join(deep, 'a.sock') + ':/launch');
+  await once(deepLease, 'open');
+  const refused = once(deepLease, 'close');
+  deepLease.send(JSON.stringify({ lease: 'fixture-004' }));
+  assert.equal((await refused)[0], 1008);
+  assert.equal(await lease('fixture-003'), join(dir, 'fixture-003'));
 });
 
 test('shared policy rejects unresolved profiles while stock commands retain their own configuration', () => {

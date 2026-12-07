@@ -1,44 +1,93 @@
 import { once } from 'node:events';
-import { chmod, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, lstat, realpath, rm, stat } from 'node:fs/promises';
+import { createConnection, createServer as createNetServer } from 'node:net';
 import { createServer } from 'node:http';
 import { validatePolicy } from './launch-policy.mjs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
 
 import { sharedGeminiRuntime } from './control.mjs';
 import { routeCodex } from '../adapters/codex/index.mjs';
 
-export async function listenSharedService(path, nativePath, options = {}) {
+export async function listenSharedService(requestedPath, nativePath, options = {}) {
+  // Use the real folder path, so lease paths stay the same when a restart names the folder through a symlink.
+  const path = join(await realpath(dirname(requestedPath)), basename(requestedPath));
   const directory = await stat(dirname(path));
   if (directory.uid !== process.getuid() || (directory.mode & 0o077) !== 0) {
     throw new Error('The public socket needs a private directory owned by the current user.');
   }
+  // Only one service may remove and bind sockets in this directory. The kernel releases an abstract
+  // socket when its process dies, so a killed service never leaves this lock behind.
+  const lock = createNetServer();
+  const name = createHash('sha256').update(dirname(path)).digest('hex').slice(0, 32);
+  lock.listen('\0codex-bridge-' + name);
+  try { await once(lock, 'listening'); }
+  catch (error) {
+    if (error.code === 'EADDRINUSE') throw new Error('Another bridge service is running in ' + dirname(path));
+    throw error;
+  }
   const shared = sharedGeminiRuntime(nativePath);
-  const close = await listen(path, nativePath, { ...options, shared }, true);
-  return async () => { await close(); await shared.close(); };
+  try {
+    const close = await listen(path, nativePath, { ...options, shared }, true);
+    return async () => { await close(); await shared.close(); lock.close(); };
+  } catch (error) { await shared.close(); lock.close(); throw error; }
+}
+
+// A killed service leaves its socket files behind, and systemd keeps the runtime
+// directory across restarts. Remove only a socket that nothing listens on.
+async function removeStaleSocket(path) {
+  let info;
+  try { info = await lstat(path); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  if (!info.isSocket()) throw new Error('A file that is not a socket is at ' + path);
+  const probe = createConnection(path);
+  try {
+    await once(probe, 'connect');
+    throw new Error('Another service is listening on ' + path);
+  } catch (error) {
+    if (!['ECONNREFUSED', 'ENOENT'].includes(error.code)) throw error;
+  } finally { probe.destroy(); }
+  await rm(path, { force: true });
 }
 
 async function listen(path, nativePath, serviceOptions, allowLaunch) {
   const server = createServer((_request, response) => response.writeHead(404).end());
   const leases = new Set();
-  let nextLease = 0;
+  // Lease sockets live next to the public socket under a launcher-chosen ID, so their paths stay the same
+  // across a service restart. Remote TUIs reconnect to the same path when their launcher renews the lease.
+  const byId = new Map();
   const sockets = new WebSocketServer({ server });
+  // A lease that fails to bind is refused. It must not stop the service.
+  sockets.on('error', () => {});
   sockets.on('connection', (client, req) => {
     if (allowLaunch && req.url === '/launch') {
       const closed = once(client, 'close').catch(() => {});
+      const refuse = error => client.close(1008, Buffer.from(error.message).subarray(0, 120).toString('utf8'));
       client.once('message', data => {
+        let id, policy, settings;
+        try {
+          ({ lease: id, ...policy } = JSON.parse(data.toString()));
+          if (typeof id !== 'string' || !/^[\w-]{11}$/.test(id) || id === basename(path)) throw new Error('Invalid lease ID');
+          settings = validatePolicy(policy);
+        } catch (error) { refuse(error); return; }
+        const previous = byId.get(id);
         const lease = (async () => {
-          const policy = JSON.parse(data.toString());
-          const settings = validatePolicy(policy);
-          const socket = join(dirname(nativePath), 'l' + (++nextLease).toString(36));
+          if (previous) { previous.client.terminate(); await previous.lease; }
+          if (client.readyState !== WebSocket.OPEN) return;
+          const socket = join(dirname(path), id);
           const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { settings, sandbox: policy.sandbox } }, false);
           try {
             if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket }));
             await closed;
           } finally { await stop(); }
-        })().catch(error => client.close(1008, Buffer.from(error.message).subarray(0, 120).toString('utf8')));
+        })().catch(refuse);
+        byId.set(id, { client, lease });
         leases.add(lease);
-        lease.finally(() => leases.delete(lease));
+        lease.finally(() => {
+          leases.delete(lease);
+          if (byId.get(id)?.lease === lease) byId.delete(id);
+        });
       });
       return;
     }
@@ -63,6 +112,7 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
       client.resume();
     });
   });
+  await removeStaleSocket(path);
   server.listen(path);
   await once(server, 'listening');
   const close = async () => {

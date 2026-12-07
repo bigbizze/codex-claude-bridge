@@ -156,6 +156,27 @@ Processes for one launch:
 
 All sockets are loopback or private Unix sockets in a `0700` runtime directory.
 
+**Shared service leases.** With the shared service (`launch.mjs --serve <path>`),
+the `codex` launcher (`bin/codex.mjs`) asks for a lease on `<path>:/launch`. It
+sends a random 11-character lease ID and its permission policy. The service
+binds a private socket for the TUI at `<dirname(path)>/<lease ID>` and keeps it
+while the lease connection is open. The path depends only on the lease ID, so
+it stays the same across a service restart when systemd keeps the runtime
+directory (`RuntimeDirectoryPreserve=restart`). When the lease connection
+drops, the launcher asks again with the same ID every second until the service
+accepts it or Codex exits. It keeps a renewed lease only when the service
+returns the same path. The TUI reconnects to that path by itself. A new lease
+with the ID of an open lease replaces it.
+
+At start, the service takes a lock on its socket directory: an abstract Unix
+socket named from the directory's real path. A second service on the same
+directory stops with an error. The kernel releases the lock when the process
+dies, so a killed service leaves no lock behind. Under the lock, the service
+removes a socket file that nothing listens on, which a killed service leaves.
+It refuses a path that is not a socket or that a live process listens on.
+Abstract sockets are a Linux feature. A lease that fails to bind is refused,
+and the service keeps running.
+
 ### 2.3 When the shim runs
 
 Without the shim, the TUI starts its own app-server and the bridge sees only
