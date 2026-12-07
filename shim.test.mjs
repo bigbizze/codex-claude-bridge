@@ -18,7 +18,7 @@ import { shimLaunch } from './session/router.mjs';
 test('launcher preserves backend approval policy and never attaches a noninteractive command', () => {
   const args = ['-a', 'on-request', '-s', 'read-only', '-m', 'openai/test'];
   const launch = shimLaunch([...args, 'resume', '--last'], true, true, 'anthropic/test');
-  assert.deepEqual(launch.backend, ['-c', 'model="openai/test"', '-c', 'approval_policy="on-request"', '-c', 'sandbox_mode="read-only"']);
+  assert.deepEqual(launch.backend, ['-c', 'model="openai/test"', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="on-request"']);
   assert.deepEqual(launch.client, ['-m', 'openai/test', 'resume', '--last']);
   assert.equal(shimLaunch([...args, 'exec', 'prompt'], true, true), undefined);
   assert.equal(shimLaunch([], true, false), undefined);
@@ -135,6 +135,22 @@ test('Gemini model listing retains pagination and other provider filters pass th
     assert.equal(handled, provider === 'antigravity');
   }
   assert.deepEqual(calls, [{ modelProvider: null, cursor: 'page2', limit: 2 }]);
+});
+
+test('the direct path resolves permission config and flags like the shared service', () => {
+  // Config overrides reach the thread policy, and a dedicated flag wins in either order.
+  for (const args of [['-c', 'sandbox_mode="read-only"', '-s', 'workspace-write'], ['-s', 'workspace-write', '-c', 'sandbox_mode=read-only']]) {
+    const launch = shimLaunch(args, true, true, 'anthropic/test');
+    assert.deepEqual(launch.policy, { sandbox: 'workspace-write' });
+    assert.deepEqual(launch.backend.slice(2), ['-c', 'sandbox_mode="workspace-write"']);
+  }
+  assert.deepEqual(shimLaunch(['-c', 'approval_policy=never'], true, true, 'anthropic/test').policy, { approval: 'never' });
+  for (const args of [['--yolo', '-s', 'read-only'], ['-s', 'read-only', '--yolo']]) {
+    assert.deepEqual(shimLaunch(args, true, true, 'anthropic/test').policy, { sandbox: 'danger-full-access', approval: 'never' });
+  }
+  for (const args of [['-s', 'read-only', '-s', 'danger-full-access'], ['--yolo', '-a', 'on-request']]) {
+    assert.throws(() => shimLaunch(args, true, true, 'anthropic/test'), /Repeated|cannot be combined/);
+  }
 });
 
 test('both bypass aliases set the Codex sandbox and approval policy', () => {
