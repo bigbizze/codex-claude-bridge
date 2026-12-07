@@ -168,14 +168,24 @@ accepts it or Codex exits. It keeps a renewed lease only when the service
 returns the same path. The TUI reconnects to that path by itself. A new lease
 with the ID of an open lease replaces it.
 
-At start, the service takes a lock on its socket directory: an abstract Unix
-socket named from the directory's real path. A second service on the same
-directory stops with an error. The kernel releases the lock when the process
-dies, so a killed service leaves no lock behind. Under the lock, the service
-removes a socket file that nothing listens on, which a killed service leaves.
-It refuses a path that is not a socket or that a live process listens on.
-Abstract sockets are a Linux feature. A lease that fails to bind is refused,
-and the service keeps running.
+At start, the service takes a lock on its socket directory. It opens
+`service.lock` in that directory with `node:sqlite` and holds an exclusive
+SQLite lock (`locking_mode=EXCLUSIVE`) while it runs. SQLite uses POSIX
+`fcntl` locks, which work the same way on Linux and macOS. A second service on
+the same directory stops with an error. The kernel releases the lock when the
+process dies, so a killed service leaves no lock behind. The lock file is in
+the private directory, so another user cannot take it. Under the lock, the
+service removes a socket file that nothing listens on, which a killed service
+leaves. It refuses a path that is not a socket or that a live process listens
+on. A lease that fails to bind is refused, and the service keeps running.
+
+**Platform differences.** `session/platform.mjs` is the only module that reads
+`process.platform`. It supports Linux and macOS and gives the values that
+differ: the Unix socket path limit (107 bytes on Linux, 103 on macOS) and the
+default runtime directory (`XDG_RUNTIME_DIR` when set, otherwise
+`tmpdir()/codex-<uid>` on Linux and `~/Library/Caches` on macOS).
+Other modules use these values and do not check the OS. Code that works the
+same way on both systems has no entry there.
 
 ### 2.3 When the shim runs
 

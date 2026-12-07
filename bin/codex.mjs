@@ -2,12 +2,12 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stockCodex } from '../session/stock.mjs';
 import WebSocket from 'ws';
 import { launchPolicy } from '../session/launch-policy.mjs';
+import { platform } from '../session/platform.mjs';
 
 // Ask the shared service for a launch socket. The service keeps the lease while this connection is open.
 async function requestLease(socket, request, signal) {
@@ -34,7 +34,7 @@ async function requestLease(socket, request, signal) {
 async function main() {
   const args = process.argv.slice(2), stock = stockCodex();
   const launch = launchPolicy(args);
-  const service = process.env.CODEX_BRIDGE_SOCKET || join(process.env.XDG_RUNTIME_DIR || join(tmpdir(), 'codex-' + process.getuid()), 'codex-bridge', 'app.sock');
+  const service = process.env.CODEX_BRIDGE_SOCKET || join(platform.runtimeDir(), 'codex-bridge', 'app.sock');
   // The service names the lease socket after this ID. A renewed lease gets the same path,
   // so the TUI reconnects by itself after a service restart.
   const request = { lease: randomBytes(8).toString('base64url'), ...launch.policy };

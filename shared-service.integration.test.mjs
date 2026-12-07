@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once, on } from 'node:events';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,6 +13,7 @@ import { launchPolicy } from './session/launch-policy.mjs';
 import { acquireWriter } from './session/writer.mjs';
 import { updateThreadState } from './session/sync.mjs';
 import { listenSharedService } from './session/shared-service.mjs';
+import { platform } from './session/platform.mjs';
 import { testClient, socketClient } from './test-support/codex-client.mjs';
 
 test('two clients share a loaded native thread when Gemini is disabled', {
@@ -152,7 +153,8 @@ test('a late subscriber can approve one command after the initiating client disc
 });
 
 test('an invalid lease closes cleanly and service shutdown closes active leases', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-leases-'));
+  // macOS tmpdir() is under the /var symlink, and the service reports the resolved path.
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'bridge-leases-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'app.sock');
   const stop = await listenSharedService(path, join(dir, 'native.sock'));
@@ -175,12 +177,19 @@ test('an invalid lease closes cleanly and service shutdown closes active leases'
 });
 
 test('a restart removes a killed service socket, a second service cannot take the directory, and a failed lease bind is survivable', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-restart-'));
+  // macOS tmpdir() is under the /var symlink, and the service measures the resolved path.
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'bridge-restart-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'app.sock');
-  // A SIGKILLed listener leaves its socket file behind.
-  const killed = spawn(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => console.log('up'))", path]);
+  // Another process holds the lock until it is SIGKILLed. That leaves its socket file
+  // and the SQLite journal behind, and the kernel releases the lock.
+  const module = new URL('./session/shared-service.mjs', import.meta.url).href;
+  const killed = spawn(process.execPath, ['--input-type=module', '-e',
+    `import { listenSharedService } from ${JSON.stringify(module)};
+     await listenSharedService(process.argv[1], process.argv[2]); console.log('up');`,
+    path, join(dir, 'native.sock')]);
   await once(killed.stdout, 'data');
+  await assert.rejects(listenSharedService(path, join(dir, 'native.sock')), /Another bridge service/);
   killed.kill('SIGKILL');
   await once(killed, 'exit');
   const stop = await listenSharedService(path, join(dir, 'native.sock'));
@@ -197,8 +206,8 @@ test('a restart removes a killed service socket, a second service cannot take th
   await writeFile(join(dir, 'fixture-002'), 'not a socket');
   assert.equal(await lease('fixture-002'), 1008);
   // A real bind error: a lease socket path longer than the Unix socket limit.
-  // sun_path holds 107 bytes: 'a.sock' fits and an 11-character lease ID does not.
-  const deep = join(dir, 'd'.repeat(107 - dir.length - 1 - 1 - 'a.sock'.length));
+  // 'a.sock' fits within the socket path limit and an 11-character lease ID does not.
+  const deep = join(dir, 'd'.repeat(platform.socketPathMax - dir.length - 1 - 1 - 'a.sock'.length));
   await mkdir(deep, { mode: 0o700 });
   const stopDeep = await listenSharedService(join(deep, 'a.sock'), join(dir, 'native.sock'));
   t.after(stopDeep);
