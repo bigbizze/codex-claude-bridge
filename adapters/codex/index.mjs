@@ -209,14 +209,21 @@ export function routeCodex(socket, options, transport) {
               const base = await changeHistory(ledgerDir, method, params, call);
               send({ id, result: await revertedTimeline(ledgerDir, params.threadId, base, call) }); return;
             }
-            const forwarded = gemini && (params.model?.startsWith('gemini/') || params.modelProvider === 'antigravity')
-              ? { ...params, model: null, modelProvider: null } : params;
+            // Codex cannot open a Gemini model. Keep an explicit non-Gemini model.
+            const geminiModel = params.model?.startsWith('gemini/');
+            const forwarded = gemini && (geminiModel || params.modelProvider === 'antigravity')
+              ? { ...params, model: geminiModel ? null : params.model, modelProvider: null } : params;
             const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call);
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
             paths.set(openedId, base.thread.path);
-            send({ id, result: gemini ? gemini.opened(method, params, base) : base }); return;
+            const result = gemini ? gemini.opened(method, params, base) : base;
+            // Add the fork's Gemini turns to the reply, as thread/resume does.
+            const merged = await timelineRequest(ledgerDir, 'thread/read', { threadId: openedId, includeTurns: !params.excludeTurns }, call);
+            if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            if (socket.readyState !== socket.OPEN) return;
+            send({ id, result }); return;
           }
           if (options.shared?.writers.has(params.threadId)) {
             send({ id, result: await call(method, params) }); return;

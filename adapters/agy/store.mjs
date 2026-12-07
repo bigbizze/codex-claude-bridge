@@ -75,6 +75,7 @@ export function writeConversation(home, template, steps, id = randomUUID()) {
 
 // A forked Codex thread continues the Gemini conversation in its own copy.
 export async function copyConversation(home, sourceId, id = randomUUID()) {
+  if (process.env.CODEX_BRIDGE_AGY_IMPORT === '0') throw new Error('Antigravity import is off (CODEX_BRIDGE_AGY_IMPORT=0)');
   const target = databasePath(home, id);
   const temp = mkdtempSync(join(conversations(home), '.bridge-'));
   const file = join(temp, 'pending');

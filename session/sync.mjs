@@ -40,21 +40,26 @@ export function updateThreadState(dir, id, patch) {
 }
 // Codex keeps Gemini items injected after a kept turn and removes the ones after
 // a removed turn. Each kept segment still matches its agy conversation. A fork
-// gets its own copy of the latest one, or imports the Codex history again if
-// the copy fails.
-export async function cutGeminiHistory(dir, source, target, cutAnchors) {
+// gets its own copy of every kept conversation, because a later rewind in the
+// fork can make an older segment the one that continues. If a copy fails, that
+// segment imports the Codex history again. A helper fork never runs Gemini, so
+// it gets no Gemini state.
+export async function cutGeminiHistory(dir, source, target, cutAnchors, helper = false) {
   const { selection, segments } = readState(dir, source);
   if (!selection && !segments.length) return [];
   const removed = segments.filter(segment => cutAnchors.includes(segment.afterCodexTurnId));
   const kept = segments.filter(segment => !removed.includes(segment));
-  const latest = kept.findLast(segment => segment.agyConversationId);
-  if (source !== target && latest) {
-    const index = kept.indexOf(latest);
-    try { kept[index] = { ...latest, agyConversationId: await copyConversation(homedir(), latest.agyConversationId) }; }
-    catch { kept[index] = { ...latest, agyConversationId: undefined }; }
+  const removedTurnIds = removed.flatMap(segment => segment.display?.map(record => record.turn.id) ?? []);
+  if (helper) return removedTurnIds;
+  if (source !== target) {
+    for (const [index, segment] of kept.entries()) {
+      if (!segment.agyConversationId) continue;
+      try { kept[index] = { ...segment, agyConversationId: await copyConversation(homedir(), segment.agyConversationId) }; }
+      catch { kept[index] = { ...segment, agyConversationId: undefined }; }
+    }
   }
   updateThreadState(dir, target, { selection, segments: kept });
-  return removed.flatMap(segment => segment.display?.map(record => record.turn.id) ?? []);
+  return removedTurnIds;
 }
 export function displaySegments(dir, id) {
   return readState(dir, id).segments.filter(segment => segment.display?.length);

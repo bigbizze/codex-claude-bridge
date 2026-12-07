@@ -90,6 +90,13 @@ test('fork and revert keep Gemini turns before the cut and remove the ones after
   assert.deepEqual(anchors(forkId), [null]);
   assert.deepEqual(readLedger(dir, forkId), [{ kind: 'revert', turnIds: [t2, g1, g2] }]);
 
+  // A helper fork (/side) removes the same turns but gets no Gemini state.
+  const sideId = randomUUID();
+  await changeHistory(dir, 'thread/fork', { threadId, lastTurnId: t1, ephemeral: true },
+    async (method, params) => method === 'thread/fork' ? { thread: { id: sideId, forkedFromId: threadId } } : call(method, params));
+  assert.deepEqual(readState(dir, sideId), { segments: [] });
+  assert.deepEqual(readLedger(dir, sideId), [{ kind: 'revert', turnIds: [t2, g1, g2] }]);
+
   await assert.rejects(changeHistory(dir, 'thread/revert', { threadId, beforeTurnId: g1 }, call), { code: -32602 });
   await changeHistory(dir, 'thread/revert', { threadId, beforeTurnId: t2 }, call);
   assert.deepEqual(anchors(threadId), [null, t1]);

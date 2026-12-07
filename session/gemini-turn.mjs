@@ -50,7 +50,8 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
       const extra = await exportConversation(segment.agyConversationId, { ...backend.facts, fromStep: segment.syncedStepCount });
       if (!extra.source.value.length) return { ...segment };
     }
-    if (!lastTurn && !segment) return { importedStepCount: 0 };
+    // A thread with segments but no agy conversation (a failed fork copy) has history to import.
+    if (!lastTurn && !state.segments.length) return { importedStepCount: 0 };
     if (!lastTurn) throw new Error('Codex has no native turn to sample for this segment');
     const history = await captureHistory({ ...ctx, expectedTurnId: anchor });
     signal.throwIfAborted();
