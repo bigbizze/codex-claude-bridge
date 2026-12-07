@@ -10,6 +10,7 @@ import { createDiagnostics, readWarnings } from './warnings.mjs';
 import { stopProcessGroup } from './session/process-group.mjs';
 import { stockCodex } from './session/stock.mjs';
 import { shimLaunch } from './session/router.mjs';
+import { validatePolicy } from './session/launch-policy.mjs';
 import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -203,7 +204,8 @@ async function main() {
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
     closeShim = await listenShim(socket, ['--no-daemon', ...config, ...overrides.backend, 'app-server', '--stdio'],
-      { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log') }, stock);
+      { env, cwd: overrides.cwd, gemini, explicitModel: overrides.explicitModel, captureUrl: `http://127.0.0.1:${ready.port}`, logFile: join(runtimeDir, 'app-server.log'),
+        launch: overrides.policy && { settings: validatePolicy(overrides.policy), sandbox: overrides.policy.sandbox } }, stock);
     const client = [...overrides.client];
     if (client[0] === '-m' && !userArgs.some(arg => arg === '-m' || arg === '--model') && !process.env.CODEX_CLAUDE_MODEL) {
       try {

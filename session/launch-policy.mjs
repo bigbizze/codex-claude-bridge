@@ -5,7 +5,9 @@ const sandbox = { 'read-only': { type: 'readOnly', networkAccess: false },
   'workspace-write': { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
   'danger-full-access': { type: 'dangerFullAccess' } };
 
-export function launchPolicy(args) {
+// The direct launch path passes profiles and other permission config to its own backend.
+// Only the shared service needs them refused.
+export function launchPolicy(args, { direct = false } = {}) {
   const client = [], config = {}, flags = {};
   let seen = new Set();
   let invalid;
@@ -68,7 +70,7 @@ export function launchPolicy(args) {
     if (valueFlags.has(flag) && equals < 0 && i + 1 < args.length) client.push(args[++i]);
     else if (!arg.startsWith('-')) positional = true;
   }
-  if (unsupported) throw new Error(unsupported);
+  if (unsupported && !direct) throw new Error(unsupported);
   if (invalid) throw new Error(invalid);
   const { autoReview, bypass, ...dedicated } = flags;
   if (autoReview && (bypass || dedicated.sandbox || dedicated.approval)) {
