@@ -11,6 +11,12 @@ function textOf(parts) {
   return parts.map(part => part.text).join('');
 }
 
+function mediaOf(part) {
+  const match = /^data:([^;,]+);base64,(.*)$/s.exec(part.url ?? '');
+  if (!match) throw new Error('Antigravity import requires inline image data');
+  return { mimeType: match[1], inlineData: Buffer.from(match[2], 'base64') };
+}
+
 function toolCall(entry) {
   const args = entry.arguments.encoding === 'text' ? { input: entry.arguments.value } : JSON.parse(entry.arguments.value);
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected tool argument object');
@@ -45,10 +51,12 @@ export function planImport(history) {
         : entry.content.filter(part => part.kind !== 'refusal');
       if (!ownRefusal && entry.role === 'assistant' &&
         ((!parts.length && parts.length !== entry.content.length) || (entry.refusal && parts.length === entry.content.length))) continue;
-      const text = textOf(parts);
-      if (!text) throw new Error('Cannot replay an empty message');
       const user = entry.role === 'user';
-      steps.push(user ? { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done, userInput: { userResponse: text, items: [{ text }] } }
+      const images = user ? parts.filter(part => part.kind === 'image') : [];
+      const text = textOf(parts.filter(part => !images.includes(part)));
+      if (!text && !images.length) throw new Error('Cannot replay an empty message');
+      steps.push(user ? { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done,
+        userInput: { userResponse: text, items: [{ text }], media: images.map(mediaOf) } }
         : { type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE, status: done, plannerResponse: { response: text } });
       // ACP separates successive assistant messages in a user turn with a blank line.
       replay.push({ kind: entry.role, text: !user && assistantSpoke ? '\n\n' + text : text });

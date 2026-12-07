@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { threadName, syncGeminiTurn, pendingSegment, recoverSync } from './session/sync.mjs';
 import { readLedger } from './session/ledger.mjs';
-import { toInjectItems } from './adapters/codex/project.mjs';
+import { syncKey, toInjectItems } from './adapters/codex/project.mjs';
+import { fromAgyRows } from './adapters/agy/export.mjs';
+import { toBinary, create } from '@bufbuild/protobuf';
+import { stepSchema, stepTypes, statuses } from './adapters/agy/descriptors.mjs';
 import { testClient } from './test-support/codex-client.mjs';
 import { verifyInstallation, exportConversation } from './adapters/agy/guard.mjs';
 import { writeConversation } from './adapters/agy/store.mjs';
@@ -28,6 +31,18 @@ test('project interrupted calls and keep Gemini reasoning, artifacts and refused
   assert.equal(items[1].call_id, items[2].call_id);
   assert.match(JSON.stringify(items[2].output), /outcome is unknown/);
   assert.deepEqual(items[3].content, [{ type: 'output_text', text: 'other text' }]);
+});
+
+test('a Gemini user image reaches Codex history and its sync key covers the image data', () => {
+  const items = data => {
+    const step = create(stepSchema, { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: statuses.CORTEX_STEP_STATUS_DONE,
+      userInput: { userResponse: 'look', media: [{ mimeType: 'image/png', inlineData: Buffer.from(data) }] } });
+    return toInjectItems(fromAgyRows([{ idx: 0, step_type: step.type, status: step.status, step_payload: toBinary(stepSchema, step) }]));
+  };
+  const [message] = items('first');
+  assert.deepEqual(message.content, [{ type: 'input_text', text: 'look' },
+    { type: 'input_image', image_url: 'data:image/png;base64,' + Buffer.from('first').toString('base64') }]);
+  assert.notEqual(syncKey(message), syncKey(items('second')[0]));
 });
 
 for (const mode of ['partial', 'absent', 'task_started', 'turn_aborted']) {

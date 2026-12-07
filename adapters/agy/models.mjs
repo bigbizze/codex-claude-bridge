@@ -31,7 +31,7 @@ export function withGeminiModels(catalog, families) {
   const entries = families.map(({ model, ids }) => {
     const efforts = order.filter(value => ids[value]);
     return { ...base, slug: model, display_name: model, description: 'Runs in Antigravity CLI',
-      visibility: 'list', input_modalities: ['text'], default_reasoning_level: efforts[0],
+      visibility: 'list', input_modalities: ['text', 'image'], default_reasoning_level: efforts[0],
       supported_reasoning_levels: efforts.map(effort => ({ effort, description: effort })) };
   });
   return sortCatalog([...catalog.models, ...entries]);

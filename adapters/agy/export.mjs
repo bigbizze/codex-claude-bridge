@@ -3,6 +3,7 @@ import { stepSchema, stepTypes, statuses } from './descriptors.mjs';
 import { unknownOutcome } from './import.mjs';
 
 const text = value => [{ kind: 'text', text: value }];
+const image = media => ({ kind: 'image', url: 'data:' + media.mimeType + ';base64,' + Buffer.from(media.inlineData).toString('base64') });
 
 export function fromAgyRows(rows) {
   const entries = [];
@@ -16,7 +17,7 @@ export function fromAgyRows(rows) {
     const add = entry => entries.push({ id: 'agy:' + row.idx + ':' + part++, origin: [index], stepIndex: row.idx, status: step.status, ...entry });
     const artifact = () => add({ kind: 'artifact', provider: 'google', artifactType: step.type, status: step.status });
     if (step.type === stepTypes.CORTEX_STEP_TYPE_USER_INPUT && step.userInput) {
-      add({ kind: 'message', role: 'user', content: text(step.userInput.userResponse) });
+      add({ kind: 'message', role: 'user', content: [...text(step.userInput.userResponse), ...step.userInput.media.map(image)] });
     } else if (step.type === stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE && step.plannerResponse) {
       const { thinking, response, toolCalls } = step.plannerResponse;
       if (thinking) add({ kind: 'reasoning', summaries: [{ type: 'summary_text', text: thinking }],

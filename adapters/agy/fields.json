@@ -44,7 +44,15 @@
       "file": "third_party/jetski/cortex_pb/cortex.proto",
       "fields": {
         "items": [3, 11, 3, ".exa.codeium_common_pb.TextOrScopeItem"],
-        "user_response": [2, 9, 1, ""]
+        "user_response": [2, 9, 1, ""],
+        "media": [9, 11, 3, ".exa.codeium_common_pb.Media"]
+      }
+    },
+    ".exa.codeium_common_pb.Media": {
+      "file": "third_party/jetski/codeium_common_pb/codeium_common.proto",
+      "fields": {
+        "mime_type": [1, 9, 1, ""],
+        "inline_data": [2, 12, 1, ""]
       }
     },
     ".exa.cortex_pb.CortexStepPlannerResponse": {
