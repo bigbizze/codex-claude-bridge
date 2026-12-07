@@ -91,8 +91,9 @@ for (const unsubscribe of [false, true]) test(
   const naming = Promise.withResolvers();
   const started = Promise.withResolvers();
   const events = [];
+  let turnId;
   const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'neon-low' } }] }, dir,
-    send: message => events.push(message.method),
+    send: message => { events.push(message.method); if (message.method === 'turn/started') turnId = message.params.turn.id; },
     call: async method => {
       if (method === 'thread/unsubscribe') return {};
       assert.equal(method, 'thread/name/set');
@@ -107,6 +108,11 @@ for (const unsubscribe of [false, true]) test(
   await assert.rejects(router.handle({ id: 5, method: 'turn/start',
     params: { threadId: id, model, input: [{ type: 'text', text: 'busy' }] } }), /already active/);
   assert.equal(events.length, count);
+  // The TUI queues input only for activeTurnNotSteerable. A steer for another turn must fail without it.
+  await assert.rejects(router.handle({ id: 6, method: 'turn/steer', params: { threadId: id, expectedTurnId: 'ended' } }),
+    error => error.code === -32600 && error.data === undefined);
+  await assert.rejects(router.handle({ id: 7, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId } }),
+    error => error.code === -32600 && error.data.codexErrorInfo.activeTurnNotSteerable.turnKind === 'review');
   for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert']) {
     await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn/);
   }
