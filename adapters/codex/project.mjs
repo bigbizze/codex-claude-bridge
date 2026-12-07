@@ -34,6 +34,7 @@ export function toInjectItems(history) {
 export function syncKey(item) {
   let fields;
   const parts = content => content.map(part => {
+    if (part.type === 'input_image' && typeof part.image_url === 'string') return [part.type, part.image_url];
     if (!['input_text', 'output_text'].includes(part.type) || typeof part.text !== 'string') throw new Error('Unexpected injected content');
     return [part.type, part.text];
   });

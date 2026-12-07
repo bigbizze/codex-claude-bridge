@@ -63,7 +63,7 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, by
   try {
     const { result } = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
     if (result?.protocolVersion !== 1 || !result.agentCapabilities?.loadSession) throw new Error('Incompatible Antigravity ACP session/load capability');
-    return await operation(call);
+    return await operation(call, result.agentCapabilities);
   } finally {
     agent.stdin.end();
     agent.kill();

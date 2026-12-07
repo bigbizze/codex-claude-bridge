@@ -174,7 +174,7 @@ async function main() {
     const gemini = process.env.CODEX_BRIDGE_GEMINI === '0' ? undefined : await discoverGemini().catch(error => {
       console.error('Gemini unavailable: ' + error.message);
     });
-    if (gemini?.families?.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
+    if (gemini?.families?.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families, gemini.images)), { mode: 0o600 });
     const nativePath = join(runtimeDir, 'native.sock');
     const defaults = fullAccessDefault ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="danger-full-access"'] : [];
     const native = child(stock, ['--no-daemon', ...config, '-m', model, ...defaults, 'app-server', '--listen', 'unix://' + nativePath],
@@ -199,7 +199,7 @@ async function main() {
   let args = [...config, '-c', `model=${JSON.stringify(model)}`, ...userArgs];
   const gemini = overrides && await discoverGemini().catch(error => { if (process.env.CODEX_PI_DEBUG) console.error(error.message); });
   if (gemini?.families?.length) {
-    writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families)), { mode: 0o600 });
+    writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families, gemini.images)), { mode: 0o600 });
     const { listenShim } = await import('./session/shim.mjs');
     const socket = join(runtimeDir, 'rpc.sock');
     closeShim = await listenShim(socket, ['--no-daemon', ...config, ...overrides.backend, 'app-server', '--stdio'],

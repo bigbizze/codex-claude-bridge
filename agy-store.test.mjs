@@ -60,7 +60,13 @@ test('Gemini import retains same-provider refusals and the ordinary text of mixe
   const input = history([foreign, mixed, own]);
   assert.deepEqual(planImport(input).steps.map(step => step.plannerResponse.response), ['visible','declined']);
   assert.equal(mixed.content.length, 2);
-  assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'image' }, refusal] }])), /requires text/);
+  const screenshot = message('user', 'look ');
+  screenshot.content.push({ kind: 'image', url: 'data:image/png;base64,AA==' });
+  const { userInput } = planImport(history([screenshot])).steps[0];
+  assert.equal(userInput.userResponse, 'look ');
+  assert.deepEqual(userInput.media.map(media => [media.mimeType, media.inlineData.toString('base64')]), [['image/png', 'AA==']]);
+  assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'image', url: 'data:image/png;base64,AA==' }, refusal] }])), /requires text/);
+  assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'opaque' }, refusal] }])), /requires text/);
 });
 
 test('installed agy replays imported fixtures and rejects a changed cached template',
@@ -77,7 +83,7 @@ test('interrupt stops a pending ACP setup request', { timeout: 4000 }, async t =
   const source = `#!/usr/bin/env node
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
       const {method, id} = JSON.parse(line);
-      if (method === 'initialize') console.log(JSON.stringify({id, result:{protocolVersion:1, agentCapabilities:{loadSession:true}}}));
+      if (method === 'initialize') console.log(JSON.stringify({id, result:{protocolVersion:1, agentCapabilities:{loadSession:true, promptCapabilities:{image:true}}}}));
     });
   `;
   writeFileSync(binary, source, { mode: 0o700 });

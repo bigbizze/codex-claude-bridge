@@ -393,11 +393,22 @@ shim refuses turns for that thread with a clear error.
 Projection rules for the sync (`adapters/codex`, core). `history.mjs` keeps its
 current behavior: `toOpenAI` rejects foreign `artifact` entries on purpose, and
 it shows foreign reasoning summaries as historical text. So the Codex adapter
-filters before it projects:
+filters before it projects.
+
+Gemini turns take text, skills and images. The shim saves an inline image from
+`turn/start` as a private file named by its content hash under the state
+directory, and the user item refers to it as a `localImage`. The display record
+and its checkpoints then hold only a path, so a checkpoint on each streamed
+chunk stays small. The ACP prompt sends the image bytes to `agy`, which stores
+them in its conversation. Export reads the bytes back from `agy`, so the other
+models see the image after sync. The image type comes from the file's magic
+bytes. A wrong extension cannot give a type that another provider refuses.
+
+The filter:
 
 | Canonical entry from `agy` | In the injected items |
 | --- | --- |
-| user `message` | yes |
+| user `message` | yes, with its text and inline images. An image that `agy` stores by reference and media that is not an image are left out. If nothing is left, a short text note says how many attachments other models cannot see, so the message is never empty. |
 | assistant `message` | yes, unless it is a refusal (3.10) |
 | `tool_call` with its `tool_result` | yes, as `function_call` and `function_call_output`. They are history. Codex never runs them. |
 | `tool_call` with no result (interrupted, cancelled, error) | yes, with a result text that says the outcome is unknown. A call is never left without a result, and a step that did not finish is never shown as success. |

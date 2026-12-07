@@ -96,7 +96,10 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     segment = await openSegment(ctx, backend, lastTurn, ask, signal);
     if (segment.startedEmpty) warnings.push('Started with no earlier history.');
     signal.throwIfAborted();
-    await acpCheck(backend.facts, homedir(), ctx.cwd, async call => {
+    await acpCheck(backend.facts, homedir(), ctx.cwd, async (call, capabilities) => {
+      if (prompt.some(block => block.type === 'image') && !capabilities.promptCapabilities?.image) {
+        throw new Error('This Antigravity version does not accept images');
+      }
       const cwd = ctx.cwd;
       if (segment.agyConversationId) {
         await assertResumable(segment.agyConversationId, { ...backend.facts, signal });

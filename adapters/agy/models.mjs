@@ -26,12 +26,12 @@ export function selectModel(families, model, requested) {
   const effort = allowed.findLast(value => order.indexOf(value) <= index) ?? allowed[0];
   return { model, effort, acpModel: family.ids[effort] };
 }
-export function withGeminiModels(catalog, families) {
+export function withGeminiModels(catalog, families, images) {
   const base = catalog.models.find(entry => entry.slug.startsWith('anthropic/'));
   const entries = families.map(({ model, ids }) => {
     const efforts = order.filter(value => ids[value]);
     return { ...base, slug: model, display_name: model, description: 'Runs in Antigravity CLI',
-      visibility: 'list', input_modalities: ['text'], default_reasoning_level: efforts[0],
+      visibility: 'list', input_modalities: images ? ['text', 'image'] : ['text'], default_reasoning_level: efforts[0],
       supported_reasoning_levels: efforts.map(effort => ({ effort, description: effort })) };
   });
   return sortCatalog([...catalog.models, ...entries]);
@@ -40,9 +40,10 @@ export async function discoverGemini() {
   const facts = await verifyInstallation();
   const home = mkdtempSync(join(tmpdir(), 'bridge-agy-models-'));
   try {
-    return await acpCheck(facts, home, home, async call => {
+    return await acpCheck(facts, home, home, async (call, capabilities) => {
       const { result } = await call('session/new', { cwd: home, mcpServers: [] });
-      return { facts, families: modelFamilies(result.models.availableModels) };
+      // List image input only when this agy accepts image prompts.
+      return { facts, images: Boolean(capabilities.promptCapabilities?.image), families: modelFamilies(result.models.availableModels) };
     }, true);
   } finally { rmSync(home, { recursive: true, force: true }); }
 }

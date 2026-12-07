@@ -90,7 +90,9 @@ With import off you can start a fresh Gemini conversation. When earlier
 history cannot be imported, choose whether to start Gemini with no earlier
 history or cancel. The bridge keeps the original thread. Completed Gemini
 turns are saved in agy and added to Codex history so OpenAI and Claude can
-use them. Resume through the bridge to see the merged timeline. A new
+use them. Images go both ways: Gemini receives pasted or local images and
+images from earlier turns, and images sent to Gemini reach OpenAI and Claude
+history. Resume through the bridge to see the merged timeline. A new
 Gemini-first thread is named after its first prompt so Codex can save it before a turn.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
