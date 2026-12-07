@@ -218,11 +218,13 @@ export function routeCodex(socket, options, transport) {
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
             paths.set(openedId, base.thread.path);
-            const result = gemini ? gemini.opened(method, params, base) : base;
-            // Add the fork's Gemini turns to the reply, as thread/resume does.
-            const merged = await timelineRequest(ledgerDir, 'thread/read', { threadId: openedId, includeTurns: !params.excludeTurns }, call);
-            if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            // Add the fork's Gemini turns to the reply, as thread/resume does. Read them before
+            // gemini.opened takes the thread, so a failed read leaves no lock or subscription.
+            const merged = await timelineRequest(ledgerDir, 'thread/read', { threadId: openedId, includeTurns: !params.excludeTurns },
+              (name, args) => name === 'thread/read' ? { thread: base.thread } : call(name, args));
             if (socket.readyState !== socket.OPEN) return;
+            const result = gemini ? gemini.opened(method, params, base) : base;
+            if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
             send({ id, result }); return;
           }
           if (options.shared?.writers.has(params.threadId)) {
