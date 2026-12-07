@@ -10,6 +10,7 @@ async function imageBlock(part, cwd) {
     if (!image) throw new Error('Gemini accepts only base64 image data URLs or local images');
     return { type: 'image', mimeType: image.mimeType, data: image.data };
   }
+  if (typeof part.path !== 'string' || !part.path) throw new Error('Gemini local images need a file path');
   const file = resolve(cwd, part.path);
   const mimeType = imageTypes[extname(file).toLowerCase()];
   if (!mimeType) throw new Error('Unsupported image file type: ' + part.path);

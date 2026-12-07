@@ -65,6 +65,7 @@ test('Gemini import retains same-provider refusals and the ordinary text of mixe
   const { userInput } = planImport(history([screenshot])).steps[0];
   assert.equal(userInput.userResponse, 'look ');
   assert.deepEqual(userInput.media.map(media => [media.mimeType, media.inlineData.toString('base64')]), [['image/png', 'AA==']]);
+  assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'image', url: 'data:image/png;base64,AA==' }, refusal] }])), /requires text/);
   assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'opaque' }, refusal] }])), /requires text/);
 });
 

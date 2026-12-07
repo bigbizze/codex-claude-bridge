@@ -54,7 +54,7 @@ export function planImport(history) {
         ((!parts.length && parts.length !== entry.content.length) || (entry.refusal && parts.length === entry.content.length))) continue;
       const user = entry.role === 'user';
       const images = user ? parts.filter(part => part.kind === 'image') : [];
-      const text = textOf(parts.filter(part => !images.includes(part)));
+      const text = textOf(parts.filter(part => !user || part.kind !== 'image'));
       if (!text && !images.length) throw new Error('Cannot replay an empty message');
       steps.push(user ? { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done,
         userInput: { userResponse: text, items: text ? [{ text }] : [], media: images.map(mediaOf) } }
