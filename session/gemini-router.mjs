@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { beginTurn, endTurn } from '../adapters/agy/events.mjs';
 import { selectModel } from '../adapters/agy/models.mjs';
+import { storeInlineImages } from '../image-data.mjs';
 import { prepareSyncThread, readState, threadName, updateThreadState } from './sync.mjs';
 import { runGeminiTurn } from './gemini-turn.mjs';
 import { askQuestion, answerQuestion } from './questions.mjs';
@@ -47,7 +48,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const threadId = params.threadId;
     if (running.has(threadId)) throw new Error('A Gemini turn is already active');
     const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
-    const turn = beginTurn(randomUUID(), params.input, randomUUID(), Date.now());
+    const turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now());
     let writer;
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;

@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acpPrompt } from './adapters/agy/prompt.mjs';
+import { storeInlineImages } from './image-data.mjs';
 
 const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 
@@ -23,4 +24,15 @@ test('Gemini image prompts take the type from the image bytes and refuse bad inp
     [{ type: 'image', url: 'https://example.com/a.png' }, /base64 image data URLs/],
     [{ type: 'image', url: 'data:image/png;base64,iVBO\u2003Rw0KGgo=' }, /base64 image data URLs/],
   ]) await assert.rejects(acpPrompt([part], dir), error);
+});
+
+test('inline images are saved once by content and the turn keeps only their path', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-images-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const url = 'data:image/png;base64,' + png.toString('base64');
+  const [first, text, second] = storeInlineImages(dir, [{ type: 'image', url }, { type: 'text', text: 'hi' }, { type: 'image', url }]);
+  assert.equal(first.type, 'localImage');
+  assert.deepEqual(second, first);
+  assert.deepEqual(text, { type: 'text', text: 'hi' });
+  assert.deepEqual(await acpPrompt([first], dir), [{ type: 'image', mimeType: 'image/png', data: png.toString('base64') }]);
 });

@@ -65,7 +65,7 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
 }
 
 export async function runGeminiTurn(ctx, backend, selection, initial, signal, emit, ask) {
-  let turn = initial, segment, lastTurn, error, stopReason, prompted = false, checkpointAt = 0;
+  let turn = initial, segment, lastTurn, error, stopReason, prompted = false;
   const warnings = [];
   function record(visible) {
     return { agyConversationId: segment.agyConversationId, importedStepCount: segment.importedStepCount,
@@ -73,14 +73,12 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       turnId: visible.id, turn: visible, warnings, stopReason, refused: ['refusal','content_filter','refused'].includes(stopReason) };
   }
   function checkpoint() {
-    checkpointAt = Date.now();
     const interrupted = endTurn(turn, 'interrupted', undefined, Date.now()).turn;
     updateThreadState(ctx.dir, ctx.threadId, { terminal: record(displayRecord(interrupted, selection.model).turn) });
   }
   function apply(result) {
     turn = result.turn;
-    // Each checkpoint rewrites the whole state file, which can hold image data. Save at most once a second.
-    if (prompted && turn.status === 'inProgress' && result.events.length && Date.now() - checkpointAt >= 1000) checkpoint();
+    if (prompted && turn.status === 'inProgress' && result.events.length) checkpoint();
     for (const event of result.events) emit(event.method, event.params);
   }
   try {
