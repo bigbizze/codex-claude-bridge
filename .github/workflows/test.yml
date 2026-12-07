@@ -17,4 +17,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Diagnose macOS hang (temporary)
+        if: runner.os == 'macOS'
+        run: |
+          node --test --test-reporter=tap --test-timeout=30000 shared-service.integration.test.mjs &
+          runner=$!
+          for i in $(seq 1 90); do kill -0 $runner 2>/dev/null || break; sleep 1; done
+          ps -axo pid,ppid,etime,command | grep -v grep | grep node || true
+          for pid in $(pgrep node); do sample $pid 3 -mayDie 2>/dev/null | grep -v '^ *$' | head -120; done
+          kill $runner 2>/dev/null || true
       - run: npm test -- --test-timeout=60000
