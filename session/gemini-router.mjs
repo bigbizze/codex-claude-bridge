@@ -96,7 +96,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       try {
         own(threadId);
         const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
-          approvalPolicy, bypass: Boolean(shared && approvalPolicy === 'never'), url, token };
+          approvalPolicy, bypass: approvalPolicy === 'never' && sandbox?.type === 'dangerFullAccess', url, token };
         finished = await runGeminiTurn(ctx, backend, choice, turn, controller.signal, emit,
           (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args));
       } catch (error) { finished = endTurn(turn, 'failed', error, Date.now()).turn; }

@@ -646,9 +646,10 @@ its file. The file edit completed without an approval prompt.
 - **Codex sandbox and approval settings do not apply to `agy`.** `agy` uses its
   own permission rules. The earlier spike saw a file read in the workspace with
   no permission request. The shim shows a notice when a thread first changes to
-  Gemini. With an approval policy that the shim cannot honor on `agy` (for
-  example `never` in `codex exec`), it answers each `agy` permission request
-  with a denial.
+  Gemini. With approval policy `never` and full filesystem access (`--yolo`),
+  the shim starts `agy` with `--dangerously-skip-permissions`, on the direct
+  path and in the shared service. With `never` and any other sandbox, it
+  answers each `agy` permission request with a denial.
 - Each `agy` session is bound to its bridge thread and to the working directory
   of that thread. A change of working directory starts a new segment.
 
