@@ -97,9 +97,10 @@ Gemini-first thread is named after its first prompt so Codex can save it before 
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool
-activity and permission requests. With `--yolo` or an approval policy of
-`never`, the bridge denies Gemini tool requests that require approval and shows
-a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
+activity and permission requests. With `--yolo` (approval policy `never` and full
+filesystem access), Antigravity runs with `--dangerously-skip-permissions` and
+asks no permission questions. With `never` and a restricted sandbox, the bridge
+denies Gemini tool requests that require approval and shows a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
 directory. The launcher removes that directory on exit. Press Esc to interrupt. Finish the active
 turn before changing providers. Fork, `/side` and revert keep the Gemini turns
 before the cut point. A fork continues the Gemini conversation in its own copy.
