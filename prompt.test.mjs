@@ -62,4 +62,8 @@ test('Codex skills reach agy in Gemini format and skip names that agy already ha
   assert.equal(readFileSync(join(result.dir, '.agents', 'skills', 'pr-review-no-file', 'SKILL.md'), 'utf8'),
     '---\nname: pr-review-no-file\ndescription: Use /relay and /pr-review-no-file, keep $HOME.\n---\nRun /relay.\n');
   assert.equal(mapMentions('try $pr:review:no-file: now', result.names), 'try /pr-review-no-file: now');
+  const item = skill => ({ type: 'skill', name: skill.name, path: skill.path });
+  assert.deepEqual(await acpPrompt([{ type: 'text', text: 'go' }, item(catalog[0]), item(catalog[2])], cwd, result.names),
+    [{ type: 'text', text: 'go' }, { type: 'text', text: '/pr-review-no-file' }]);
+  await assert.rejects(acpPrompt([item(catalog[3])], cwd, result.names), /cannot use this Codex skill: plugin-skill/);
 });

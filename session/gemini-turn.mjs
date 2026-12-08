@@ -94,7 +94,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       warnings.push(message);
       emit('warning', { message });
     }
-    const prompt = await acpPrompt(turn.items[0].content, ctx.cwd, catalog, skills.names);
+    const prompt = await acpPrompt(turn.items[0].content, ctx.cwd, skills.names);
     const page = await ctx.call('thread/turns/list', { threadId: ctx.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
     lastTurn = page.data[0];
     if (lastTurn?.status === 'inProgress') throw new Error('Wait for the Codex turn to finish.');

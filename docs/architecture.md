@@ -445,8 +445,11 @@ uses the `agy` name, where each `:` becomes `-`. Its front matter keeps only
 skill whose `agy` name `agy` already finds by itself, in the workspace
 `.agents/skills` folders, `~/.gemini/config/skills` or its built-in skills, is
 not copied, and a mention of it goes to that existing skill. A skill item in
-the prompt becomes the `/name` text for copied and existing skills. System and
-plugin skills are not copied and still go to `agy` as `<skill>` text. A folder
+the prompt becomes the `/name` text for copied and existing skills. Codex system
+and plugin skills use Codex tools that `agy` does not have, so they are not
+copied and a skill item for one is left out of the prompt. `agy` has its own
+built-in skills for the same kind of work. A prompt with only such a skill is
+refused with an error. A folder
 that no turn used for seven days is removed.
 
 The filter:

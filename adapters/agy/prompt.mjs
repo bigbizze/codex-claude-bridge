@@ -26,8 +26,8 @@ async function imageBlock(part, cwd) {
 }
 
 // Keep Codex's structured user item for replay. In the ACP request, a mention of a skill that agy loads becomes
-// its /name. Other skills, such as Codex system and plugin skills, are expanded into the prompt.
-export async function acpPrompt(input, cwd, skills, names = new Map()) {
+// its /name. Codex system and plugin skills need Codex tools, so they are left out. agy has its own built-in skills.
+export async function acpPrompt(input, cwd, names = new Map()) {
   if (!input.length) throw new Error('Gemini needs a prompt');
   const unsupported = input.find(part => !['text', 'skill', 'image', 'localImage'].includes(part.type));
   if (unsupported) throw new Error('Gemini does not support this input type: ' + unsupported.type);
@@ -42,16 +42,10 @@ export async function acpPrompt(input, cwd, skills, names = new Map()) {
       prompt.push(await imageBlock(part, cwd));
       continue;
     }
-    const skill = skills.find(s => s.enabled && s.name === part.name && s.path === part.path);
-    if (!skill) throw new Error('Codex skill is unavailable in this workspace: ' + part.name);
-    if (names.has(skill.name)) {
-      const mention = '/' + names.get(skill.name);
-      if (!prompt.some(block => block.type === 'text' && block.text.includes(mention))) prompt.push({ type: 'text', text: mention });
-      continue;
-    }
-    const instructions = await readFile(skill.path, 'utf8');
-    prompt.push({ type: 'text', text: '\n<skill>\n<name>' + skill.name + '</name>\n<path>' +
-      skill.path + '</path>\n' + instructions + '\n</skill>\n' });
+    if (!names.has(part.name)) continue;
+    const mention = '/' + names.get(part.name);
+    if (!prompt.some(block => block.type === 'text' && block.text.includes(mention))) prompt.push({ type: 'text', text: mention });
   }
+  if (!prompt.length) throw new Error('Gemini cannot use this Codex skill: ' + input.map(part => part.name).join(', '));
   return prompt;
 }
