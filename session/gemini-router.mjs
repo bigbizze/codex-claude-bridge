@@ -108,6 +108,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
 
   function opened(method, params, base) {
     if (helper(params) || helper(base.thread)) {
+      if (method === 'thread/resume') openedGemini = false;
       helpers.set(base.thread.id, base.model);
       return base;
     }

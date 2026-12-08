@@ -158,10 +158,18 @@ test('the default config read matches the provider of the last opened thread', a
     return handled ? replies.at(-1).result.config.model_provider : 'forwarded';
   };
   try {
+    const geminiThread = randomUUID();
     assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-    router.opened('thread/start', { model }, { thread: { id: randomUUID() }, model: 'openai/test' });
+    router.opened('thread/start', { model }, { thread: { id: geminiThread }, model: 'openai/test' });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
     assert.equal(await read({ includeLayers: false, cwd: '/project' }), 'forwarded');
+    router.opened('thread/start', { ephemeral: true, threadSource: 'feature:thread_title' },
+      { thread: { id: randomUUID(), ephemeral: true }, model: 'openai/test' });
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
+    router.opened('thread/resume', {}, { thread: { id: randomUUID(), threadSource: 'subagent' }, model: 'openai/test' });
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
+    router.opened('thread/resume', {}, { thread: { id: geminiThread }, model: 'openai/test' });
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
     router.opened('thread/start', { model: 'openai/test' }, { thread: { id: randomUUID() }, model: 'openai/test' });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
   } finally { await router.close(); }
