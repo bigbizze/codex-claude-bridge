@@ -78,4 +78,18 @@ test('Codex skills reach agy in Gemini format and skip names that agy already ha
   assert.notEqual(copied.dir, result.dir);
   assert.deepEqual(readdirSync(join(copied.dir, '.agents', 'skills', 'pr-review-no-file')).sort(), ['SKILL.md', 'run.sh']);
   assert.ok(statSync(join(copied.dir, '.agents', 'skills', 'pr-review-no-file', 'run.sh')).mode & 0o100);
+  // A link to a sibling folder and a link cycle: both folders are copied once each and the cycle is left out.
+  mkdirSync(join(root, 'codex', 'pr-review', 'shared'));
+  writeFileSync(join(root, 'codex', 'pr-review', 'shared', 'lib.sh'), 'echo');
+  symlinkSync('shared', join(root, 'codex', 'pr-review', 'alias'));
+  symlinkSync('..', join(root, 'codex', 'pr-review', 'shared', 'up'));
+  const linked = geminiSkills(catalog, cwd, { home, stateDir: join(root, 'state') });
+  const skillDir = join(linked.dir, '.agents', 'skills', 'pr-review-no-file');
+  assert.deepEqual(readdirSync(skillDir).sort(), ['SKILL.md', 'alias', 'run.sh', 'shared']);
+  assert.deepEqual(readdirSync(join(skillDir, 'shared')), ['lib.sh']);
+  // A path that starts with a skill name is not a mention, and a mention after the skill item is not repeated.
+  assert.deepEqual(await acpPrompt([{ type: 'text', text: 'read /relay/config.json' }, { type: 'skill', name: 'relay' }], cwd, linked.names),
+    [{ type: 'text', text: 'read /relay/config.json' }, { type: 'text', text: '/relay' }]);
+  assert.deepEqual(await acpPrompt([{ type: 'skill', name: 'relay' }, { type: 'text', text: 'run $relay' }], cwd, linked.names),
+    [{ type: 'text', text: 'run /relay' }]);
 });

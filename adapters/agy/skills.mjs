@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -54,16 +54,21 @@ export function geminiSkillFile(text, name, names) {
 }
 
 // A broken link, a link cycle or a special file in one skill must not stop every Gemini turn, so they are left out.
-function files(dir, seen = new Set([realpathSync(dir)])) {
+// ancestors holds the real paths of the folders above, so only a link back up is a cycle.
+function files(dir, ancestors = [realpathSync(dir)]) {
   return readdirSync(dir).sort().flatMap(entry => {
     const path = join(dir, entry);
-    let stat;
-    try { stat = statSync(path); }
-    catch (error) { if (['ENOENT', 'ELOOP'].includes(error.code)) return []; throw error; }
+    let stat, real;
+    try {
+      stat = statSync(path);
+      real = realpathSync(path);
+    } catch (error) {
+      if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(error.code)) return [];
+      throw error;
+    }
     if (stat.isFile()) return [{ path, mode: stat.mode & 0o111 ? 0o700 : 0o600 }];
-    if (!stat.isDirectory() || seen.has(realpathSync(path))) return [];
-    seen.add(realpathSync(path));
-    return files(path, seen);
+    if (!stat.isDirectory() || ancestors.includes(real)) return [];
+    return files(path, [...ancestors, real]);
   });
 }
 
@@ -76,18 +81,20 @@ export function geminiSkills(catalog, cwd, { home = homedir(), stateDir }) {
   for (const skill of catalog) {
     if (!skill.enabled || skill.pluginId || !['user', 'repo'].includes(skill.scope)) continue;
     const name = agyName(skill.name);
-    if (!/^[A-Za-z0-9_.-]+$/.test(name) || name === '.' || name === '..') {
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) {
       warnings.push(`Codex skill ${skill.name} is not available to Gemini. Its name is not a valid folder name.`);
       continue;
     }
     if (existing.has(name)) { names.set(skill.name, existing.get(name)); continue; }
-    if (copies.some(copy => copy.name === name)) {
+    // macOS file systems usually ignore case, so names that differ only in case would share a folder.
+    if (copies.some(copy => copy.name.toLowerCase() === name.toLowerCase())) {
       warnings.push(`Codex skill ${skill.name} is not available to Gemini. Another skill has the Gemini name ${name}.`);
       continue;
     }
     names.set(skill.name, name);
     copies.push({ name, dir: realpathSync(dirname(skill.path)) });
   }
+  copies.sort((a, b) => a.name < b.name ? -1 : 1);
   const contents = copies.flatMap(({ name, dir }) => files(dir).map(({ path: file, mode }) => {
     const bytes = readFileSync(file);
     const skillFile = relative(dir, file) === 'SKILL.md';
@@ -122,7 +129,12 @@ export function geminiSkills(catalog, cwd, { home = homedir(), stateDir }) {
   for (const entry of readdirSync(root)) {
     const path = join(root, entry);
     const modified = path === dir ? undefined : statSync(path, { throwIfNoEntry: false })?.mtimeMs;
-    if (now - modified > pruneAge) rmSync(path, { recursive: true, force: true });
+    if (!(now - modified > pruneAge)) continue;
+    // Rename first, so a turn that marks this folder at the same time gets ENOENT and writes it again.
+    const trash = join(root, '.removed-' + randomUUID());
+    try { renameSync(path, trash); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    rmSync(trash, { recursive: true, force: true });
   }
   return { dir, names, warnings };
 }

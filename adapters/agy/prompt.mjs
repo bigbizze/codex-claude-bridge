@@ -33,6 +33,7 @@ export async function acpPrompt(input, cwd, names = new Map()) {
   if (unsupported) throw new Error('Gemini does not support this input type: ' + unsupported.type);
 
   const prompt = [];
+  const texts = input.filter(part => part.type === 'text').map(part => mapMentions(part.text, names));
   for (const part of input) {
     if (part.type === 'text') {
       prompt.push({ type: 'text', text: mapMentions(part.text, names) });
@@ -44,8 +45,10 @@ export async function acpPrompt(input, cwd, names = new Map()) {
     }
     if (!names.has(part.name)) continue;
     const name = names.get(part.name);
-    const mentioned = new RegExp('(?<![^\\s([{"\'`])/' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_-])');
-    if (!prompt.some(block => block.type === 'text' && mentioned.test(block.text))) prompt.push({ type: 'text', text: '/' + name });
+    // A path such as /relay/config.json is not a mention of /relay.
+    const mentioned = new RegExp('(?<![^\\s([{"\'`])/' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9_-])');
+    const added = prompt.some(block => block.type === 'text' && block.text === '/' + name);
+    if (!added && !texts.some(text => mentioned.test(text))) prompt.push({ type: 'text', text: '/' + name });
   }
   if (!prompt.length) throw new Error('Gemini cannot use this Codex skill: ' + input.map(part => part.name).join(', '));
   return prompt;
