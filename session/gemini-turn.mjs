@@ -86,7 +86,6 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
   }
   try {
     await recoverTerminal(ctx);
-    await prepareSyncThread(ctx, threadName(turn.items[0].content.map(part => part.text).join(' ')));
     const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd] })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
     // ctx.dir is the threads folder in the bridge state folder.
     const skills = geminiSkills(catalog, ctx.cwd, { stateDir: dirname(ctx.dir) });
@@ -95,13 +94,15 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       emit('warning', { message });
     }
     const prompt = await acpPrompt(turn.items[0].content, ctx.cwd, skills.names);
+    await prepareSyncThread(ctx, threadName(turn.items[0].content.map(part => part.text).join(' ')));
     const page = await ctx.call('thread/turns/list', { threadId: ctx.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
     lastTurn = page.data[0];
     if (lastTurn?.status === 'inProgress') throw new Error('Wait for the Codex turn to finish.');
     const state = readState(ctx.dir, ctx.threadId);
     if (!state.segments.length) {
-      warnings.push('Antigravity runs tools with its own permissions and sandbox settings.');
-      emit('warning', { message: warnings[0] });
+      const message = 'Antigravity runs tools with its own permissions and sandbox settings.';
+      warnings.push(message);
+      emit('warning', { message });
     }
     segment = await openSegment(ctx, backend, lastTurn, ask, signal);
     if (segment.startedEmpty) warnings.push('Started with no earlier history.');

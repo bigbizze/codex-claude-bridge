@@ -23,8 +23,9 @@ function skillNames(root) {
     .map(folder => skillName(join(root, folder, 'SKILL.md'), folder));
 }
 
-// The skills that agy loads by itself: workspace folders from cwd up to the repository root, the user's
-// ~/.gemini/config/skills and agy's built-in skills.
+// The skills that agy discovers by itself: workspace folders from cwd up to the repository root and the user's
+// ~/.gemini/config/skills. agy mounts only some of its built-in skills, by name, and a copied skill has a higher
+// priority than a built-in one, so built-in names are not checked.
 export function existingGeminiSkills(cwd, home = homedir()) {
   const folders = [];
   for (let dir = cwd; ; dir = dirname(dir)) {
@@ -33,13 +34,13 @@ export function existingGeminiSkills(cwd, home = homedir()) {
   }
   if (!existsSync(join(folders.at(-1), '.git'))) folders.splice(1);
   const roots = folders.flatMap(dir => ['.agents', '.agent', '_agents', '_agent'].map(dot => join(dir, dot, 'skills')));
-  roots.push(join(home, '.gemini', 'config', 'skills'), join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'));
+  roots.push(join(home, '.gemini', 'config', 'skills'));
   return roots.flatMap(skillNames);
 }
 
 // Codex refers to a skill as $name. agy uses /name. Only names in the map change, so text such as $HOME stays.
 export function mapMentions(text, names) {
-  return text.replace(/\$([A-Za-z0-9_:-]+)/g, (match, name) => {
+  return text.replace(/(?<![A-Za-z0-9_\\$])\$([A-Za-z0-9_:-]+)/g, (match, name) => {
     const trimmed = name.replace(/[:-]+$/, '');
     return names.has(trimmed) ? '/' + names.get(trimmed) + name.slice(trimmed.length) : match;
   });
@@ -48,14 +49,21 @@ export function mapMentions(text, names) {
 // agy reads only name and description. Codex keys such as argument-hint are removed.
 export function geminiSkillFile(text, name, names) {
   const { block, body } = frontMatter(text);
-  const description = /^description:.*(?:\r?\n[ \t]+.*)*/m.exec(block)?.[0];
+  const description = /^description:[^\r\n]*(?:(?:\r?\n[ \t]*)*\r?\n[ \t]+[^\r\n]*)*/m.exec(block)?.[0];
   return mapMentions('---\nname: ' + name + '\n' + (description ? description + '\n' : '') + '---\n' + body, names);
 }
 
-function files(dir) {
+// A broken link, a link cycle or a special file in one skill must not stop every Gemini turn, so they are left out.
+function files(dir, seen = new Set([realpathSync(dir)])) {
   return readdirSync(dir).sort().flatMap(entry => {
     const path = join(dir, entry);
-    return statSync(path).isDirectory() ? files(path) : [path];
+    let stat;
+    try { stat = statSync(path); }
+    catch (error) { if (['ENOENT', 'ELOOP'].includes(error.code)) return []; throw error; }
+    if (stat.isFile()) return [{ path, mode: stat.mode & 0o111 ? 0o700 : 0o600 }];
+    if (!stat.isDirectory() || seen.has(realpathSync(path))) return [];
+    seen.add(realpathSync(path));
+    return files(path, seen);
   });
 }
 
@@ -68,6 +76,10 @@ export function geminiSkills(catalog, cwd, { home = homedir(), stateDir }) {
   for (const skill of catalog) {
     if (!skill.enabled || skill.pluginId || !['user', 'repo'].includes(skill.scope)) continue;
     const name = agyName(skill.name);
+    if (!/^[A-Za-z0-9_.-]+$/.test(name) || name === '.' || name === '..') {
+      warnings.push(`Codex skill ${skill.name} is not available to Gemini. Its name is not a valid folder name.`);
+      continue;
+    }
     if (existing.has(name)) { names.set(skill.name, existing.get(name)); continue; }
     if (copies.some(copy => copy.name === name)) {
       warnings.push(`Codex skill ${skill.name} is not available to Gemini. Another skill has the Gemini name ${name}.`);
@@ -76,35 +88,41 @@ export function geminiSkills(catalog, cwd, { home = homedir(), stateDir }) {
     names.set(skill.name, name);
     copies.push({ name, dir: realpathSync(dirname(skill.path)) });
   }
-  const contents = copies.flatMap(({ name, dir }) => files(dir).map(file => {
+  const contents = copies.flatMap(({ name, dir }) => files(dir).map(({ path: file, mode }) => {
     const bytes = readFileSync(file);
     const skillFile = relative(dir, file) === 'SKILL.md';
-    return { path: join(name, relative(dir, file)), bytes: skillFile ? Buffer.from(geminiSkillFile(bytes.toString('utf8'), name, names)) : bytes };
+    return { path: join(name, relative(dir, file)), mode, bytes: skillFile ? Buffer.from(geminiSkillFile(bytes.toString('utf8'), name, names)) : bytes };
   }));
   const hash = createHash('sha256');
-  for (const { path, bytes } of contents) hash.update(path).update('\0').update(String(bytes.length)).update('\0').update(bytes);
+  for (const { path, mode, bytes } of contents) {
+    hash.update(path).update('\0').update(String(mode)).update('\0').update(String(bytes.length)).update('\0').update(bytes);
+  }
   const root = join(stateDir, 'agy-skills');
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const dir = join(root, hash.digest('hex').slice(0, 32));
-  if (!existsSync(dir)) {
+  // Another turn can remove an old folder at any time, so a failed mark means the folder must be written again.
+  const now = new Date();
+  try { utimesSync(dir, now, now); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
     const pending = mkdtempSync(join(root, '.pending-'));
     try {
       mkdirSync(join(pending, '.agents', 'skills'), { recursive: true });
-      for (const { path, bytes } of contents) {
+      for (const { path, mode, bytes } of contents) {
         const file = join(pending, '.agents', 'skills', path);
         mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, bytes);
+        writeFileSync(file, bytes, { mode });
       }
       try { renameSync(pending, dir); }
       catch (error) { if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
     } finally { rmSync(pending, { recursive: true, force: true }); }
+    utimesSync(dir, now, now);
   }
   // Each use marks the folder as recent. A folder that no turn used for a week is removed.
-  const now = new Date();
-  utimesSync(dir, now, now);
   for (const entry of readdirSync(root)) {
     const path = join(root, entry);
-    if (path !== dir && now - statSync(path).mtimeMs > pruneAge) rmSync(path, { recursive: true, force: true });
+    const modified = path === dir ? undefined : statSync(path, { throwIfNoEntry: false })?.mtimeMs;
+    if (now - modified > pruneAge) rmSync(path, { recursive: true, force: true });
   }
   return { dir, names, warnings };
 }

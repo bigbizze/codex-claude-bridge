@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acpPrompt } from './adapters/agy/prompt.mjs';
+import { geminiSkills, mapMentions } from './adapters/agy/skills.mjs';
 import { storeInlineImages } from './image-data.mjs';
 
 const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
@@ -38,8 +40,6 @@ test('inline images are saved once by content and the turn keeps only their path
 });
 
 test('Codex skills reach agy in Gemini format and skip names that agy already has', async t => {
-  const { mkdirSync, readFileSync, readdirSync, writeFileSync } = await import('node:fs');
-  const { geminiSkills, mapMentions } = await import('./adapters/agy/skills.mjs');
   const root = await mkdtemp(join(tmpdir(), 'bridge-skills-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const skill = (dir, name, scope, extra = {}) => {
@@ -66,4 +66,16 @@ test('Codex skills reach agy in Gemini format and skip names that agy already ha
   assert.deepEqual(await acpPrompt([{ type: 'text', text: 'go' }, item(catalog[0]), item(catalog[2])], cwd, result.names),
     [{ type: 'text', text: 'go' }, { type: 'text', text: '/pr-review-no-file' }]);
   await assert.rejects(acpPrompt([item(catalog[3])], cwd, result.names), /cannot use this Codex skill: plugin-skill/);
+  // A prefix of a mentioned name is still added, and an escaped $ stays.
+  const names = new Map([['pr:review', 'pr-review'], ['pr:review:no-file', 'pr-review-no-file']]);
+  assert.deepEqual(await acpPrompt([{ type: 'text', text: 'use $pr:review:no-file, not \\$pr:review' }, { type: 'skill', name: 'pr:review' }], cwd, names),
+    [{ type: 'text', text: 'use /pr-review-no-file, not \\$pr:review' }, { type: 'text', text: '/pr-review' }]);
+  // A broken link and a script in a skill folder: the turn continues and the script stays executable.
+  writeFileSync(join(root, 'codex', 'pr-review', 'run.sh'), 'echo');
+  chmodSync(join(root, 'codex', 'pr-review', 'run.sh'), 0o755);
+  symlinkSync(join(root, 'missing'), join(root, 'codex', 'pr-review', 'broken'));
+  const copied = geminiSkills(catalog, cwd, { home, stateDir: join(root, 'state') });
+  assert.notEqual(copied.dir, result.dir);
+  assert.deepEqual(readdirSync(join(copied.dir, '.agents', 'skills', 'pr-review-no-file')).sort(), ['SKILL.md', 'run.sh']);
+  assert.ok(statSync(join(copied.dir, '.agents', 'skills', 'pr-review-no-file', 'run.sh')).mode & 0o100);
 });

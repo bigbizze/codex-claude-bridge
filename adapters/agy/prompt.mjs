@@ -43,8 +43,9 @@ export async function acpPrompt(input, cwd, names = new Map()) {
       continue;
     }
     if (!names.has(part.name)) continue;
-    const mention = '/' + names.get(part.name);
-    if (!prompt.some(block => block.type === 'text' && block.text.includes(mention))) prompt.push({ type: 'text', text: mention });
+    const name = names.get(part.name);
+    const mentioned = new RegExp('(?<![^\\s([{"\'`])/' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_-])');
+    if (!prompt.some(block => block.type === 'text' && mentioned.test(block.text))) prompt.push({ type: 'text', text: '/' + name });
   }
   if (!prompt.length) throw new Error('Gemini cannot use this Codex skill: ' + input.map(part => part.name).join(', '));
   return prompt;

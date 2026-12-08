@@ -162,5 +162,5 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   await prompt('Continue after the skill turn.');
   const history = JSON.stringify(calls.at(-1).messages.filter(message => message.role === 'user'));
   assert.ok(history.includes('Use the selected skill.'));
-  assert.ok(history.includes('Reply with exactly ' + skillWord));
+  assert.ok(history.includes('/reply-marker'));
 });
