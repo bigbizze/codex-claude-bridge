@@ -94,6 +94,10 @@ use them. Images go both ways: Gemini receives pasted or local images and
 images from earlier turns, and images sent to Gemini reach OpenAI and Claude
 history. Resume through the bridge to see the merged timeline. A new
 Gemini-first thread is named after its first prompt so Codex can save it before a turn.
+Your Codex user and repository skills are available to Gemini under their Gemini
+names, for example `$pr:review:no-file` becomes `/pr-review-no-file`. When a skill
+with the same Gemini name already exists in `~/.gemini/config/skills` or the
+workspace, Gemini uses that skill.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool

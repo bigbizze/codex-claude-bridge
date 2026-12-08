@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once, on } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
@@ -85,7 +85,9 @@ test('an unavailable backend log leaves the connection usable and records a warn
 
 for (const unsubscribe of [false, true]) test(
   unsubscribe ? 'unsubscribe cancels queued compaction' : 'compaction waits for Gemini sync before native history recovery', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-compact-'));
+  const root = await mkdtemp(join(tmpdir(), 'bridge-compact-'));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
   const id = randomUUID();
   const model = 'gemini/gemini-4-neon';
   const naming = Promise.withResolvers();
@@ -96,11 +98,12 @@ for (const unsubscribe of [false, true]) test(
     send: message => { events.push(message.method); if (message.method === 'turn/started') turnId = message.params.turn.id; },
     call: async method => {
       if (method === 'thread/unsubscribe') return {};
+      if (method === 'skills/list') return { data: [] };
       assert.equal(method, 'thread/name/set');
       started.resolve();
       return naming.promise;
     } });
-  t.after(async () => { await router.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
   router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
   await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'hello' }] } });
   await started.promise;
