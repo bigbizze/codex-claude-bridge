@@ -17,16 +17,27 @@ function skillName(file, folder) {
   return line?.[1].replace(/^(["'])(.*)\1$/, '$2') || folder;
 }
 
-// agy ignores a skill folder that is a symbolic link, so it does not count here.
-function skillNames(root) {
-  if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
-  return readdirSync(root, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && statSync(join(root, entry.name, 'SKILL.md'), { throwIfNoEntry: false })?.isFile())
-    .map(entry => skillName(join(root, entry.name, 'SKILL.md'), entry.name));
+const inside = (path, folder) => path === folder || path.startsWith(folder === sep ? sep : folder + sep);
+
+function realFile(path) {
+  try { return statSync(path).isFile() ? realpathSync(path) : undefined; }
+  catch (error) { if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(error.code)) return undefined; throw error; }
 }
 
-// The skills that agy discovers by itself: workspace folders from cwd up to the repository root and the user's
-// ~/.gemini/config/skills. agy mounts only some of its built-in skills, by name, and a copied skill has a higher
+// agy follows symbolic links in the user folders. In a workspace folder it loads a linked skill only when the
+// link target stays inside that workspace folder, so boundary is that folder.
+function skillNames(root, boundary) {
+  if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
+  return readdirSync(root).flatMap(folder => {
+    const file = join(root, folder, 'SKILL.md');
+    const real = realFile(file);
+    if (!real || (boundary && !inside(real, realpathSync(boundary)))) return [];
+    return [skillName(file, folder)];
+  });
+}
+
+// The skills that agy discovers by itself: workspace folders from cwd up to the repository root, the user's
+// ~/.agents/skills and ~/.gemini/config/skills. agy mounts only some of its built-in skills, by name, and a copied skill has a higher
 // priority than a built-in one, so built-in names are not checked.
 export function existingGeminiSkills(cwd, home = homedir()) {
   const folders = [];
@@ -35,15 +46,15 @@ export function existingGeminiSkills(cwd, home = homedir()) {
     if (existsSync(join(dir, '.git')) || dirname(dir) === dir) break;
   }
   if (!existsSync(join(folders.at(-1), '.git'))) folders.splice(1);
-  const roots = folders.flatMap(dir => ['.agents', '.agent', '_agents', '_agent'].map(dot => join(dir, dot, 'skills')));
-  roots.push(join(home, '.gemini', 'config', 'skills'));
-  return roots.flatMap(skillNames);
+  const workspace = folders.flatMap(dir => ['.agents', '.agent', '_agents', '_agent'].flatMap(dot => skillNames(join(dir, dot, 'skills'), dir)));
+  const user = [join(home, '.agents', 'skills'), join(home, '.gemini', 'config', 'skills')].flatMap(root => skillNames(root));
+  return [...workspace, ...user];
 }
 
 // Codex refers to a skill as $name. agy uses /name. Only names in the map change, so text such as $HOME stays.
 export function mapMentions(text, names) {
-  return text.replace(/(?<![A-Za-z0-9_\\$])\$([A-Za-z0-9_:-]+)/g, (match, name) => {
-    const trimmed = name.replace(/[:-]+$/, '');
+  return text.replace(/(?<![A-Za-z0-9_\\$])\$([A-Za-z0-9_.:-]+)/g, (match, name) => {
+    const trimmed = name.replace(/[.:-]+$/, '');
     return names.has(trimmed) ? '/' + names.get(trimmed) + name.slice(trimmed.length) : match;
   });
 }
@@ -69,7 +80,7 @@ function files(dir, ancestors = [realpathSync(dir)]) {
       if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(error.code)) return [];
       throw error;
     }
-    if (real !== ancestors[0] && !real.startsWith(ancestors[0] + sep)) return [];
+    if (!inside(real, ancestors[0])) return [];
     if (stat.isFile()) return [{ path, mode: stat.mode & 0o111 ? 0o700 : 0o600 }];
     if (!stat.isDirectory() || ancestors.includes(real)) return [];
     return files(path, [...ancestors, real]);
@@ -95,8 +106,14 @@ export function geminiSkills(catalog, cwd, { home = homedir(), stateDir }) {
       warnings.push(`Codex skill ${skill.name} is not available to Gemini. Another skill has the Gemini name ${name}.`);
       continue;
     }
+    // Codex can list a skill whose folder was removed since it last read the skills.
+    const file = realFile(skill.path);
+    if (!file) {
+      warnings.push(`Codex skill ${skill.name} is not available to Gemini. Its SKILL.md cannot be read.`);
+      continue;
+    }
     names.set(skill.name, name);
-    copies.push({ name, dir: realpathSync(dirname(skill.path)) });
+    copies.push({ name, dir: dirname(file) });
   }
   copies.sort((a, b) => a.name < b.name ? -1 : 1);
   const contents = copies.flatMap(({ name, dir }) => files(dir).map(({ path: file, mode }) => {

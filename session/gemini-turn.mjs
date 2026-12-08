@@ -86,7 +86,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
   }
   try {
     await recoverTerminal(ctx);
-    const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd] })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
+    const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd], forceReload: true })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
     // ctx.dir is the threads folder in the bridge state folder.
     const skills = geminiSkills(catalog, ctx.cwd, { stateDir: dirname(ctx.dir) });
     for (const message of skills.warnings) {

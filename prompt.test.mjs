@@ -84,7 +84,9 @@ test('Codex skills reach agy in Gemini format and skip names that agy already ha
   symlinkSync('shared', join(root, 'codex', 'pr-review', 'alias'));
   symlinkSync('..', join(root, 'codex', 'pr-review', 'shared', 'up'));
   symlinkSync('../..', join(root, 'codex', 'pr-review', 'outside'));
-  symlinkSync(join(root, 'codex', 'pr-review'), join(home, '.gemini', 'config', 'skills', 'linked'));
+  // A workspace skill linked outside the workspace is ignored by agy, so the Codex skill is still copied.
+  mkdirSync(join(cwd, '.agents', 'skills'), { recursive: true });
+  symlinkSync(join(root, 'codex', 'pr-review'), join(cwd, '.agents', 'skills', 'linked'));
   const linked = geminiSkills(catalog, cwd, { home, stateDir: join(root, 'state') });
   const skillDir = join(linked.dir, '.agents', 'skills', 'pr-review-no-file');
   assert.deepEqual(readdirSync(skillDir).sort(), ['SKILL.md', 'alias', 'run.sh', 'shared']);

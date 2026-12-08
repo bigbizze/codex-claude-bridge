@@ -443,7 +443,7 @@ uses the `agy` name, where each `:` becomes `-`. Its front matter keeps only
 `name` and `description`, and `$name` mentions of known skills become `/name`.
 `agy` ignores symbolic links in that folder, so the files are real copies. A
 skill whose `agy` name `agy` already finds by itself, in the workspace
-`.agents/skills` folders or `~/.gemini/config/skills`, is
+`.agents/skills` folders, `~/.agents/skills` or `~/.gemini/config/skills`, is
 not copied, and a mention of it goes to that existing skill. Built-in names are
 not checked. `agy` mounts only some built-in skills, and a copied skill has a
 higher priority. Copies keep the executable bit, and broken links and special
