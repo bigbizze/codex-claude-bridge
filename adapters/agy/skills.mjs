@@ -41,8 +41,9 @@ function skillNames(root, boundary) {
 // ~/.gemini/antigravity-cli/skills. agy mounts only some of its built-in skills, by name, and a copied skill has a higher
 // priority than a built-in one, so built-in names are not checked.
 export function existingGeminiSkills(cwd, home = homedir()) {
+  // agy resolves a linked cwd before it looks for the repository.
   const folders = [];
-  for (let dir = cwd; ; dir = dirname(dir)) {
+  for (let dir = realpathSync(cwd); ; dir = dirname(dir)) {
     folders.push(dir);
     if (existsSync(join(dir, '.git')) || dirname(dir) === dir) break;
   }
@@ -94,12 +95,18 @@ function files(dir, ancestors = [realpathSync(dir)]) {
 // follow symbolic links there, so the folder holds real copies. A skill whose agy name agy already has is skipped,
 // and a mention of it goes to that skill.
 export function geminiSkills(catalog, cwd, { home = homedir(), stateDir }) {
-  const existing = new Map(existingGeminiSkills(cwd, home).map(name => [agyName(name), name]));
+  // agy keeps colons, so an exact name wins. Otherwise the first skill with the same agy name wins, which keeps
+  // workspace skills ahead of user skills.
+  const found = existingGeminiSkills(cwd, home);
+  const existing = new Map();
+  for (const name of found.toReversed()) existing.set(agyName(name), name);
+  for (const name of found) existing.set(name, name);
   const names = new Map(), copies = [], warnings = [];
   for (const skill of catalog) {
     if (!skill.enabled || skill.pluginId || !['user', 'repo'].includes(skill.scope)) continue;
     const name = agyName(skill.name);
-    if (existing.has(name)) { names.set(skill.name, existing.get(name)); continue; }
+    const match = existing.get(skill.name) ?? existing.get(name);
+    if (match) { names.set(skill.name, match); continue; }
     if (!/^[A-Za-z0-9_-]+$/.test(name)) {
       warnings.push(`Codex skill ${skill.name} is not available to Gemini. Its name is not a valid folder name.`);
       continue;
