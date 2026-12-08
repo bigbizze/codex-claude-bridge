@@ -83,10 +83,13 @@ test('Codex skills reach agy in Gemini format and skip names that agy already ha
   writeFileSync(join(root, 'codex', 'pr-review', 'shared', 'lib.sh'), 'echo');
   symlinkSync('shared', join(root, 'codex', 'pr-review', 'alias'));
   symlinkSync('..', join(root, 'codex', 'pr-review', 'shared', 'up'));
+  symlinkSync('../..', join(root, 'codex', 'pr-review', 'outside'));
+  symlinkSync(join(root, 'codex', 'pr-review'), join(home, '.gemini', 'config', 'skills', 'linked'));
   const linked = geminiSkills(catalog, cwd, { home, stateDir: join(root, 'state') });
   const skillDir = join(linked.dir, '.agents', 'skills', 'pr-review-no-file');
   assert.deepEqual(readdirSync(skillDir).sort(), ['SKILL.md', 'alias', 'run.sh', 'shared']);
   assert.deepEqual(readdirSync(join(skillDir, 'shared')), ['lib.sh']);
+  assert.equal(linked.names.get('pr:review:no-file'), 'pr-review-no-file');
   // A path that starts with a skill name is not a mention, and a mention after the skill item is not repeated.
   assert.deepEqual(await acpPrompt([{ type: 'text', text: 'read /relay/config.json' }, { type: 'skill', name: 'relay' }], cwd, linked.names),
     [{ type: 'text', text: 'read /relay/config.json' }, { type: 'text', text: '/relay' }]);

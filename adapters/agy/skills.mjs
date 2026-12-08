@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 
 // agy loads skills in the same SKILL.md format as Codex. These are the parts that are only Codex format.
 export const agyName = name => name.replaceAll(':', '-');
@@ -17,10 +17,12 @@ function skillName(file, folder) {
   return line?.[1].replace(/^(["'])(.*)\1$/, '$2') || folder;
 }
 
+// agy ignores a skill folder that is a symbolic link, so it does not count here.
 function skillNames(root) {
-  if (!existsSync(root)) return [];
-  return readdirSync(root).filter(folder => existsSync(join(root, folder, 'SKILL.md')))
-    .map(folder => skillName(join(root, folder, 'SKILL.md'), folder));
+  if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
+  return readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && statSync(join(root, entry.name, 'SKILL.md'), { throwIfNoEntry: false })?.isFile())
+    .map(entry => skillName(join(root, entry.name, 'SKILL.md'), entry.name));
 }
 
 // The skills that agy discovers by itself: workspace folders from cwd up to the repository root and the user's
@@ -54,7 +56,8 @@ export function geminiSkillFile(text, name, names) {
 }
 
 // A broken link, a link cycle or a special file in one skill must not stop every Gemini turn, so they are left out.
-// ancestors holds the real paths of the folders above, so only a link back up is a cycle.
+// Only files inside the skill folder are copied. A link that leaves it, for example to ~/.codex, is left out.
+// ancestors holds the real paths of the folders above, so a link back up is a cycle.
 function files(dir, ancestors = [realpathSync(dir)]) {
   return readdirSync(dir).sort().flatMap(entry => {
     const path = join(dir, entry);
@@ -66,6 +69,7 @@ function files(dir, ancestors = [realpathSync(dir)]) {
       if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(error.code)) return [];
       throw error;
     }
+    if (real !== ancestors[0] && !real.startsWith(ancestors[0] + sep)) return [];
     if (stat.isFile()) return [{ path, mode: stat.mode & 0o111 ? 0o700 : 0o600 }];
     if (!stat.isDirectory() || ancestors.includes(real)) return [];
     return files(path, [...ancestors, real]);
@@ -81,11 +85,11 @@ export function geminiSkills(catalog, cwd, { home = homedir(), stateDir }) {
   for (const skill of catalog) {
     if (!skill.enabled || skill.pluginId || !['user', 'repo'].includes(skill.scope)) continue;
     const name = agyName(skill.name);
+    if (existing.has(name)) { names.set(skill.name, existing.get(name)); continue; }
     if (!/^[A-Za-z0-9_-]+$/.test(name)) {
       warnings.push(`Codex skill ${skill.name} is not available to Gemini. Its name is not a valid folder name.`);
       continue;
     }
-    if (existing.has(name)) { names.set(skill.name, existing.get(name)); continue; }
     // macOS file systems usually ignore case, so names that differ only in case would share a folder.
     if (copies.some(copy => copy.name.toLowerCase() === name.toLowerCase())) {
       warnings.push(`Codex skill ${skill.name} is not available to Gemini. Another skill has the Gemini name ${name}.`);

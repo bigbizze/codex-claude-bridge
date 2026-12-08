@@ -45,8 +45,8 @@ export async function acpPrompt(input, cwd, names = new Map()) {
     }
     if (!names.has(part.name)) continue;
     const name = names.get(part.name);
-    // A path such as /relay/config.json is not a mention of /relay.
-    const mentioned = new RegExp('(?<![^\\s([{"\'`])/' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9_-])');
+    // A path such as /relay/config.json or a longer name such as /relay:steer is not a mention of /relay.
+    const mentioned = new RegExp('(?<![^\\s([{"\'`])/' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_/-]|[.:][A-Za-z0-9_-])');
     const added = prompt.some(block => block.type === 'text' && block.text === '/' + name);
     if (!added && !texts.some(text => mentioned.test(text))) prompt.push({ type: 'text', text: '/' + name });
   }
