@@ -146,6 +146,27 @@ test('Gemini model listing retains pagination and other provider filters pass th
   assert.deepEqual(calls, [{ modelProvider: null, cursor: 'page2', limit: 2 }]);
 });
 
+test('the default config read matches the provider of the last opened thread', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-config-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const model = 'gemini/gemini-4-neon';
+  const replies = [];
+  const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'low' } }] }, dir,
+    send: message => replies.push(message), async call() { return { config: { model_provider: 'pi_claude', model: 'x' } }; } });
+  const read = async params => {
+    const handled = await router.handle({ id: replies.length, method: 'config/read', params });
+    return handled ? replies.at(-1).result.config.model_provider : 'forwarded';
+  };
+  try {
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
+    router.opened('thread/start', { model }, { thread: { id: randomUUID() }, model: 'openai/test' });
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
+    assert.equal(await read({ includeLayers: false, cwd: '/project' }), 'forwarded');
+    router.opened('thread/start', { model: 'openai/test' }, { thread: { id: randomUUID() }, model: 'openai/test' });
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
+  } finally { await router.close(); }
+});
+
 test('the direct path resolves permission config and flags like the shared service', () => {
   // Config overrides reach the thread policy, and a dedicated flag wins in either order.
   for (const args of [['-c', 'sandbox_mode="read-only"', '-s', 'workspace-write'], ['-s', 'workspace-write', '-c', 'sandbox_mode=read-only']]) {
