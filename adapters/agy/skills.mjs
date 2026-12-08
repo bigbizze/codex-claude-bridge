@@ -24,8 +24,8 @@ function realFile(path) {
   catch (error) { if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(error.code)) return undefined; throw error; }
 }
 
-// agy follows symbolic links in the user folders. In a workspace folder it loads a linked skill only when the
-// link target stays inside that workspace folder, so boundary is that folder.
+// agy follows symbolic links in the user folders. In a workspace it loads a linked skill only when the link target
+// stays inside the repository, or inside cwd when there is no repository, so boundary is that folder.
 function skillNames(root, boundary) {
   if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
   return readdirSync(root).flatMap(folder => {
@@ -36,8 +36,9 @@ function skillNames(root, boundary) {
   });
 }
 
-// The skills that agy discovers by itself: workspace folders from cwd up to the repository root, the user's
-// ~/.agents/skills and ~/.gemini/config/skills. agy mounts only some of its built-in skills, by name, and a copied skill has a higher
+// The skills that agy discovers by itself (checked with agy 1.5.25): workspace folders from cwd up to the repository
+// root, and the user folders ~/.agents/skills, ~/.gemini/skills, ~/.gemini/config/skills and
+// ~/.gemini/antigravity-cli/skills. agy mounts only some of its built-in skills, by name, and a copied skill has a higher
 // priority than a built-in one, so built-in names are not checked.
 export function existingGeminiSkills(cwd, home = homedir()) {
   const folders = [];
@@ -46,8 +47,10 @@ export function existingGeminiSkills(cwd, home = homedir()) {
     if (existsSync(join(dir, '.git')) || dirname(dir) === dir) break;
   }
   if (!existsSync(join(folders.at(-1), '.git'))) folders.splice(1);
-  const workspace = folders.flatMap(dir => ['.agents', '.agent', '_agents', '_agent'].flatMap(dot => skillNames(join(dir, dot, 'skills'), dir)));
-  const user = [join(home, '.agents', 'skills'), join(home, '.gemini', 'config', 'skills')].flatMap(root => skillNames(root));
+  const boundary = folders.at(-1);
+  const workspace = folders.flatMap(dir => ['.agents', '.agent', '_agents', '_agent'].flatMap(dot => skillNames(join(dir, dot, 'skills'), boundary)));
+  const user = [['.agents', 'skills'], ['.gemini', 'skills'], ['.gemini', 'config', 'skills'], ['.gemini', 'antigravity-cli', 'skills']]
+    .flatMap(parts => skillNames(join(home, ...parts)));
   return [...workspace, ...user];
 }
 
