@@ -53,16 +53,20 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     throw new Error(message);
   }
   async function ensureRecovered(threadId, callFn = call) {
-    if (syncInProgress(dir, threadId)) throw new Error('Gemini sync in progress for this thread');
-    const state = readState(dir, threadId);
-    if (pendingSegment(dir, threadId) || state.terminal) {
-      if (recover) await recover(threadId);
-      else {
-        const thread = threads.get(threadId);
-        if (!thread?.path) throw new Error('Resume this Codex thread before recovering Gemini sync');
-        own(threadId);
-        await recoverTerminal({ dir, threadId, path: thread.path, ownerId, call: callFn, sharedServer: Boolean(shared), writerGroup });
+    try {
+      if (syncInProgress(dir, threadId)) throw new Error('Gemini sync in progress for this thread');
+      const state = readState(dir, threadId);
+      if (pendingSegment(dir, threadId) || state.terminal) {
+        if (recover) await recover(threadId);
+        else {
+          const thread = threads.get(threadId);
+          if (!thread?.path) throw new Error('Resume this Codex thread before recovering Gemini sync');
+          own(threadId);
+          await recoverTerminal({ dir, threadId, path: thread.path, ownerId, call: callFn, sharedServer: Boolean(shared), writerGroup });
+        }
       }
+    } catch (error) {
+      rejectGoal(threadId, `Gemini history recovery failed: ${error.message}`);
     }
   }
   async function reconcileGoalRun(threadId, callFn = call) {

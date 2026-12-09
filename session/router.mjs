@@ -41,6 +41,8 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
   const { policy } = launchPolicy(args, { direct: true });
   if (policy.sandbox) backend.push('-c', `sandbox_mode=${JSON.stringify(policy.sandbox)}`);
   if (policy.approval) backend.push('-c', `approval_policy=${JSON.stringify(policy.approval)}`);
+  // A remote TUI drops the current-directory resume filter unless it gets an explicit --cd.
+  if (!cwd) client.unshift('-C', process.cwd());
   return { backend: ['-c', `model=${JSON.stringify(model.startsWith('gemini/') ? defaultModel : model)}`, ...backend], client: resume && !explicitModel ? client : ['-m', model, ...client], cwd, explicitModel: resume ? explicitModel : undefined,
     policy: Object.keys(policy).length ? policy : undefined };
 }

@@ -19,7 +19,7 @@ test('launcher preserves backend approval policy and never attaches a noninterac
   const args = ['-a', 'on-request', '-s', 'read-only', '-m', 'openai/test'];
   const launch = shimLaunch([...args, 'resume', '--last'], true, true, 'anthropic/test');
   assert.deepEqual(launch.backend, ['-c', 'model="openai/test"', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="on-request"']);
-  assert.deepEqual(launch.client, ['-m', 'openai/test', 'resume', '--last']);
+  assert.deepEqual(launch.client, ['-m', 'openai/test', '-C', process.cwd(), 'resume', '--last']);
   assert.equal(shimLaunch([...args, 'exec', 'prompt'], true, true), undefined);
   assert.equal(shimLaunch([], true, false), undefined);
   assert.equal(shimLaunch([], false, true), undefined);
