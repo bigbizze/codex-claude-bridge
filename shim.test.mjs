@@ -147,8 +147,10 @@ test('Gemini model listing retains pagination and other provider filters pass th
 });
 
 test('the default config read matches the provider of the last opened thread', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-config-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = await mkdtemp(join(tmpdir(), 'bridge-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
   const model = 'gemini/gemini-4-neon';
   const replies = [];
   const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'low' } }] }, dir,
@@ -157,18 +159,26 @@ test('the default config read matches the provider of the last opened thread', a
     const handled = await router.handle({ id: replies.length, method: 'config/read', params });
     return handled ? replies.at(-1).result.config.model_provider : 'forwarded';
   };
+  const helperOpen = (method, params, thread) => router.opened(method, params, { thread: { id: randomUUID(), ...thread }, model: 'openai/test' });
   try {
     const geminiThread = randomUUID();
     assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-    router.opened('thread/start', { model }, { thread: { id: geminiThread }, model: 'openai/test' });
+    await router.handle({ id: 'save', method: 'config/batchWrite', params: { edits: [{ keyPath: 'model', value: model }] } });
+    router.opened('thread/start', {}, { thread: { id: geminiThread }, model: 'openai/test' });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
     assert.equal(await read({ includeLayers: false, cwd: '/project' }), 'forwarded');
-    router.opened('thread/start', { ephemeral: true, threadSource: 'feature:thread_title' },
-      { thread: { id: randomUUID(), ephemeral: true }, model: 'openai/test' });
+    helperOpen('thread/start', { ephemeral: true, threadSource: 'feature:thread_title' }, { ephemeral: true });
+    helperOpen('thread/fork', { experimentalPredictionMode: true }, { ephemeral: true });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
-    router.opened('thread/resume', {}, { thread: { id: randomUUID(), threadSource: 'subagent' }, model: 'openai/test' });
+    helperOpen('thread/resume', {}, { threadSource: 'subagent' });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
     router.opened('thread/resume', {}, { thread: { id: geminiThread }, model: 'openai/test' });
+    helperOpen('thread/fork', { ephemeral: true, threadSource: 'side' }, { ephemeral: true, threadSource: 'side' });
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
+    router.opened('thread/resume', {}, { thread: { id: geminiThread }, model: 'openai/test' });
+    await router.handle({ id: 'switch', method: 'thread/settings/update', params: { threadId: geminiThread, model: 'openai/test' } });
+    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
+    await router.handle({ id: 'switch', method: 'thread/settings/update', params: { threadId: geminiThread, model } });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
     router.opened('thread/start', { model: 'openai/test' }, { thread: { id: randomUUID() }, model: 'openai/test' });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
