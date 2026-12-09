@@ -89,16 +89,17 @@ the home folder:
 - `--include-default-customizations` (default true): setting it to false might
   turn off `agy`'s own `GEMINI.md` and skills. On a switch from Backend A, the
   imported `AGENTS.md` message still duplicates any instructions given by flag,
-  unless the import removes it (4.1). Turning it off would also hide the
-  user's `agy` skills, which the skills folder currently defers to.
+  unless the import removes it (4.1). Global skills remained visible in the probe described below.
 - `--add-dir`: already used for the Codex skills folder. Open question: does
   `agy` also load an `AGENTS.md` or `GEMINI.md` from a folder given this way?
   If so, a generated instructions file in the same folder would give Codex
   instructions on every turn, including turns with no import.
 
-`--agent` and `--include-default-customizations` have not been tested. Each flag needs a read-only check of what it
-actually does, and anything the bridge relies on needs a version-guard probe
-(4.3).
+In probes with agy 1.5.23, global skills stayed visible with
+`--include-default-customizations=false` and with a custom agent configured
+with `inheritCustomizations: false`. These probes did not establish which
+instruction takes precedence when the same text arrives through two paths.
+Any behavior the bridge relies on needs a version-guard probe (4.3).
 
 ### C. Keep the current approach and turn off agy's own loading
 
