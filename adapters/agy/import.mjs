@@ -1,6 +1,6 @@
 import { statuses, stepTypes } from './descriptors.mjs';
 import { parseImageData } from '../../image-data.mjs';
-import { agentMessageText } from '../../history.mjs';
+import { agentMessageText } from '../../agent-message.mjs';
 
 export const unknownOutcome = 'The tool outcome is unknown.';
 const done = statuses.CORTEX_STEP_STATUS_DONE;

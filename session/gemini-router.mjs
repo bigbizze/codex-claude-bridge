@@ -216,9 +216,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         throw new Error('Finish or interrupt the active Gemini turn first');
       }
     }
-    if (thread.choice && (method === 'review/start' || (method === 'thread/goal/set' && (params.status == null || params.status === 'active')))) {
-      throw new Error('Select a Codex or Claude model for this command');
-    }
+    if (thread.choice && method === 'review/start') throw new Error('Select a Codex or Claude model for this command');
     if (method === 'thread/settings/update') {
       const model = selected(params) ?? thread.choice?.model;
       if (isGemini(model)) {

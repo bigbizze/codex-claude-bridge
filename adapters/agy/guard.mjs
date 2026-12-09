@@ -29,7 +29,7 @@ function installation(options) {
   const bytes = readFileSync(binary);
   const version = execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim();
   const binaryHash = hash(bytes);
-  const adapterHash = ['descriptors', 'store', 'import', 'export', 'guard', 'acp-check', '../../image-data', '../../history'].map(name =>
+  const adapterHash = ['descriptors', 'store', 'import', 'export', 'guard', 'acp-check', '../../image-data', '../../agent-message'].map(name =>
     hash(readFileSync(new URL('./' + name + '.mjs', import.meta.url))));
   const key = hash(JSON.stringify([binaryHash, schema, fields, importerVersion, adapterHash]));
   const root = options.stateDir ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'codex-claude-bridge', 'agy-verified');
