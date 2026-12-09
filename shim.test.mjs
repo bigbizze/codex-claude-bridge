@@ -153,7 +153,8 @@ test('the default config read matches the provider of the last opened thread', a
   await mkdir(dir);
   const model = 'gemini/gemini-4-neon';
   const replies = [];
-  const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'low' } }] }, dir,
+  const shared = sharedGeminiRuntime();
+  const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'low' } }] }, dir, shared,
     send: message => replies.push(message), async call() { return { config: { model_provider: 'pi_claude', model: 'x' } }; } });
   const read = async params => {
     const handled = await router.handle({ id: replies.length, method: 'config/read', params });
@@ -180,9 +181,14 @@ test('the default config read matches the provider of the last opened thread', a
     assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
     await router.handle({ id: 'switch', method: 'thread/settings/update', params: { threadId: geminiThread, model } });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
+    const other = () => {};
+    shared.subscribe(geminiThread, other);
+    await router.handle({ id: 'leave', method: 'thread/unsubscribe', params: { threadId: geminiThread } });
+    assert.equal(await read({ cwd: null }), 'forwarded');
+    shared.detach(geminiThread, other);
     router.opened('thread/start', { model: 'openai/test' }, { thread: { id: randomUUID() }, model: 'openai/test' });
     assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-  } finally { await router.close(); }
+  } finally { await router.close(); await shared.close(); }
 });
 
 test('the direct path resolves permission config and flags like the shared service', () => {
