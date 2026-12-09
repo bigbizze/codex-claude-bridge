@@ -67,14 +67,28 @@ test('trackGoalUpdate catches Verification Required on chunk 1 and split chunks 
   assert.equal(split.cancelReason, 'verificationRequired');
 });
 
-test('trackGoalUpdate trips zero-usage repeated-text breaker and resets on usage or completed tool', () => {
+test('trackGoalUpdate trips zero-usage repeated-text breaker only on multi-word chunks and ignores normal token deltas', () => {
   let m = createGoalMonitor();
+  // Normal streamed punctuation/code token deltas and whitespace must NOT trigger noProgress.
+  for (const text of ['`', '`', '`', '.', '.', '.', '|', '   ', '|', '   ', '|']) {
+    const step = trackGoalUpdate(m, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    assert.equal(step.cancelReason, null);
+    m = step.monitor;
+  }
+
+  // Repeated multi-word synthetic chunks reset on thought chunk or completed tool, and trip at 3.
   const chunk = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Access denied' } };
   let step = trackGoalUpdate(m, chunk);
   assert.equal(step.cancelReason, null);
   step = trackGoalUpdate(step.monitor, chunk);
   assert.equal(step.cancelReason, null);
-  // A completed tool resets the zero-usage counter.
+  // Thought chunk resets zero-usage counter.
+  step = trackGoalUpdate(step.monitor, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'hmm' } });
+  assert.equal(step.monitor.identicalZeroUsageChunks, 0);
+
+  step = trackGoalUpdate(step.monitor, chunk);
+  step = trackGoalUpdate(step.monitor, chunk);
+  // Completed tool resets zero-usage counter.
   step = trackGoalUpdate(step.monitor, { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed' });
   assert.equal(step.monitor.identicalZeroUsageChunks, 0);
 
@@ -103,18 +117,19 @@ test('trackGoalUpdate defers idle checks for pending tools, counts failed tools,
   assert.equal(step.cancelReason, null);
   assert.equal(step.monitor.deferredIdleCheck, true);
 
-  // Tool completes -> resets idleSteps and deferredIdleCheck.
+  // Tool completes -> resets idleSteps and deferredIdleCheck without leaking sawCompletedTool into next step.
   step = trackGoalUpdate(step.monitor, { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' });
   assert.equal(step.cancelReason, null);
   assert.equal(step.monitor.idleSteps, 0);
   assert.equal(step.monitor.deferredIdleCheck, false);
+  assert.equal(step.monitor.sawCompletedTool, false);
 
-  // Now accumulate 2 idle steps, then a pending tool that fails -> triggers noProgress on 3rd idle step.
+  // Immediately after deferred completion, exactly 2 idle steps + 1 deferred failed tool triggers noProgress (no 4-step leak).
   m = step.monitor;
-  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor; // completes step with sawCompletedTool=true -> idleSteps=0
-  assert.equal(m.idleSteps, 0);
   m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor; // idle 1
+  assert.equal(m.idleSteps, 1);
   m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor; // idle 2
+  assert.equal(m.idleSteps, 2);
   m = trackGoalUpdate(m, { sessionUpdate: 'tool_call', toolCallId: 't2', status: 'in_progress' }).monitor;
   step = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 });
   assert.equal(step.cancelReason, null);
@@ -159,10 +174,13 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
     { status: 'paused', dirtySegment: false, tokensDelta: 40, durationSeconds: 3, warning: null },
   );
 
-  // Markers inside fenced or inline code are ignored -> fail-closed paused + dirtySegment: true.
+  // Markers inside fenced (3+ backticks/tildes) or multi-backtick inline code are ignored -> fail-closed paused + dirtySegment: true.
   for (const text of [
     'Use `<!-- GOAL_COMPLETE -->` when done.',
+    'Use ``<!-- GOAL_COMPLETE -->`` when done.',
+    'Use `` `<!-- GOAL_COMPLETE -->` `` when done.',
     '```html\n<!-- GOAL_COMPLETE -->\n```',
+    '````md\n```\n<!-- GOAL_COMPLETE -->\n```\n````',
     '~~~\n<!-- GOAL_CANCELLED -->\n~~~',
   ]) {
     assert.equal(parseGoalMarkers(text).complete, false);

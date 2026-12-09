@@ -88,7 +88,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       status = goalRun.pendingStatus;
       if (status === 'complete') dirtySegment = false;
       else if (status === 'paused') {
-        const last = display?.turn?.status === 'completed' ? display.turn.items?.at(-1) : null;
+        const endTurnStop = display?.stopReason === 'end_turn' || display?.stopReason === undefined;
+        const last = endTurnStop && display?.turn?.status === 'completed' ? display.turn.items?.at(-1) : null;
         dirtySegment = !(last?.type === 'agentMessage' && !isVerificationRequiredText(last.text) && parseGoalMarkers(last.text).cancelled);
       } else dirtySegment = true;
     } else if (!display) {
@@ -99,6 +100,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         ? state.goalUsageOffset.tokensUsed : 0;
       const baseTokensUsed = (codexGoal?.tokensUsed ?? 0) + offsetTokens;
       const classified = classifyGoalEnd(display.turn, {
+        stopReason: display.stopReason,
         liveTokens: goalRun.liveTokens ?? 0,
         baseTokensUsed,
         tokenBudget: codexGoal?.tokenBudget ?? null,
@@ -129,11 +131,19 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     updateThreadState(dir, threadId, { goalRun: null });
     return true;
   }
+  async function lastCodexTurn(threadId, callFn = call) {
+    try {
+      const page = await callFn('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
+      return page.data?.[0] ?? null;
+    } catch (error) {
+      if (/not materialized yet/i.test(error?.message ?? '')) return null;
+      throw error;
+    }
+  }
   async function guardActiveCodexGoal(threadId, callFn = call) {
     const { goal } = await callFn('thread/goal/get', { threadId });
     if (goal?.status !== 'active') return;
-    const page = await callFn('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
-    if (page.data?.[0]?.status === 'inProgress') {
+    if ((await lastCodexTurn(threadId, callFn))?.status === 'inProgress') {
       rejectGoal(threadId, 'Finish or pause the active Codex goal before switching to Gemini');
     }
     await callFn('thread/goal/set', { threadId, status: 'paused', origin: 'automatic' });
@@ -150,10 +160,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   async function start(id, params, thread, model) {
     const threadId = params.threadId;
     if (running.has(threadId)) throw new Error('A Gemini turn is already active');
-    if (!thread.choice) await guardActiveCodexGoal(threadId, call);
     const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
-    const turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now());
-    let writer;
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
     if (shared) {
@@ -165,6 +172,11 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
           !['never', 'on-request'].includes(approvalPolicy)) {
         throw new Error('Gemini requires full filesystem access and a supported approval policy.');
       }
+    }
+    if (!thread.choice) await guardActiveCodexGoal(threadId, call);
+    const turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now());
+    let writer;
+    if (shared) {
       shared.starting.add(threadId);
       try {
         await prepareSyncThread({ path: thread.path, threadId, call }, threadName(turn.items[0].content.map(part => part.text).join(' ')));
@@ -224,8 +236,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       }
       if (shared.closing) rejectGoal(threadId, 'Shared service is shutting down');
     }
-    const page = await call('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
-    if (page.data?.[0]?.status === 'inProgress') {
+    if ((await lastCodexTurn(threadId, call))?.status === 'inProgress') {
       rejectGoal(threadId, 'Wait for the Codex turn to finish.');
     }
     if (!existing && !params.objective) {
@@ -325,7 +336,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             syncFailed: false,
           };
         }
-        const classified = classifyGoalEnd(outcome.turn, {
+        const classified = classifyGoalEnd(outcome.acpTurn ?? outcome.turn, {
           stopReason: outcome.stopReason,
           usage: outcome.usage,
           liveTokens: outcome.liveTokens,
@@ -514,8 +525,10 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         if (active.isGoal && params.status === 'paused') {
           active.controller.abort();
           await active.done;
-          if ((params.objective != null || params.tokenBudget !== undefined) &&
-              !pendingSegment(dir, params.threadId) && !readState(dir, params.threadId).terminal) {
+          if (params.objective != null || params.tokenBudget !== undefined) {
+            if (pendingSegment(dir, params.threadId) || readState(dir, params.threadId).terminal) {
+              rejectGoal(params.threadId, 'Gemini goal paused, but edits could not be saved until Gemini history sync recovers');
+            }
             const updated = await call('thread/goal/set', {
               threadId: params.threadId,
               ...(params.objective != null && { objective: params.objective }),
@@ -585,9 +598,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     if (method === 'thread/settings/update') {
       const model = selected(params) ?? thread.choice?.model;
       if (isGemini(model)) {
-        if (!thread.choice) await guardActiveCodexGoal(params.threadId, call);
-        own(params.threadId);
         const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+        own(params.threadId);
+        if (!thread.choice) await guardActiveCodexGoal(params.threadId, call);
         const { threadId, model: ignored, effort, collaborationMode, serviceTier, ...other } = params;
         if (Object.keys(other).length) await call(method, { threadId, ...other });
         updateThreadState(dir, threadId, { selection: choice });

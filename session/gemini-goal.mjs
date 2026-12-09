@@ -10,11 +10,11 @@ export function buildGoalPrompt(objective, { resume = false } = {}) {
 
 export function stripCodeForMarkers(text) {
   if (typeof text !== 'string' || !text) return '';
-  // Strip fenced code blocks (``` or ~~~) and inline code spans before matching markers.
+  // Strip fenced code blocks (3+ backticks or tildes) and variable-length inline backtick spans.
   return text
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`\n]*`/g, '');
+    .replace(/(?<!`)(`{3,})(?!`)[\s\S]*?(?<!`)\1(?!`)/g, '')
+    .replace(/(?<!~)(~{3,})(?!~)[\s\S]*?(?<!~)\1(?!~)/g, '')
+    .replace(/(?<!`)(`+)(?!`)(?:(?!(?<!`)\1(?!`))[^\n])*?(?<!`)\1(?!`)/g, '');
 }
 
 export function parseGoalMarkers(text) {
@@ -78,6 +78,7 @@ export function createGoalMonitor(baseTokensUsed = 0, tokenBudget = null) {
     lastChunk: '',
     identicalZeroUsageChunks: 0,
     pendingToolIds: [],
+    deferredToolIds: [],
     sawCompletedTool: false,
     deferredIdleCheck: false,
     idleSteps: 0,
@@ -95,10 +96,12 @@ export function trackGoalUpdate(monitor, update) {
     if (isVerificationRequiredText(trimmed) || isVerificationRequiredText(stepText)) {
       cancelReason = 'verificationRequired';
     }
-    let lastChunk = monitor.lastChunk;
-    let identicalZeroUsageChunks = monitor.identicalZeroUsageChunks;
-    if (trimmed) {
-      identicalZeroUsageChunks = trimmed === lastChunk ? identicalZeroUsageChunks + 1 : 1;
+    let lastChunk = '';
+    let identicalZeroUsageChunks = 0;
+    // Only multi-word whole-message synthetic chunks (not single token deltas or whitespace)
+    // emitted repeatedly with no intervening usage indicate a zero-usage stop-hook loop.
+    if (/\S+\s+\S+/.test(trimmed)) {
+      identicalZeroUsageChunks = trimmed === monitor.lastChunk ? monitor.identicalZeroUsageChunks + 1 : 1;
       lastChunk = trimmed;
       if (!cancelReason && identicalZeroUsageChunks >= 3) cancelReason = 'noProgress';
     }
@@ -109,11 +112,12 @@ export function trackGoalUpdate(monitor, update) {
     };
   }
   if (update.sessionUpdate === 'agent_thought_chunk') {
-    return { monitor: { ...monitor, sawOutput: true }, cancelReason: null, checkpoint: false };
+    return { monitor: { ...monitor, sawOutput: true, lastChunk: '', identicalZeroUsageChunks: 0 }, cancelReason: null, checkpoint: false };
   }
   if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
     const id = update.toolCallId;
     let pendingToolIds = monitor.pendingToolIds;
+    let deferredToolIds = monitor.deferredToolIds;
     let sawCompletedTool = monitor.sawCompletedTool;
     let idleSteps = monitor.idleSteps;
     let deferredIdleCheck = monitor.deferredIdleCheck;
@@ -121,15 +125,18 @@ export function trackGoalUpdate(monitor, update) {
     let identicalZeroUsageChunks = monitor.identicalZeroUsageChunks;
     let cancelReason = null;
     if (update.status === 'completed') {
+      const wasDeferred = deferredToolIds.includes(id);
       pendingToolIds = pendingToolIds.filter(entry => entry !== id);
-      sawCompletedTool = true;
+      deferredToolIds = deferredToolIds.filter(entry => entry !== id);
+      if (!wasDeferred) sawCompletedTool = true;
       idleSteps = 0;
       deferredIdleCheck = false;
       lastChunk = '';
       identicalZeroUsageChunks = 0;
     } else if (update.status === 'failed') {
       pendingToolIds = pendingToolIds.filter(entry => entry !== id);
-      if (pendingToolIds.length === 0 && deferredIdleCheck && !sawCompletedTool) {
+      deferredToolIds = deferredToolIds.filter(entry => entry !== id);
+      if (deferredToolIds.length === 0 && deferredIdleCheck && !sawCompletedTool) {
         idleSteps += 1;
         deferredIdleCheck = false;
         if (idleSteps >= 3) cancelReason = 'noProgress';
@@ -138,7 +145,7 @@ export function trackGoalUpdate(monitor, update) {
       pendingToolIds = [...pendingToolIds, id];
     }
     return {
-      monitor: { ...monitor, sawOutput: true, pendingToolIds, sawCompletedTool, idleSteps, deferredIdleCheck, lastChunk, identicalZeroUsageChunks },
+      monitor: { ...monitor, sawOutput: true, pendingToolIds, deferredToolIds, sawCompletedTool, idleSteps, deferredIdleCheck, lastChunk, identicalZeroUsageChunks },
       cancelReason,
       checkpoint: ['completed', 'failed'].includes(update.status),
     };
@@ -150,6 +157,7 @@ export function trackGoalUpdate(monitor, update) {
     const liveTokens = monitor.liveTokens + update.used;
     let idleSteps = monitor.idleSteps;
     let deferredIdleCheck = monitor.deferredIdleCheck;
+    let deferredToolIds = monitor.deferredToolIds;
     let cancelReason = null;
     if (monitor.tokenBudget != null && (monitor.baseTokensUsed + liveTokens) >= monitor.tokenBudget) {
       cancelReason = 'budgetLimited';
@@ -159,13 +167,17 @@ export function trackGoalUpdate(monitor, update) {
       const markers = parseGoalMarkers(monitor.stepText);
       if (markers.complete || markers.cancelled) {
         deferredIdleCheck = false;
+        deferredToolIds = [];
       } else if (monitor.sawCompletedTool) {
         idleSteps = 0;
         deferredIdleCheck = false;
+        deferredToolIds = [];
       } else if (monitor.pendingToolIds.length > 0) {
         deferredIdleCheck = true;
+        deferredToolIds = [...monitor.pendingToolIds];
       } else {
         idleSteps += 1;
+        deferredToolIds = [];
         if (idleSteps >= 3) cancelReason = 'noProgress';
       }
     }
@@ -175,6 +187,7 @@ export function trackGoalUpdate(monitor, update) {
         liveTokens,
         idleSteps,
         deferredIdleCheck,
+        deferredToolIds,
         sawCompletedTool: false,
         stepText: '',
         lastChunk: '',

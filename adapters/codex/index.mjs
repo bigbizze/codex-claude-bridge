@@ -220,13 +220,13 @@ export function routeCodex(socket, options, transport) {
             if (merged.initialTurnsPage) result.initialTurnsPage = merged.initialTurnsPage;
           }
           send({ id, result });
-          finishAttach?.(true); finishAttach = undefined;
           if (holdThreadId) {
             const held = heldGoalUpdates.get(holdThreadId)?.latest;
             heldGoalUpdates.delete(holdThreadId);
             holdThreadId = undefined;
             if (held) send(gemini ? gemini.notification(held) : held);
           }
+          finishAttach?.(true); finishAttach = undefined;
           if (activeGoalWarning) send({ method: 'warning', params: { threadId: thread.id, message: activeGoalWarning } });
           return;
         }

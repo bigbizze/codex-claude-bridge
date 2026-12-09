@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once, on } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { connectCodex } from './adapters/codex/index.mjs';
 import { listenShim } from './session/shim.mjs';
-import { randomUUID } from 'node:crypto';
 import { sharedGeminiRuntime } from './session/control.mjs';
 import { askQuestion } from './session/questions.mjs';
 import { geminiRouting } from './session/gemini-router.mjs';
@@ -512,8 +512,17 @@ test('model switching guards active Codex goals and reconciles stale Gemini goal
     /Finish or pause the active Codex goal/,
   );
 
-  // When idle, Claude -> Gemini pauses Codex goal with origin: 'automatic' and switches.
+  // Invalid Gemini model switch must NOT pause Codex's active goal.
   turnsList = [{ id: 'native-1', status: 'completed' }];
+  calls.length = 0;
+  await assert.rejects(
+    router.handle({ id: 20, method: 'thread/settings/update', params: { threadId: id, model: 'gemini/unavailable' } }),
+    /unavailable/,
+  );
+  assert.equal(codexGoal.status, 'active');
+  assert.equal(calls.some(c => c.method === 'thread/goal/set'), false);
+
+  // When idle, Claude -> Gemini pauses Codex goal with origin: 'automatic' and switches.
   assert.equal(await router.handle({ id: 2, method: 'thread/settings/update', params: { threadId: id, model } }), true);
   assert.equal(codexGoal.status, 'paused');
   assert.equal(calls.find(c => c.method === 'thread/goal/set').params.origin, 'automatic');
@@ -561,6 +570,23 @@ test('model switching guards active Codex goals and reconciles stale Gemini goal
   // Codex goal is already 'complete' (!== 'paused'), so thread/goal/set must NOT be called.
   assert.equal(calls.some(c => c.method === 'thread/goal/set'), false);
   assert.equal(readState(dir, id).goalRun, null);
+
+  // Non-end_turn stopReason (e.g. max_tokens) with GOAL_COMPLETE text fails closed to paused + goalDirty: true.
+  const staleTurnMax = randomUUID();
+  codexGoal = { ...codexGoal, status: 'paused' };
+  updateThreadState(dir, id, {
+    goalRun: { turnId: staleTurnMax, startedAt: 1000, liveTokens: 80, codexCreatedAt: codexGoal.createdAt, pendingStatus: null },
+    segments: [{
+      agyConversationId: randomUUID(), afterCodexTurnId: null, cwd: dir, importedStepCount: 0, syncedStepCount: 1, goalDirty: true,
+      display: [{
+        turnId: staleTurnMax, stopReason: 'max_tokens',
+        turn: { id: staleTurnMax, status: 'completed', durationMs: 1000, items: [{ type: 'agentMessage', text: '<!-- GOAL_COMPLETE -->' }] },
+      }],
+    }],
+  });
+  await router.reconcileGoalRun(id);
+  assert.equal(codexGoal.status, 'paused');
+  assert.equal(readState(dir, id).segments[0].goalDirty, true);
 
   // Stale goalRun with pendingSync must NOT touch Codex.
   const staleTurn3 = randomUUID();
@@ -717,4 +743,125 @@ test('sharedGeminiRuntime syncDetachTimer handles detach, subscribe cancel, fail
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(c3.signal.aborted, false);
   shared.running.delete(threadId);
+});
+
+test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLETE and live pause rejects unsaved edits when terminal remains', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-goal-syncfail-'));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const id = randomUUID();
+  const rolloutPath = join(root, 'rollout.jsonl');
+  await writeFile(rolloutPath, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+  const model = 'gemini/gemini-4-neon';
+  const fakeAgy = join(root, 'fake-agy');
+  const agyScript = `#!/usr/bin/env node
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') console.log(JSON.stringify({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+      else if (method === 'session/new') console.log(JSON.stringify({ id, result: { sessionId: '${randomUUID()}' } }));
+      else if (method === 'session/set_model') console.log(JSON.stringify({ id, result: {} }));
+      else if (method === 'session/prompt') {
+        console.log(JSON.stringify({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All finished <!-- GOAL_COMPLETE -->' } } } }));
+        console.log(JSON.stringify({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 222 } } }));
+        console.log(JSON.stringify({ id, result: { stopReason: 'end_turn', usage: { totalTokens: 222 } } }));
+      }
+    });
+  `;
+  await writeFile(fakeAgy, agyScript, { mode: 0o700 });
+  const binaryHash = createHash('sha256').update(agyScript).digest('hex');
+
+  const events = [];
+  const codexSetStatuses = [];
+  const completed = Promise.withResolvers();
+  let codexGoal = null;
+  const router = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, supportsGoal: true } },
+    dir,
+    ownerId: randomUUID(),
+    send: message => {
+      events.push(message);
+      if (message.method === 'turn/completed') completed.resolve(message.params.turn);
+    },
+    call: async (method, params) => {
+      if (method === 'skills/list') return { data: [] };
+      if (method === 'thread/turns/list') return { data: [] };
+      if (method === 'thread/goal/get') return { goal: codexGoal };
+      if (method === 'thread/goal/set') {
+        codexSetStatuses.push(params.status);
+        codexGoal = {
+          objective: params.objective ?? codexGoal?.objective,
+          tokenBudget: params.tokenBudget ?? null,
+          status: params.status ?? 'paused',
+          tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700000900, updatedAt: 1700000900,
+        };
+        return { goal: codexGoal };
+      }
+      return {};
+    },
+  });
+  t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
+  router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+
+  // session/new returns a random conversationId with no DB file -> exportConversation inside syncGeminiTurn fails (syncFailed = true).
+  await router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Complete then fail sync', status: 'active' } });
+  const doneTurn = await completed.promise;
+
+  // Turn completed with sync error, Codex did NOT receive a second thread/goal/set,
+  // goalRun preserved true pendingStatus = 'complete' and liveTokens = 222, and local notification showed paused.
+  assert.equal(doneTurn.status, 'failed');
+  assert.match(doneTurn.error.message, /Gemini history sync failed/);
+  assert.deepEqual(codexSetStatuses, ['paused']);
+  const state = readState(dir, id);
+  assert.equal(state.goalRun.pendingStatus, 'complete');
+  assert.equal(state.goalRun.liveTokens, 222);
+  const localUpdates = events.filter(e => e.method === 'thread/goal/updated');
+  assert.equal(localUpdates.at(-1).params.goal.status, 'paused');
+
+  // Verify live /goal pause with edits rejects cleanly instead of dropping edits when terminal remains after active.done.
+  const id2 = randomUUID();
+  const fakeBlock = join(root, 'fake-agy-block');
+  const blockScript = `#!/usr/bin/env node
+    let activeId;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') console.log(JSON.stringify({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+      else if (method === 'session/new') console.log(JSON.stringify({ id, result: { sessionId: '${randomUUID()}' } }));
+      else if (method === 'session/set_model') console.log(JSON.stringify({ id, result: {} }));
+      else if (method === 'session/prompt') {
+        activeId = id;
+        console.log(JSON.stringify({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } }));
+      } else if (method === 'session/cancel' && activeId !== undefined) {
+        console.log(JSON.stringify({ id: activeId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } }));
+      }
+    });
+  `;
+  await writeFile(fakeBlock, blockScript, { mode: 0o700 });
+  const blockHash = createHash('sha256').update(blockScript).digest('hex');
+  const rollout2 = join(root, 'rollout2.jsonl');
+  await writeFile(rollout2, JSON.stringify({ type: 'session_meta', payload: { id: id2 } }) + '\n');
+  const sawOutput = Promise.withResolvers();
+  const router2 = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeBlock, binaryHash: blockHash, supportsGoal: true } },
+    dir,
+    ownerId: randomUUID(),
+    send: message => { if (message.method === 'item/agentMessage/delta') sawOutput.resolve(); },
+    call: async (method, params) => {
+      if (method === 'skills/list') return { data: [] };
+      if (method === 'thread/turns/list') return { data: [] };
+      if (method === 'thread/goal/get') return { goal: codexGoal };
+      if (method === 'thread/goal/set') {
+        codexGoal = { objective: params.objective ?? 'orig', tokenBudget: null, status: params.status ?? 'paused', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700000999, updatedAt: 1700000999 };
+        return { goal: codexGoal };
+      }
+      return {};
+    },
+  });
+  t.after(async () => { await router2.close(); });
+  router2.opened('thread/start', { model }, { thread: { id: id2, path: rollout2 }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+  await router2.handle({ id: 2, method: 'thread/goal/set', params: { threadId: id2, objective: 'orig', status: 'active' } });
+  await sawOutput.promise;
+  await assert.rejects(
+    router2.handle({ id: 3, method: 'thread/goal/set', params: { threadId: id2, status: 'paused', objective: 'edited' } }),
+    /edits could not be saved/,
+  );
 });

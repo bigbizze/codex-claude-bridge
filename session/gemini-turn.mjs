@@ -192,6 +192,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     }, false, signal, [...(ctx.bypass ? ['--dangerously-skip-permissions'] : []), '--add-dir', skills.dir]);
   } catch (cause) { error = cause; }
   apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
+  const acpTurn = turn;
   if (prompted) {
     const saved = record(turn);
     updateThreadState(ctx.dir, ctx.threadId, { terminal: saved });
@@ -201,5 +202,5 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       turn = { ...turn, status: 'failed', error: { message: 'Gemini history sync failed: ' + cause.message, codexErrorInfo: null, additionalDetails: null } };
     }
   }
-  return { turn, stopReason, usage, liveTokens: monitor?.liveTokens ?? 0, cancelReason, error, syncFailed };
+  return { turn, acpTurn, stopReason, usage, liveTokens: monitor?.liveTokens ?? 0, cancelReason, error, syncFailed };
 }

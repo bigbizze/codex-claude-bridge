@@ -45,7 +45,8 @@ export function updateThreadState(dir, id, patch) {
 // fork can make an older segment the one that continues. If a copy fails, that
 // segment imports the Codex history again. A helper fork never runs Gemini, so
 // it gets no Gemini state.
-export async function cutGeminiHistory(dir, source, target, cutAnchors, helper = false, { deferGoalContinuation = false, cwd } = {}) {
+export async function cutGeminiHistory(dir, source, target, cutAnchors, helper = false,
+  { deferGoalContinuation = false, cwd, home = homedir(), stateDir, exportConv = exportConversation, importConv = importConversation } = {}) {
   const { selection, segments, goalUsageOffset } = readState(dir, source);
   if (!selection && !segments.length && !goalUsageOffset) return [];
   const removed = segments.filter(segment => cutAnchors.includes(segment.afterCodexTurnId));
@@ -53,18 +54,28 @@ export async function cutGeminiHistory(dir, source, target, cutAnchors, helper =
   const removedTurnIds = removed.flatMap(segment => segment.display?.map(record => record.turn.id) ?? []);
   if (helper) return removedTurnIds;
   if (source !== target) {
+    const activeByAnchor = new Map();
+    kept.forEach((segment, index) => {
+      if (segment.agyConversationId) activeByAnchor.set(segment.afterCodexTurnId ?? null, index);
+    });
     for (const [index, segment] of kept.entries()) {
       if (!segment.agyConversationId) continue;
+      if (activeByAnchor.get(segment.afterCodexTurnId ?? null) !== index) {
+        const { goalDirty: _dropped, ...superseded } = segment;
+        kept[index] = { ...superseded, agyConversationId: undefined };
+        continue;
+      }
       try {
         if (segment.goalDirty) {
-          const exported = await exportConversation(segment.agyConversationId);
+          const agyOpts = { home, ...(stateDir && { stateDir }) };
+          const exported = await exportConv(segment.agyConversationId, agyOpts);
           const cleaned = { ...exported, entries: exported.entries.filter(entry => entry.kind !== 'artifact') };
-          const rebuilt = await importConversation(cleaned, { cwd: cwd ?? segment.cwd });
+          const rebuilt = await importConv(cleaned, { ...agyOpts, cwd: cwd ?? segment.cwd });
           const { goalDirty: _dropped, ...cleanSegment } = segment;
           kept[index] = { ...cleanSegment, agyConversationId: rebuilt.conversationId,
             importedStepCount: rebuilt.importedStepCount, syncedStepCount: rebuilt.importedStepCount };
         } else {
-          kept[index] = { ...segment, agyConversationId: await copyConversation(homedir(), segment.agyConversationId) };
+          kept[index] = { ...segment, agyConversationId: await copyConversation(home, segment.agyConversationId) };
         }
       } catch {
         const { goalDirty: _dropped, ...cleanSegment } = segment;
@@ -203,6 +214,8 @@ async function finish(ctx, state, segment) {
     if (state.terminal?.turnId === pending.turnId) delete state.terminal;
     if (pending.goalDirty) segment.goalDirty = true;
     if (pending.display) (segment.display ??= []).push(pending.display);
+  } else if (state.terminal?.turnId === pending.turnId) {
+    state.terminal = { ...state.terminal, refusalAnchor: [...(state.terminal.refusalAnchor ?? []), ...pending.keys] };
   }
   delete segment.pendingSync;
   save(dir, threadId, state);
@@ -254,7 +267,8 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
       ? { ...entry, refusal: { provider: 'google' } } : entry);
     const batches = planInjectBatches(fromStep, rows.length, entries,
       batchEntries => toInjectItems({ ...history, entries: batchEntries }), chunkLimits);
-    const anchorKeys = [...(refusalAnchor ?? state.terminal?.refusalAnchor ?? []), ...batches.flatMap(batch => batch.items.map(syncKey))];
+    const priorAnchor = (state.terminal?.turnId === turnId ? state.terminal.refusalAnchor : undefined) ?? refusalAnchor ?? [];
+    const anchorKeys = [...priorAnchor, ...batches.flatMap(batch => batch.items.map(syncKey))];
     if (display && refused && lastReply && anchorKeys.length) {
       display.refusal = { anchor: anchorKeys, content: lastReply.content };
     }
@@ -267,9 +281,6 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
       segment.syncedStepCount = end;
       save(ctx.dir, ctx.threadId, state);
       return;
-    }
-    if (batches.length > 1 && state.terminal?.turnId === turnId) {
-      state.terminal = { ...state.terminal, refusalAnchor: anchorKeys };
     }
     for (const batch of batches) {
       const bytes = await prepareSyncThread(ctx);
