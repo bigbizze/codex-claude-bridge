@@ -161,7 +161,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
     // Codex 0.174 compares the server default provider (config/read without a cwd) with the
     // provider of a new or resumed thread, and drops the account details when they differ.
-    if (method === 'config/read' && !params.cwd && threads.get(openedThread)?.choice) {
+    if (method === 'config/read' && !params.cwd && attached.has(openedThread) && threads.get(openedThread)?.choice) {
       const result = await call(method, params);
       reply(id, result?.config ? { ...result, config: { ...result.config, model_provider: 'antigravity' } } : result);
       return true;
