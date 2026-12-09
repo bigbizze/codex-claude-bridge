@@ -116,7 +116,7 @@ for (const unsubscribe of [false, true]) test(
     error => error.code === -32600 && error.data === undefined);
   await assert.rejects(router.handle({ id: 7, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId } }),
     error => error.code === -32600 && error.data.codexErrorInfo.activeTurnNotSteerable.turnKind === 'review');
-  for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert']) {
+  for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'turn/settings/update', 'thread/fork', 'thread/revert', 'thread/goal/set', 'thread/goal/clear']) {
     await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn/);
   }
   const compact = router.handle({ id: 2, method: 'thread/compact/start', params: { threadId: id } })
@@ -134,6 +134,11 @@ for (const unsubscribe of [false, true]) test(
   assert.deepEqual(readState(dir, id).segments, []);
   assert.equal(forwardedEarly, false);
   assert.deepEqual(events.slice(-2), ['turn/completed', 'compact']);
+  await assert.rejects(router.handle({ id: 8, method: 'thread/goal/set', params: { threadId: id, status: 'active' } }), /Select a Codex or Claude model/);
+  await assert.rejects(router.handle({ id: 9, method: 'thread/goal/set', params: { threadId: id, objective: 'Run overnight' } }), /Select a Codex or Claude model/);
+  assert.equal(await router.handle({ id: 10, method: 'thread/goal/set', params: { threadId: id, status: 'paused' } }), false);
+  assert.equal(await router.handle({ id: 11, method: 'thread/goal/clear', params: { threadId: id } }), false);
+  assert.equal(await router.handle({ id: 12, method: 'thread/goal/get', params: { threadId: id } }), false);
 });
 
 test('Gemini model listing retains pagination and other provider filters pass through', async () => {

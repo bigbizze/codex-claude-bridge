@@ -29,7 +29,7 @@ function installation(options) {
   const bytes = readFileSync(binary);
   const version = execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim();
   const binaryHash = hash(bytes);
-  const adapterHash = ['descriptors', 'store', 'import', 'export', 'guard', 'acp-check', '../../image-data'].map(name =>
+  const adapterHash = ['descriptors', 'store', 'import', 'export', 'guard', 'acp-check', '../../image-data', '../../history'].map(name =>
     hash(readFileSync(new URL('./' + name + '.mjs', import.meta.url))));
   const key = hash(JSON.stringify([binaryHash, schema, fields, importerVersion, adapterHash]));
   const root = options.stateDir ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'codex-claude-bridge', 'agy-verified');
@@ -103,13 +103,14 @@ function fixtures() {
   const user = message('user', 'Read the fixture.');
   const withImage = { ...user, content: [...user.content, image] };
   const imageOnly = { kind: 'message', role: 'user', content: [image] };
+  const goal = { kind: 'goal_objective', content: [{ kind: 'text', text: 'Complete the fixture goal.' }] };
   const call = { kind: 'tool_call', callId: 'bridge-fixture', name: 'read_file', arguments: { encoding: 'json', value: '{"Path":"fixture.txt"}' } };
   const result = { kind: 'tool_result', callId: call.callId, content: [{ kind: 'text', text: 'fixture result' }] };
   const tools = ['exec_command', 'apply_patch', 'run_command', 'read_file'].flatMap((name, index) => {
     const callId = 'check-' + index;
     return [{ ...call, name, callId }, { ...result, callId, content: [{ kind: 'text', text: name === 'read_file' ? '' : 'ok' }] }];
   });
-  return [[user, message('assistant', 'Calling tool.'), ...tools, message('assistant', 'Finished.'), user, message('assistant', 'Next turn.')], [user, message('assistant', 'Fixture answer.')],
+  return [[user, message('assistant', 'Calling tool.'), ...tools, message('assistant', 'Finished.'), user, message('assistant', 'Next turn.')], [user, goal, message('assistant', 'Fixture answer.')],
     [withImage, message('assistant', 'Image answer.'), message('assistant', 'Calling tool.'), imageOnly, message('assistant', 'Second image answer.')],
     [user, call, result], [user, call],
     Array.from({ length: 128 }, (_, index) => message(index % 2 ? 'assistant' : 'user', 'Replay fixture ' + index))];

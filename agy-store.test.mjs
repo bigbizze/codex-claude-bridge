@@ -69,6 +69,22 @@ test('Gemini import retains same-provider refusals and the ordinary text of mixe
   assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'opaque' }, refusal] }])), /requires text/);
 });
 
+test('Gemini import projects Codex goal objectives and agent messages as user context', () => {
+  const goal = { kind: 'goal_objective', content: [{ kind: 'text', text: 'Finish the release.' }, { kind: 'image', url: 'data:image/png;base64,AA==' }] };
+  const agentPlain = { kind: 'agent_message', content: [{ kind: 'text', text: 'From /root: ' }, { kind: 'opaque', value: { type: 'encrypted_content', encrypted_content: 'check tests' } }] };
+  const agentEncrypted = { kind: 'agent_message', content: [{ kind: 'text', text: 'From /root: ' }, { kind: 'opaque', value: { type: 'encrypted_content', encrypted_content: 'gAAAAABtestciphertext==' } }] };
+  const plan = planImport(history([message('assistant', 'Before goal.'), goal, message('assistant', 'After goal.'), agentPlain, agentEncrypted]));
+  assert.equal(plan.steps[1].userInput.userResponse, 'Goal objective update:\nFinish the release.');
+  assert.deepEqual(plan.steps[1].userInput.media.map(media => media.mimeType), ['image/png']);
+  assert.deepEqual(plan.replay.slice(0, 3), [
+    { kind: 'assistant', text: 'Before goal.' },
+    { kind: 'user', text: 'Goal objective update:\nFinish the release.' },
+    { kind: 'assistant', text: 'After goal.' },
+  ]);
+  assert.equal(plan.steps[3].userInput.userResponse, 'From /root: check tests');
+  assert.match(plan.steps[4].userInput.userResponse, /encrypted for OpenAI models/);
+});
+
 test('installed agy replays imported fixtures and rejects a changed cached template',
   { skip: process.env.CODEX_AGY_INTEGRATION !== '1' }, async t => {
     const stateDir = workspace(t);

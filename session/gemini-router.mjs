@@ -211,12 +211,14 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         }
         throw notSteerable();
       }
-      if (['thread/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start'].includes(method) || method === 'thread/resume' && !shared ||
+      if (['thread/settings/update', 'turn/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start', 'thread/goal/set', 'thread/goal/clear'].includes(method) || method === 'thread/resume' && !shared ||
           method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {
         throw new Error('Finish or interrupt the active Gemini turn first');
       }
     }
-    if (thread.choice && method === 'review/start') throw new Error('Select a Codex or Claude model for this command');
+    if (thread.choice && (method === 'review/start' || (method === 'thread/goal/set' && (params.status == null || params.status === 'active')))) {
+      throw new Error('Select a Codex or Claude model for this command');
+    }
     if (method === 'thread/settings/update') {
       const model = selected(params) ?? thread.choice?.model;
       if (isGemini(model)) {

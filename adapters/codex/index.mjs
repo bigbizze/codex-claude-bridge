@@ -14,7 +14,8 @@ import { recoverTerminal } from '../../session/gemini-turn.mjs';
 import { createWarnings } from '../../warnings.mjs';
 
 const historyWrites = new Set(['turn/start', 'turn/steer', 'review/start', 'thread/queue/start',
-  'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items']);
+  'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items',
+  'thread/goal/set', 'thread/goal/clear']);
 
 function userThread(params) {
   return !params.ephemeral && !params.experimentalPredictionMode && (!params.threadSource || params.threadSource === 'user');
@@ -137,7 +138,7 @@ export function routeCodex(socket, options, transport) {
             params = byId;
           }
         }
-        if (options.shared && method === 'thread/settings/update' && gemini?.isRunning(params?.threadId)) {
+        if (options.shared && ['thread/settings/update', 'turn/settings/update'].includes(method) && gemini?.isRunning(params?.threadId)) {
           throw new Error('Finish or interrupt the active Gemini turn first');
         }
         if (gemini && await gemini.handle(message)) return;
