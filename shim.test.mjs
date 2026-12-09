@@ -116,7 +116,7 @@ for (const unsubscribe of [false, true]) test(
     error => error.code === -32600 && error.data === undefined);
   await assert.rejects(router.handle({ id: 7, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId } }),
     error => error.code === -32600 && error.data.codexErrorInfo.activeTurnNotSteerable.turnKind === 'review');
-  for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert']) {
+  for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'turn/settings/update', 'thread/fork', 'thread/revert', 'thread/goal/set', 'thread/goal/clear']) {
     await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn/);
   }
   const compact = router.handle({ id: 2, method: 'thread/compact/start', params: { threadId: id } })
@@ -234,6 +234,52 @@ test('pipelined turn uses the native model after a switch and receives one nativ
     if (msg.id === 3) { assert.equal(msg.result.routed, 'native'); break; }
   }
   assert.deepEqual(settings, ['native']);
+});
+
+test('a goal on a Gemini thread cannot become active, from any connection', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'bridge-goal-'));
+  const path = join(cwd, 'rpc');
+  const id = randomUUID(), model = 'gemini/test';
+  const fixture = `
+    const lines = require('node:readline').createInterface({ input: process.stdin });
+    const send = msg => console.log(JSON.stringify(msg));
+    let goal = null;
+    lines.on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'thread/start') send({ id, result: { model: 'native', cwd: process.cwd(), thread: { id: process.env.FIXTURE_THREAD } } });
+      if (method === 'thread/goal/get') send({ id, result: { goal } });
+      if (method === 'thread/goal/set') { goal = { status: params.status ?? goal?.status ?? 'active' }; send({ id, result: { goal } }); }
+    });
+  `;
+  const close = await listenShim(path, ['-e', fixture], { cwd, env: { FIXTURE_THREAD: id, CODEX_PI_STATE_KEY_FILE: join(cwd, 'key') },
+    gemini: { families: [{ model, ids: { low: 'low' } }] } }, process.execPath);
+  t.after(async () => { await close(); await rm(cwd, { recursive: true, force: true }); });
+  const connect = async () => {
+    const socket = new WebSocket(`ws+unix://${path}:/rpc`);
+    await once(socket, 'open');
+    let next = 0;
+    const request = (method, params) => new Promise(resolve => {
+      const id = ++next;
+      socket.on('message', function listener(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.id === id) { socket.off('message', listener); resolve(msg); }
+      });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+    return { request, close: async () => { socket.close(); await once(socket, 'close'); } };
+  };
+  const owner = await connect();
+  assert.equal((await owner.request('thread/start', { model })).result.model, model);
+  const goalSet = async (connection, params) => connection.request('thread/goal/set', { threadId: id, ...params });
+  assert.match((await goalSet(owner, { objective: 'Ship it' })).error.message, /Select a Codex or Claude model/);
+  await owner.close();
+  // A connection that never opened the thread still sees its Gemini selection.
+  const other = await connect();
+  assert.match((await goalSet(other, { objective: 'Ship it' })).error.message, /Select a Codex or Claude model/);
+  assert.match((await goalSet(other, { status: 'active' })).error.message, /Select a Codex or Claude model/);
+  assert.equal((await goalSet(other, { objective: 'Ship it', status: 'paused' })).result.goal.status, 'paused');
+  assert.equal((await goalSet(other, { tokenBudget: 5000 })).result.goal.status, 'paused');
+  assert.match((await goalSet(other, { status: 'active' })).error.message, /Select a Codex or Claude model/);
 });
 
 test('a failed resume cannot receive or answer a Gemini approval; a successful retry can', async t => {

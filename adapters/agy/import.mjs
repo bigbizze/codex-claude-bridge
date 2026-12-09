@@ -1,5 +1,6 @@
 import { statuses, stepTypes } from './descriptors.mjs';
 import { parseImageData } from '../../image-data.mjs';
+import { agentMessageText } from '../../agent-message.mjs';
 
 export const unknownOutcome = 'The tool outcome is unknown.';
 const done = statuses.CORTEX_STEP_STATUS_DONE;
@@ -32,6 +33,18 @@ export function planImport(history) {
   const calls = new Map();
   const answered = new Set();
   let origin, assistantSpoke = false;
+  function userMessage(parts) {
+    const images = parts.filter(part => part.kind === 'image');
+    const text = textOf(parts.filter(part => part.kind !== 'image'));
+    if (!text && !images.length) throw new Error('Cannot replay an empty message');
+    steps.push({ type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done,
+      userInput: { userResponse: text, items: text ? [{ text }] : [], media: images.map(mediaOf) } });
+    // session/load replays no chunk for an image-only user step, and the assistant separator continues across it.
+    if (text) {
+      replay.push({ kind: 'user', text });
+      assistantSpoke = false;
+    }
+  }
   function result(call, text, failed) {
     const args = JSON.parse(call.argumentsJson);
     steps.push({ type: stepTypes.CORTEX_STEP_TYPE_GENERIC, status: failed ? error : done, metadata: { toolCall: call },
@@ -52,19 +65,21 @@ export function planImport(history) {
         : entry.content.filter(part => part.kind !== 'refusal');
       if (!ownRefusal && entry.role === 'assistant' &&
         ((!parts.length && parts.length !== entry.content.length) || (entry.refusal && parts.length === entry.content.length))) continue;
-      const user = entry.role === 'user';
-      const images = user ? parts.filter(part => part.kind === 'image') : [];
-      const text = textOf(parts.filter(part => !user || part.kind !== 'image'));
-      if (!text && !images.length) throw new Error('Cannot replay an empty message');
-      steps.push(user ? { type: stepTypes.CORTEX_STEP_TYPE_USER_INPUT, status: done,
-        userInput: { userResponse: text, items: text ? [{ text }] : [], media: images.map(mediaOf) } }
-        : { type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE, status: done, plannerResponse: { response: text } });
-      // session/load replays no chunk for an image-only user step, and the assistant separator continues across it.
-      if (text) {
+      if (entry.role === 'user') {
+        userMessage(parts);
+      } else {
+        const text = textOf(parts);
+        if (!text) throw new Error('Cannot replay an empty message');
+        steps.push({ type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE, status: done, plannerResponse: { response: text } });
         // ACP separates successive assistant messages in a user turn with a blank line.
-        replay.push({ kind: entry.role, text: !user && assistantSpoke ? '\n\n' + text : text });
-        assistantSpoke = !user;
+        replay.push({ kind: 'assistant', text: assistantSpoke ? '\n\n' + text : text });
+        assistantSpoke = true;
       }
+    } else if (entry.kind === 'goal_objective') {
+      const hasText = entry.content.some(part => part.kind === 'text' && part.text);
+      userMessage([{ kind: 'text', text: hasText ? 'Goal objective update:\n' : 'Goal objective update:' }, ...entry.content]);
+    } else if (entry.kind === 'agent_message') {
+      userMessage([{ kind: 'text', text: agentMessageText(entry.content) }]);
     } else if (entry.kind === 'tool_call') {
       const call = toolCall(entry);
       if (!call.id || !call.name || calls.has(call.id)) throw new Error('Invalid or duplicate tool call');

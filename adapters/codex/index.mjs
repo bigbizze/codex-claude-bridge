@@ -14,7 +14,8 @@ import { recoverTerminal } from '../../session/gemini-turn.mjs';
 import { createWarnings } from '../../warnings.mjs';
 
 const historyWrites = new Set(['turn/start', 'turn/steer', 'review/start', 'thread/queue/start',
-  'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items']);
+  'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items',
+  'thread/goal/set', 'thread/goal/clear']);
 
 function userThread(params) {
   return !params.ephemeral && !params.experimentalPredictionMode && (!params.threadSource || params.threadSource === 'user');
@@ -137,7 +138,7 @@ export function routeCodex(socket, options, transport) {
             params = byId;
           }
         }
-        if (options.shared && method === 'thread/settings/update' && gemini?.isRunning(params?.threadId)) {
+        if (options.shared && ['thread/settings/update', 'turn/settings/update'].includes(method) && gemini?.isRunning(params?.threadId)) {
           throw new Error('Finish or interrupt the active Gemini turn first');
         }
         if (gemini && await gemini.handle(message)) return;
@@ -205,6 +206,11 @@ export function routeCodex(socket, options, transport) {
           if (gemini?.isRunning(params.threadId)) throw new Error('Finish or interrupt the active Gemini turn first');
           if (syncInProgress(ledgerDir, params.threadId)) throw new Error('Gemini sync in progress for this thread');
           if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
+          // Codex keeps the current status when the request omits it, and makes a new goal active.
+          if (method === 'thread/goal/set' && state.selection &&
+              (params.status ?? (await call('thread/goal/get', { threadId: params.threadId })).goal?.status ?? 'active') === 'active') {
+            throw new Error('Select a Codex or Claude model for this command');
+          }
           if (method === 'thread/fork' || method === 'thread/revert') {
             if (method === 'thread/revert') {
               const base = await changeHistory(ledgerDir, method, params, call);
