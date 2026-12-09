@@ -492,6 +492,13 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const collaborationMode = params.collaborationMode && { ...params.collaborationMode, settings: { ...params.collaborationMode.settings, model } };
       reply(id, await call(method, { ...params, model, collaborationMode })); return true;
     }
+    if (!thread && ['thread/goal/set', 'thread/goal/clear'].includes(method) && validId(params.threadId) && !helpers.has(params.threadId)) {
+      const state = readState(dir, params.threadId);
+      if (running.has(params.threadId) || activatingGoals.has(params.threadId) || threads.get(params.threadId)?.choice ||
+          state.selection || state.goalRun || state.goalUsageOffset) {
+        rejectGoal(params.threadId, 'Resume the Codex thread before updating its goal');
+      }
+    }
     if (!thread) return false;
     const active = running.get(params.threadId);
     if (method === 'thread/unsubscribe') {
@@ -525,8 +532,12 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         if (active.isGoal && params.status === 'paused') {
           active.controller.abort();
           await active.done;
+          const unrecovered = Boolean(pendingSegment(dir, params.threadId) || readState(dir, params.threadId).terminal);
+          if (!unrecovered && readState(dir, params.threadId).goalRun) {
+            await reconcileGoalRun(params.threadId, call);
+          }
           if (params.objective != null || params.tokenBudget !== undefined) {
-            if (pendingSegment(dir, params.threadId) || readState(dir, params.threadId).terminal) {
+            if (unrecovered) {
               rejectGoal(params.threadId, 'Gemini goal paused, but edits could not be saved until Gemini history sync recovers');
             }
             const updated = await call('thread/goal/set', {

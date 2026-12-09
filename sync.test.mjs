@@ -256,14 +256,16 @@ test('cutGeminiHistory scopes goalUsageOffset to deferGoalContinuation, omits go
   assert.equal(noDeferState.segments[1].goalDirty, undefined);
   assert.equal(noDeferState.segments[1].agyConversationId, undefined);
 
-  // Success path: strips artifact entries, drops goalDirty, updates conversation ID and step counts, copies offset on deferGoalContinuation.
+  // Success path: strips artifact entries, drops goalDirty, updates cwd/conversation ID/step counts, copies offset on deferGoalContinuation.
+  const forkCwd = join(dir, 'fork-cwd');
   let importedEntries;
   await cutGeminiHistory(dir, source, forkDefer, [], false, {
-    deferGoalContinuation: true, cwd: dir, home: dir, stateDir: dir,
+    deferGoalContinuation: true, cwd: forkCwd, home: dir, stateDir: dir,
     exportConv: async id => {
       assert.equal(id, activeDirtyId);
       return {
         version: 1, scope: 'request',
+        source: { format: 'agy-steps', value: [{ idx: 0 }, { idx: 1 }, { idx: 2 }] },
         entries: [
           { kind: 'message', role: 'user', content: text('/goal hi') },
           { kind: 'artifact', provider: 'google' },
@@ -271,7 +273,8 @@ test('cutGeminiHistory scopes goalUsageOffset to deferGoalContinuation, omits go
         ],
       };
     },
-    importConv: async cleaned => {
+    importConv: async (cleaned, opts) => {
+      assert.equal(opts.cwd, forkCwd);
       importedEntries = cleaned.entries;
       return { conversationId: rebuiltId, importedStepCount: 2 };
     },
@@ -281,8 +284,22 @@ test('cutGeminiHistory scopes goalUsageOffset to deferGoalContinuation, omits go
   assert.deepEqual(deferState.goalUsageOffset, offset);
   assert.equal(deferState.segments[0].agyConversationId, undefined);
   assert.equal(deferState.segments[1].goalDirty, undefined);
+  assert.equal(deferState.segments[1].cwd, forkCwd);
   assert.equal(deferState.segments[1].agyConversationId, rebuiltId);
   assert.equal(deferState.segments[1].importedStepCount, 2);
   assert.equal(deferState.segments[1].syncedStepCount, 2);
   assert.equal(importedEntries.some(e => e.kind === 'artifact'), false);
+
+  // Unsynced trailing rows (idx >= syncedStepCount) fall back to agyConversationId: undefined instead of baking unsynced steps.
+  const forkUnsynced = randomUUID();
+  await cutGeminiHistory(dir, source, forkUnsynced, [], false, {
+    deferGoalContinuation: false, cwd: dir, home: dir, stateDir: dir,
+    exportConv: async () => ({
+      version: 1, scope: 'request',
+      source: { format: 'agy-steps', value: [{ idx: 0 }, { idx: 3 }] },
+      entries: [{ kind: 'message', role: 'user', content: text('unsynced') }],
+    }),
+    importConv: async () => { throw new Error('must not import unsynced conversation'); },
+  });
+  assert.equal(readState(dir, forkUnsynced).segments[1].agyConversationId, undefined);
 });

@@ -69,10 +69,14 @@ export async function cutGeminiHistory(dir, source, target, cutAnchors, helper =
         if (segment.goalDirty) {
           const agyOpts = { home, ...(stateDir && { stateDir }) };
           const exported = await exportConv(segment.agyConversationId, agyOpts);
+          if (exported.source?.value?.some(row => row.idx >= segment.syncedStepCount)) {
+            throw new Error('Unsynced Antigravity steps');
+          }
+          const targetCwd = cwd ?? segment.cwd;
           const cleaned = { ...exported, entries: exported.entries.filter(entry => entry.kind !== 'artifact') };
-          const rebuilt = await importConv(cleaned, { ...agyOpts, cwd: cwd ?? segment.cwd });
+          const rebuilt = await importConv(cleaned, { ...agyOpts, cwd: targetCwd });
           const { goalDirty: _dropped, ...cleanSegment } = segment;
-          kept[index] = { ...cleanSegment, agyConversationId: rebuilt.conversationId,
+          kept[index] = { ...cleanSegment, cwd: targetCwd, agyConversationId: rebuilt.conversationId,
             importedStepCount: rebuilt.importedStepCount, syncedStepCount: rebuilt.importedStepCount };
         } else {
           kept[index] = { ...segment, agyConversationId: await copyConversation(home, segment.agyConversationId) };

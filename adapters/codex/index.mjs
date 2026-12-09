@@ -249,7 +249,11 @@ export function routeCodex(socket, options, transport) {
             const geminiModel = params.model?.startsWith('gemini/');
             const forwarded = gemini && (geminiModel || params.modelProvider === 'antigravity')
               ? { ...params, model: geminiModel ? null : params.model, modelProvider: null } : params;
-            const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call);
+            const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call, targetId => {
+              openedId = targetId;
+              holdThreadId = targetId;
+              heldGoalUpdates.set(holdThreadId, { latest: null });
+            });
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
@@ -267,7 +271,14 @@ export function routeCodex(socket, options, transport) {
               }
             }
             if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
-            send({ id, result }); return;
+            send({ id, result });
+            if (holdThreadId) {
+              const held = heldGoalUpdates.get(holdThreadId)?.latest;
+              heldGoalUpdates.delete(holdThreadId);
+              holdThreadId = undefined;
+              if (held) send(gemini ? gemini.notification(held) : held);
+            }
+            return;
           }
           if (options.shared?.writers.has(params.threadId)) {
             send({ id, result: await call(method, params) }); return;

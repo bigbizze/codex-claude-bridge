@@ -471,6 +471,23 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   );
   assert.equal(readState(dir, id).goalUsageOffset.tokensUsed, 300);
 
+  // Unattached connection cannot bypass Gemini routing via thread/goal/set or thread/goal/clear.
+  const unattached = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal: true } },
+    dir,
+    send: () => {},
+    call: async () => { throw new Error('must not forward unattached goal write to Backend A'); },
+  });
+  t.after(async () => { await unattached.close(); });
+  await assert.rejects(
+    unattached.handle({ id: 99, method: 'thread/goal/set', params: { threadId: id, objective: 'Bypass', status: 'active' } }),
+    /Resume the Codex thread before updating its goal/,
+  );
+  await assert.rejects(
+    unattached.handle({ id: 100, method: 'thread/goal/clear', params: { threadId: id } }),
+    /Resume the Codex thread before updating its goal/,
+  );
+
   // When Codex clear succeeds, local goalUsageOffset and goalRun are cleared.
   assert.equal(await router.handle({ id: 16, method: 'thread/goal/clear', params: { threadId: id } }), true);
   assert.equal(readState(dir, id).goalUsageOffset, null);
@@ -695,9 +712,15 @@ test('cold resume holds thread/goal/updated until after reconcile, keeps native 
   await new Promise(resolve => setTimeout(resolve, 40));
   assert.ok(received.some(m => m.method === 'warning' && m.params.threadId === id2 && /active Codex goal/.test(m.params.message)));
 
-  // Fork with deferGoalContinuation: true opened on Gemini pauses the copied active goal with origin: 'automatic'.
+  // Fork with deferGoalContinuation: true opened on Gemini pauses the copied active goal with origin: 'automatic'
+  // and holds thread/goal/updated until AFTER the thread/fork reply is delivered.
   const res3 = await rpc(3, 'thread/fork', { threadId: id2, model, deferGoalContinuation: true });
   assert.equal(res3.result.model, model);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const reply3Idx = received.findIndex(m => m.id === 3);
+  const forkGoalUpdateIdx = received.findIndex(m => m.method === 'thread/goal/updated' && m.params.threadId === forkId);
+  assert.ok(reply3Idx >= 0 && forkGoalUpdateIdx > reply3Idx);
+  assert.equal(received[forkGoalUpdateIdx].params.goal.status, 'paused');
   const forkGoal = await rpc(4, 'thread/goal/get', { threadId: forkId });
   assert.equal(forkGoal.result.goal.status, 'paused');
 });

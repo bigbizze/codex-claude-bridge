@@ -10,11 +10,31 @@ export function buildGoalPrompt(objective, { resume = false } = {}) {
 
 export function stripCodeForMarkers(text) {
   if (typeof text !== 'string' || !text) return '';
-  // Strip fenced code blocks (3+ backticks or tildes) and variable-length inline backtick spans.
-  return text
-    .replace(/(?<!`)(`{3,})(?!`)[\s\S]*?(?<!`)\1(?!`)/g, '')
-    .replace(/(?<!~)(~{3,})(?!~)[\s\S]*?(?<!~)\1(?!~)/g, '')
-    .replace(/(?<!`)(`+)(?!`)(?:(?!(?<!`)\1(?!`))[^\n])*?(?<!`)\1(?!`)/g, '');
+  const paragraphs = [];
+  let current = [];
+  let fence = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (fence) {
+      const closeRe = new RegExp(`^[ \\t]{0,3}${fence.char}{${fence.len},}[ \\t]*$`);
+      if (closeRe.test(line)) fence = null;
+      continue;
+    }
+    const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+      if (current.length) { paragraphs.push(current.join('\n')); current = []; }
+      fence = { char: open[1][0], len: open[1].length };
+      continue;
+    }
+    if (/^[ \t]*$/.test(line)) {
+      if (current.length) { paragraphs.push(current.join('\n')); current = []; }
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length) paragraphs.push(current.join('\n'));
+  return paragraphs.map(paragraph =>
+    paragraph.replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, ''),
+  ).join('\n\n');
 }
 
 export function parseGoalMarkers(text) {
@@ -157,7 +177,7 @@ export function trackGoalUpdate(monitor, update) {
     const liveTokens = monitor.liveTokens + update.used;
     let idleSteps = monitor.idleSteps;
     let deferredIdleCheck = monitor.deferredIdleCheck;
-    let deferredToolIds = monitor.deferredToolIds;
+    const deferredToolIds = [...monitor.pendingToolIds];
     let cancelReason = null;
     if (monitor.tokenBudget != null && (monitor.baseTokensUsed + liveTokens) >= monitor.tokenBudget) {
       cancelReason = 'budgetLimited';
@@ -167,17 +187,13 @@ export function trackGoalUpdate(monitor, update) {
       const markers = parseGoalMarkers(monitor.stepText);
       if (markers.complete || markers.cancelled) {
         deferredIdleCheck = false;
-        deferredToolIds = [];
       } else if (monitor.sawCompletedTool) {
         idleSteps = 0;
         deferredIdleCheck = false;
-        deferredToolIds = [];
       } else if (monitor.pendingToolIds.length > 0) {
         deferredIdleCheck = true;
-        deferredToolIds = [...monitor.pendingToolIds];
       } else {
         idleSteps += 1;
-        deferredToolIds = [];
         if (idleSteps >= 3) cancelReason = 'noProgress';
       }
     }

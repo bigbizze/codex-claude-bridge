@@ -136,6 +136,18 @@ test('trackGoalUpdate defers idle checks for pending tools, counts failed tools,
   step = trackGoalUpdate(step.monitor, { sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'failed' });
   assert.equal(step.cancelReason, 'noProgress');
 
+  // Parallel tool calls: t1 completes before usage_update while t2 completes after usage_update.
+  // t2's late completion must NOT leak sawCompletedTool into the next step.
+  let m3 = createGoalMonitor();
+  m3 = trackGoalUpdate(m3, { sessionUpdate: 'tool_call', toolCallId: 'p1', status: 'in_progress' }).monitor;
+  m3 = trackGoalUpdate(m3, { sessionUpdate: 'tool_call', toolCallId: 'p2', status: 'in_progress' }).monitor;
+  m3 = trackGoalUpdate(m3, { sessionUpdate: 'tool_call_update', toolCallId: 'p1', status: 'completed' }).monitor;
+  m3 = trackGoalUpdate(m3, { sessionUpdate: 'usage_update', used: 10 }).monitor;
+  m3 = trackGoalUpdate(m3, { sessionUpdate: 'tool_call_update', toolCallId: 'p2', status: 'completed' }).monitor;
+  assert.equal(m3.sawCompletedTool, false);
+  m3 = trackGoalUpdate(m3, { sessionUpdate: 'usage_update', used: 10 }).monitor;
+  assert.equal(m3.idleSteps, 1);
+
   // Step 3 with <!-- GOAL_COMPLETE --> in stepText does NOT trigger noProgress.
   let m2 = createGoalMonitor();
   m2 = trackGoalUpdate(m2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step 1' } }).monitor;
@@ -174,13 +186,19 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
     { status: 'paused', dirtySegment: false, tokensDelta: 40, durationSeconds: 3, warning: null },
   );
 
-  // Markers inside fenced (3+ backticks/tildes) or multi-backtick inline code are ignored -> fail-closed paused + dirtySegment: true.
+  // Markers inside fenced (3+ backticks/tildes, unclosed, longer closing fence, inline fence mention)
+  // or multi-backtick / multi-line inline code are ignored -> fail-closed paused + dirtySegment: true.
   for (const text of [
     'Use `<!-- GOAL_COMPLETE -->` when done.',
     'Use ``<!-- GOAL_COMPLETE -->`` when done.',
     'Use `` `<!-- GOAL_COMPLETE -->` `` when done.',
+    'Span across\n`line 1\n<!-- GOAL_COMPLETE -->`',
     '```html\n<!-- GOAL_COMPLETE -->\n```',
+    '```html\n<!-- GOAL_COMPLETE -->\n`````',
+    '```html\n<!-- GOAL_COMPLETE -->',
     '````md\n```\n<!-- GOAL_COMPLETE -->\n```\n````',
+    'Fences can use `~~~`:\n~~~html\n<!-- GOAL_COMPLETE -->\n~~~',
+    'We ignore `` ``` `` blocks:\n```html\n<!-- GOAL_COMPLETE -->\n```',
     '~~~\n<!-- GOAL_CANCELLED -->\n~~~',
   ]) {
     assert.equal(parseGoalMarkers(text).complete, false);
@@ -189,6 +207,9 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
     assert.equal(out.status, 'paused');
     assert.equal(out.dirtySegment, true);
   }
+  // A genuine marker between two ~~~ blocks that contain triple-backticks must remain intact.
+  const betweenFences = '~~~\n```\n~~~\nAll done <!-- GOAL_COMPLETE -->\n~~~\n```\n~~~';
+  assert.equal(parseGoalMarkers(betweenFences).complete, true);
   assert.equal(stripCodeForMarkers('ok `code` end'), 'ok  end');
 
   // Final item is dynamicToolCall -> ignored, fail-closed.
