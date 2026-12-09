@@ -135,7 +135,7 @@ export async function verifyInstallation(options = {}) {
     await acpCheck(facts, home, home, async (call, _caps, waitUpdate) => {
       const { result } = await call('session/new', { cwd: home, mcpServers: [] });
       const commands = await waitUpdate(result.sessionId, update => update.sessionUpdate === 'available_commands_update', 2000);
-      supportsGoal = Boolean(commands.availableCommands?.some(cmd => cmd.name === 'goal'));
+      supportsGoal = Boolean(commands?.availableCommands?.some(cmd => cmd.name === 'goal'));
       const file = databasePath(home, result.sessionId);
       const deadline = Date.now() + 5000;
       while (!existsSync(file) && Date.now() < deadline) await delay(50, undefined, { signal: options.signal });

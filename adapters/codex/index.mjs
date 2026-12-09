@@ -8,6 +8,7 @@ import { displaySegments, pendingSegment, readState, syncInProgress } from '../.
 import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
 import { pickerPage, revertedTimeline, timelineRequest } from './timeline.mjs';
+import { readOptionalGoal } from '../../session/gemini-goal.mjs';
 import { geminiRouting } from '../../session/gemini-router.mjs';
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
@@ -201,7 +202,7 @@ export function routeCodex(socket, options, transport) {
           if (gemini && method === 'thread/resume' && !gemini.isRunning(thread.id) && userThread(base.thread)) {
             const wantsGemini = selection.model?.startsWith('gemini/') || (!selection.model && readState(ledgerDir, thread.id).selection);
             if (wantsGemini) {
-              const { goal } = await call('thread/goal/get', { threadId: thread.id });
+              const goal = await readOptionalGoal(call, thread.id);
               if (goal?.status === 'active') {
                 openSelection = { ...selection, model: base.model ?? '__native__' };
                 activeGoalWarning = 'Thread resumed with an active Codex goal; pause it before switching to Gemini';
@@ -265,7 +266,7 @@ export function routeCodex(socket, options, transport) {
             if (socket.readyState !== socket.OPEN) return;
             const result = gemini ? gemini.opened(method, params, base) : base;
             if (gemini && params.deferGoalContinuation && result.model?.startsWith('gemini/')) {
-              const { goal } = await call('thread/goal/get', { threadId: openedId });
+              const goal = await readOptionalGoal(call, openedId);
               if (goal?.status === 'active') {
                 await call('thread/goal/set', { threadId: openedId, status: 'paused', origin: 'automatic' });
               }

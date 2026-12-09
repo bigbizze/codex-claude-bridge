@@ -400,6 +400,13 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   assert.equal(calls.some(c => c.method === 'thread/goal/set'), false);
   turnsList = [];
 
+  codexGoal = { createdAt: 1234, tokensUsed: 90, tokenBudget: 100, status: 'budgetLimited', objective: 'Ship feature' };
+  updateThreadState(dir, id, { goalUsageOffset: { createdAt: 1234, tokensUsed: 10 } });
+  await assert.rejects(router.handle({ id: 'resume', method: 'thread/goal/set', params: { threadId: id, status: 'active' } }), /reached its token budget/);
+  assert.equal(calls.some(c => c.method === 'thread/goal/set'), false);
+  codexGoal = null;
+  updateThreadState(dir, id, { goalUsageOffset: null });
+
   // Activate Gemini /goal on idle thread.
   events.length = 0;
   calls.length = 0;
@@ -502,6 +509,7 @@ test('model switching guards active Codex goals and reconciles stale Gemini goal
   const model = 'gemini/gemini-4-neon';
   const calls = [];
   let codexGoal = { objective: 'Native goal', status: 'active', tokensUsed: 10, timeUsedSeconds: 5, createdAt: 1700000200, updatedAt: 1700000200 };
+  let goalsEnabled = false;
   let turnsList = [{ id: 'native-1', status: 'inProgress' }];
 
   const router = geminiRouting({
@@ -510,7 +518,10 @@ test('model switching guards active Codex goals and reconciles stale Gemini goal
     send: () => {},
     call: async (method, params) => {
       calls.push({ method, params });
-      if (method === 'thread/goal/get') return { goal: codexGoal };
+      if (method === 'thread/goal/get') {
+        if (!goalsEnabled) throw new Error('goals feature is disabled');
+        return { goal: codexGoal };
+      }
       if (method === 'thread/turns/list') return { data: turnsList };
       if (method === 'thread/goal/set') {
         codexGoal = { ...codexGoal, ...params };
@@ -522,6 +533,11 @@ test('model switching guards active Codex goals and reconciles stale Gemini goal
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
 
   router.opened('thread/start', {}, { thread: { id }, model: 'anthropic/claude', cwd: dir });
+
+  await router.handle({ id: 'disabled', method: 'thread/settings/update', params: { threadId: id, model } });
+  assert.equal(readState(dir, id).selection.model, model);
+  await router.handle({ id: 'back', method: 'thread/settings/update', params: { threadId: id, model: 'anthropic/claude' } });
+  goalsEnabled = true;
 
   // Claude -> Gemini rejected while native goal turn is inProgress.
   await assert.rejects(

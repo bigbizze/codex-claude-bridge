@@ -20,6 +20,14 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
   const closed = new Promise(resolve => agent.once('close', resolve));
   const lines = createInterface({ input: agent.stdout })[Symbol.asyncIterator]();
   const bufferedUpdates = [];
+  // If an optional update times out, the next RPC must consume the outstanding read.
+  let pendingLine;
+  async function nextLine(deadline) {
+    pendingLine ??= lines.next();
+    const line = await (deadline ? Promise.race([pendingLine, deadline]) : pendingLine);
+    if (line) pendingLine = undefined;
+    return line;
+  }
   let sequence = 0;
   async function call(method, params, live) {
     const id = ++sequence;
@@ -42,7 +50,7 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
       callSignal?.addEventListener('abort', cancel, { once: true });
       agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       for (;;) {
-        const next = await lines.next();
+        const next = await nextLine();
         if (next.done) throw failure ?? new Error('Antigravity exited during ' + method);
         const message = JSON.parse(next.value);
         if (message.method === 'session/update') {
@@ -67,15 +75,16 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
   async function waitUpdate(sessionId, predicate, timeoutMs = 2000) {
     const matchIndex = bufferedUpdates.findIndex(entry => (entry.sessionId == null || entry.sessionId === sessionId) && predicate(entry.update));
     if (matchIndex >= 0) return bufferedUpdates.splice(matchIndex, 1)[0].update;
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; failure = new Error('Antigravity timeout waiting for update'); agent.kill('SIGKILL'); }, timeoutMs);
+    let timer;
+    const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); });
     const abort = () => { failure = signal.reason; agent.kill('SIGKILL'); };
     try {
       signal?.throwIfAborted();
       signal?.addEventListener('abort', abort, { once: true });
       for (;;) {
-        const next = await lines.next();
-        if (next.done) throw failure ?? new Error(timedOut ? 'Antigravity timeout waiting for update' : 'Antigravity exited while waiting for update');
+        const next = await nextLine(deadline);
+        if (!next) return null;
+        if (next.done) throw failure ?? new Error('Antigravity exited while waiting for update');
         const message = JSON.parse(next.value);
         if (message.method === 'session/update') {
           if ((message.params.sessionId == null || message.params.sessionId === sessionId) && predicate(message.params.update)) return message.params.update;

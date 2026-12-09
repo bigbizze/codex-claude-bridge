@@ -56,6 +56,15 @@ export function isQuotaError(error) {
   return /STOP_REASON_QUOTA_EXHAUSTED|quota[\s_-]*exhausted|rate[\s_-]*limit/i.test(parts);
 }
 
+// Ordinary Gemini operations may inspect a native goal even when the Codex feature is off.
+export async function readOptionalGoal(call, threadId) {
+  try { return (await call('thread/goal/get', { threadId })).goal; }
+  catch (error) {
+    if (error.message === 'goals feature is disabled') return null;
+    throw error;
+  }
+}
+
 export function projectGoal(codexGoal, goalRun, usageOffset, now) {
   if (!codexGoal) return null;
   const offsetApplies = Boolean(usageOffset && usageOffset.createdAt === codexGoal.createdAt);

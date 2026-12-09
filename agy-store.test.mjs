@@ -116,6 +116,7 @@ test('acpCheck preserves ACP error code/data and buffers pre-reply session/updat
     const { result } = await call('session/new', { cwd, mcpServers: [] });
     const update = await waitUpdate(result.sessionId, u => u.sessionUpdate === 'available_commands_update', 1000);
     assert.ok(update.availableCommands.some(c => c.name === 'goal'));
+    assert.equal(await waitUpdate(result.sessionId, () => true, 20), null);
     await assert.rejects(
       call('session/prompt', { sessionId: result.sessionId, prompt: [] }),
       err => err.code === -32099 && err.data?.reason === 'STOP_REASON_QUOTA_EXHAUSTED',

@@ -7,7 +7,7 @@ import { storeInlineImages } from '../image-data.mjs';
 import { validId } from './ledger.mjs';
 import { pendingSegment, prepareSyncThread, readState, syncInProgress, threadName, updateThreadState } from './sync.mjs';
 import { recoverTerminal, runGeminiTurn } from './gemini-turn.mjs';
-import { accountUsageOffset, buildGoalPrompt, classifyGoalEnd, isVerificationRequiredText, parseGoalMarkers, projectGoal } from './gemini-goal.mjs';
+import { accountUsageOffset, buildGoalPrompt, classifyGoalEnd, isVerificationRequiredText, parseGoalMarkers, projectGoal, readOptionalGoal } from './gemini-goal.mjs';
 import { askQuestion, answerQuestion } from './questions.mjs';
 import { acquireWriter } from './writer.mjs';
 
@@ -71,7 +71,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     if (!state.goalRun) return false;
     if (running.get(threadId)?.id === state.goalRun.turnId || activatingGoals.has(threadId)) return false;
     if (pendingSegment(dir, threadId) || state.terminal) return false;
-    const { goal: codexGoal } = await callFn('thread/goal/get', { threadId });
+    const codexGoal = await readOptionalGoal(callFn, threadId);
     state = readState(dir, threadId);
     const goalRun = state.goalRun;
     if (!goalRun || running.get(threadId)?.id === goalRun.turnId || activatingGoals.has(threadId) ||
@@ -141,7 +141,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
   }
   async function guardActiveCodexGoal(threadId, callFn = call) {
-    const { goal } = await callFn('thread/goal/get', { threadId });
+    const goal = await readOptionalGoal(callFn, threadId);
     if (goal?.status !== 'active') return;
     if ((await lastCodexTurn(threadId, callFn))?.status === 'inProgress') {
       rejectGoal(threadId, 'Finish or pause the active Codex goal before switching to Gemini');
@@ -241,6 +241,11 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
     if (!existing && !params.objective) {
       rejectGoal(threadId, 'Goal objective is required');
+    }
+    const budget = params.tokenBudget === undefined ? existing?.tokenBudget : params.tokenBudget;
+    const prior = projectGoal(existing, null, readState(dir, threadId).goalUsageOffset, Date.now());
+    if (budget != null && (prior?.tokensUsed ?? 0) >= budget) {
+      rejectGoal(threadId, 'Gemini goal has reached its token budget. Increase or clear the budget before resuming.');
     }
     own(threadId);
     const objectiveForName = params.objective ?? existing.objective;
