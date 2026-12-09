@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'n
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { threadName, syncGeminiTurn, pendingSegment, recoverSync } from './session/sync.mjs';
+import { cutGeminiHistory, pendingSegment, readState, recoverSync, syncGeminiTurn, threadName, updateThreadState } from './session/sync.mjs';
 import { readLedger } from './session/ledger.mjs';
 import { syncKey, toInjectItems } from './adapters/codex/project.mjs';
 import { fromAgyRows } from './adapters/agy/export.mjs';
@@ -133,4 +133,122 @@ test('Gemini thread names preserve whole emoji and fit the title limit', () => {
   assert.equal(threadName(prefix + '🙂'), prefix + '🙂');
   assert.equal(threadName(prefix + '🙂b'), prefix + '…');
   assert.equal(threadName('a'.repeat(58) + '👩‍💻bc'), 'a'.repeat(58) + '👩‍💻…');
+});
+
+test('chunked sync gates terminal cleanup on final batch, preserves refusal anchor across crash recovery, and persists goalDirty on empty sync', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gemini-chunk-sync-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const threadId = randomUUID();
+  const path = join(dir, 'rollout');
+  const record = row => appendFileSync(path, JSON.stringify(row) + '\n');
+  record({ type: 'session_meta', payload: { id: threadId } });
+  const append = item => record({ type: 'response_item', payload: item });
+
+  const agyConversationId = randomUUID();
+  const turnId = randomUUID();
+  const turnObj = { id: turnId, status: 'completed', durationMs: 500, items: [{ type: 'agentMessage', id: 'm1', text: 'nope' }] };
+  const allEntries = [
+    { kind: 'message', role: 'user', stepIndex: 0, content: text('step 0') },
+    { kind: 'tool_call', stepIndex: 1, callId: 'c1', name: 'read_file', arguments: { encoding: 'json', value: '{}' } },
+    { kind: 'tool_result', stepIndex: 2, callId: 'c1', content: text('res 1') },
+    { kind: 'message', role: 'assistant', stepIndex: 3, content: text('refused reply') },
+  ];
+  const sliceHistory = fromStep => ({
+    version: 1,
+    scope: 'request',
+    source: { format: 'agy-steps', value: [0, 1, 2, 3].filter(idx => idx >= fromStep).map(idx => ({ idx })) },
+    entries: allEntries.filter(e => e.stepIndex >= fromStep),
+  });
+
+  const savedTerminal = {
+    agyConversationId, turnId, importedStepCount: 0, model: 'gemini-test',
+    turn: turnObj, refused: true, goalDirty: true, chunkLimits: { maxItems: 2, maxBytes: 1024 * 1024 },
+  };
+  updateThreadState(dir, threadId, { terminal: savedTerminal });
+
+  let injectCalls = 0;
+  const ctx = {
+    dir, path, threadId, ownerId: randomUUID(),
+    call: async (_method, { items }) => {
+      injectCalls += 1;
+      if (injectCalls === 1) {
+        items.forEach(append);
+        return {};
+      }
+      // Fail on batch 2 (steps 1-2) before appending.
+      throw new Error('disconnected mid-chunk');
+    },
+  };
+
+  await assert.rejects(
+    syncGeminiTurn(ctx, savedTerminal, (_id, { fromStep }) => sliceHistory(fromStep)),
+    /disconnected mid-chunk/,
+  );
+
+  // Batch 0 succeeded (final: false), batch 1 failed: terminal must still exist, display not pushed yet.
+  const mid = readState(dir, threadId);
+  assert.ok(mid.terminal);
+  assert.equal(mid.terminal.refusalAnchor.length, 3);
+  assert.equal(mid.segments[0].syncedStepCount, 1);
+  assert.equal(mid.segments[0].display, undefined);
+  assert.equal(mid.segments[0].pendingSync.final, true);
+
+  // Recover with a new writer: batch 1 commits and finishes the turn, carrying the full non-empty refusal anchor.
+  const next = {
+    ...ctx,
+    ownerId: randomUUID(),
+    call: async (_method, { items }) => { items.forEach(append); return {}; },
+  };
+  await recoverSync(next);
+  const done = readState(dir, threadId);
+  assert.equal(done.terminal, undefined);
+  assert.equal(done.segments[0].goalDirty, true);
+  assert.equal(done.segments[0].syncedStepCount, 4);
+  assert.equal(done.segments[0].display.length, 1);
+  assert.equal(done.segments[0].display[0].refusal.anchor.length, 3);
+
+  // Empty-batch sync still sets goalDirty and clears terminal.
+  const emptyTurnId = randomUUID();
+  const emptyRecord = {
+    agyConversationId, turnId: emptyTurnId, importedStepCount: 0, model: 'gemini-test',
+    turn: { id: emptyTurnId, status: 'interrupted', durationMs: 100, items: [] }, goalDirty: true,
+  };
+  updateThreadState(dir, threadId, {
+    segments: [{ ...done.segments[0], goalDirty: undefined }],
+    terminal: emptyRecord,
+  });
+  await syncGeminiTurn(next, emptyRecord, (_id, { fromStep }) => ({
+    version: 1, scope: 'request', source: { format: 'agy-steps', value: [{ idx: fromStep }] },
+    entries: [{ kind: 'artifact', stepIndex: fromStep }],
+  }));
+  const afterEmpty = readState(dir, threadId);
+  assert.equal(afterEmpty.terminal, undefined);
+  assert.equal(afterEmpty.segments[0].goalDirty, true);
+});
+
+test('cutGeminiHistory scopes goalUsageOffset to deferGoalContinuation, omits goalRun, and cleans failed dirty rebuilds', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gemini-cut-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = randomUUID(), forkNoDefer = randomUUID(), forkDefer = randomUUID();
+  const offset = { createdAt: 1700000000, tokensUsed: 420, timeUsedSeconds: 12, lastAccountedTurnId: 't1' };
+  updateThreadState(dir, source, {
+    selection: { model: 'gemini/gemini-4-neon', effort: 'medium' },
+    goalRun: { turnId: 'stale', startedAt: 1000, liveTokens: 10, codexCreatedAt: 1700000000, pendingStatus: null },
+    goalUsageOffset: offset,
+    segments: [{ agyConversationId: randomUUID(), afterCodexTurnId: null, cwd: dir, importedStepCount: 0, syncedStepCount: 2, goalDirty: true }],
+  });
+
+  await cutGeminiHistory(dir, source, forkNoDefer, [], false, { deferGoalContinuation: false, cwd: dir });
+  const noDeferState = readState(dir, forkNoDefer);
+  assert.equal(noDeferState.goalRun, undefined);
+  assert.equal(noDeferState.goalUsageOffset, undefined);
+  assert.equal(noDeferState.segments[0].goalDirty, undefined);
+  assert.equal(noDeferState.segments[0].agyConversationId, undefined);
+
+  await cutGeminiHistory(dir, source, forkDefer, [], false, { deferGoalContinuation: true, cwd: dir });
+  const deferState = readState(dir, forkDefer);
+  assert.equal(deferState.goalRun, undefined);
+  assert.deepEqual(deferState.goalUsageOffset, offset);
+  assert.equal(deferState.segments[0].goalDirty, undefined);
+  assert.equal(deferState.segments[0].agyConversationId, undefined);
 });

@@ -1,0 +1,292 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  accountUsageOffset,
+  buildGoalPrompt,
+  classifyGoalEnd,
+  createGoalMonitor,
+  parseGoalMarkers,
+  planInjectBatches,
+  projectGoal,
+  stripCodeForMarkers,
+  trackGoalUpdate,
+} from './session/gemini-goal.mjs';
+import { toInjectItems } from './adapters/codex/project.mjs';
+
+test('buildGoalPrompt preserves $vars, paths, and multiline objectives verbatim for new and resumed goals', () => {
+  const objective = 'Fix $HOME/app/foo.mjs\nStep 2: verify $PATH';
+  const fresh = buildGoalPrompt(objective, { resume: false });
+  assert.equal(fresh.acpText, '/goal ' + objective);
+  assert.equal(fresh.displayText, '/goal ' + objective);
+
+  const resumed = buildGoalPrompt(objective, { resume: true });
+  assert.equal(resumed.acpText, '/goal Continue working toward the active thread goal:\n\n' + objective);
+  assert.equal(resumed.displayText, '/goal resume');
+});
+
+test('trackGoalUpdate ignores pre-output usage_update and enforces cumulative tokenBudget on post-output updates', () => {
+  let m = createGoalMonitor(800, 1000);
+  // Pre-output replayed context size from session/load must be ignored.
+  let step = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 5000 });
+  assert.equal(step.cancelReason, null);
+  assert.equal(step.checkpoint, false);
+  assert.equal(step.monitor.liveTokens, 0);
+
+  // First output enables usage tracking.
+  step = trackGoalUpdate(step.monitor, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working...' } });
+  assert.equal(step.monitor.sawOutput, true);
+
+  step = trackGoalUpdate(step.monitor, { sessionUpdate: 'usage_update', used: 150 });
+  assert.equal(step.cancelReason, null);
+  assert.equal(step.checkpoint, true);
+  assert.equal(step.monitor.liveTokens, 150);
+
+  step = trackGoalUpdate(step.monitor, { sessionUpdate: 'usage_update', used: 50 });
+  assert.equal(step.cancelReason, 'budgetLimited');
+  assert.equal(step.checkpoint, true);
+  assert.equal(step.monitor.liveTokens, 200);
+});
+
+test('trackGoalUpdate catches Verification Required on chunk 1 and split chunks without usage_update', () => {
+  const m = createGoalMonitor();
+  const single = trackGoalUpdate(m, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '⚠️ Verification Required' },
+  });
+  assert.equal(single.cancelReason, 'verificationRequired');
+
+  let split = trackGoalUpdate(m, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '⚠ ' },
+  });
+  assert.equal(split.cancelReason, null);
+  split = trackGoalUpdate(split.monitor, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Verification Required' },
+  });
+  assert.equal(split.cancelReason, 'verificationRequired');
+});
+
+test('trackGoalUpdate trips zero-usage repeated-text breaker and resets on usage or completed tool', () => {
+  let m = createGoalMonitor();
+  const chunk = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Access denied' } };
+  let step = trackGoalUpdate(m, chunk);
+  assert.equal(step.cancelReason, null);
+  step = trackGoalUpdate(step.monitor, chunk);
+  assert.equal(step.cancelReason, null);
+  // A completed tool resets the zero-usage counter.
+  step = trackGoalUpdate(step.monitor, { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed' });
+  assert.equal(step.monitor.identicalZeroUsageChunks, 0);
+
+  step = trackGoalUpdate(step.monitor, chunk);
+  step = trackGoalUpdate(step.monitor, chunk);
+  assert.equal(step.cancelReason, null);
+  step = trackGoalUpdate(step.monitor, chunk);
+  assert.equal(step.cancelReason, 'noProgress');
+});
+
+test('trackGoalUpdate defers idle checks for pending tools, counts failed tools, and respects completion markers', () => {
+  let m = createGoalMonitor();
+  // Step 1: idle text + usage
+  m = trackGoalUpdate(m, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'thinking' } }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor;
+  assert.equal(m.idleSteps, 1);
+
+  // Step 2: idle text + usage
+  m = trackGoalUpdate(m, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'still thinking' } }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor;
+  assert.equal(m.idleSteps, 2);
+
+  // Step 3: tool_call started (pending) before usage_update must NOT abort prematurely.
+  m = trackGoalUpdate(m, { sessionUpdate: 'tool_call', toolCallId: 't1', status: 'in_progress' }).monitor;
+  let step = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 });
+  assert.equal(step.cancelReason, null);
+  assert.equal(step.monitor.deferredIdleCheck, true);
+
+  // Tool completes -> resets idleSteps and deferredIdleCheck.
+  step = trackGoalUpdate(step.monitor, { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' });
+  assert.equal(step.cancelReason, null);
+  assert.equal(step.monitor.idleSteps, 0);
+  assert.equal(step.monitor.deferredIdleCheck, false);
+
+  // Now accumulate 2 idle steps, then a pending tool that fails -> triggers noProgress on 3rd idle step.
+  m = step.monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor; // completes step with sawCompletedTool=true -> idleSteps=0
+  assert.equal(m.idleSteps, 0);
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor; // idle 1
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 }).monitor; // idle 2
+  m = trackGoalUpdate(m, { sessionUpdate: 'tool_call', toolCallId: 't2', status: 'in_progress' }).monitor;
+  step = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 });
+  assert.equal(step.cancelReason, null);
+  step = trackGoalUpdate(step.monitor, { sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'failed' });
+  assert.equal(step.cancelReason, 'noProgress');
+
+  // Step 3 with <!-- GOAL_COMPLETE --> in stepText does NOT trigger noProgress.
+  let m2 = createGoalMonitor();
+  m2 = trackGoalUpdate(m2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step 1' } }).monitor;
+  m2 = trackGoalUpdate(m2, { sessionUpdate: 'usage_update', used: 10 }).monitor;
+  m2 = trackGoalUpdate(m2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step 2' } }).monitor;
+  m2 = trackGoalUpdate(m2, { sessionUpdate: 'usage_update', used: 10 }).monitor;
+  m2 = trackGoalUpdate(m2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All done <!-- GOAL_COMPLETE -->' } }).monitor;
+  step = trackGoalUpdate(m2, { sessionUpdate: 'usage_update', used: 10 });
+  assert.equal(step.cancelReason, null);
+});
+
+test('trackGoalUpdate counts tool_call with immediate completed status as tool progress', () => {
+  let m = createGoalMonitor();
+  m = trackGoalUpdate(m, { sessionUpdate: 'tool_call', toolCallId: 't1', status: 'completed' }).monitor;
+  assert.equal(m.sawCompletedTool, true);
+  assert.equal(m.pendingToolIds.length, 0);
+  const step = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 10 });
+  assert.equal(step.monitor.idleSteps, 0);
+});
+
+test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, and guardrails', () => {
+  const completedTurn = text => ({
+    id: 't1',
+    status: 'completed',
+    durationMs: 2600,
+    items: [{ type: 'agentMessage', text }],
+  });
+
+  // Inline and standalone markers -> clean exit (dirtySegment: false).
+  assert.deepEqual(
+    classifyGoalEnd(completedTurn('Summary <!-- GOAL_COMPLETE -->'), { stopReason: 'end_turn', usage: { totalTokens: 100 } }),
+    { status: 'complete', dirtySegment: false, tokensDelta: 100, durationSeconds: 3, warning: null },
+  );
+  assert.deepEqual(
+    classifyGoalEnd(completedTurn('Stopping.\n<!-- GOAL_CANCELLED -->'), { stopReason: 'end_turn', usage: { totalTokens: 40 } }),
+    { status: 'paused', dirtySegment: false, tokensDelta: 40, durationSeconds: 3, warning: null },
+  );
+
+  // Markers inside fenced or inline code are ignored -> fail-closed paused + dirtySegment: true.
+  for (const text of [
+    'Use `<!-- GOAL_COMPLETE -->` when done.',
+    '```html\n<!-- GOAL_COMPLETE -->\n```',
+    '~~~\n<!-- GOAL_CANCELLED -->\n~~~',
+  ]) {
+    assert.equal(parseGoalMarkers(text).complete, false);
+    assert.equal(parseGoalMarkers(text).cancelled, false);
+    const out = classifyGoalEnd(completedTurn(text), { stopReason: 'end_turn' });
+    assert.equal(out.status, 'paused');
+    assert.equal(out.dirtySegment, true);
+  }
+  assert.equal(stripCodeForMarkers('ok `code` end'), 'ok  end');
+
+  // Final item is dynamicToolCall -> ignored, fail-closed.
+  const toolLast = {
+    id: 't1',
+    status: 'completed',
+    durationMs: 1000,
+    items: [
+      { type: 'agentMessage', text: '<!-- GOAL_COMPLETE -->' },
+      { type: 'dynamicToolCall', tool: 'run_command' },
+    ],
+  };
+  const toolRes = classifyGoalEnd(toolLast, { stopReason: 'end_turn' });
+  assert.equal(toolRes.status, 'paused');
+  assert.equal(toolRes.dirtySegment, true);
+
+  // Cumulative budget enforcement overrides end_turn/complete.
+  const budgetRes = classifyGoalEnd(completedTurn('<!-- GOAL_COMPLETE -->'), {
+    stopReason: 'end_turn',
+    usage: { totalTokens: 250 },
+    baseTokensUsed: 800,
+    tokenBudget: 1000,
+  });
+  assert.equal(budgetRes.status, 'budgetLimited');
+  assert.equal(budgetRes.dirtySegment, true);
+
+  // Quota error -> usageLimited.
+  const quotaErr = Object.assign(new Error('ACP failed'), { data: { reason: 'STOP_REASON_QUOTA_EXHAUSTED' } });
+  const quotaRes = classifyGoalEnd({ id: 't1', status: 'failed', durationMs: 500, items: [] }, { error: quotaErr });
+  assert.equal(quotaRes.status, 'usageLimited');
+  assert.equal(quotaRes.dirtySegment, true);
+
+  // Guardrail cancel reasons -> paused with warning.
+  const noProg = classifyGoalEnd({ id: 't1', status: 'interrupted', durationMs: 500, items: [] }, { cancelReason: 'noProgress' });
+  assert.equal(noProg.status, 'paused');
+  assert.equal(noProg.dirtySegment, true);
+  assert.match(noProg.warning, /no tool progress/);
+
+  const verReq = classifyGoalEnd({ id: 't1', status: 'interrupted', durationMs: 500, items: [] }, { cancelReason: 'verificationRequired' });
+  assert.equal(verReq.status, 'paused');
+  assert.equal(verReq.dirtySegment, true);
+  assert.match(verReq.warning, /Verification Required/);
+});
+
+test('projectGoal and accountUsageOffset enforce createdAt scoping, idempotency, and Unix-second updatedAt', () => {
+  const codexGoal = {
+    objective: 'Ship it',
+    status: 'paused',
+    tokensUsed: 100,
+    timeUsedSeconds: 10,
+    createdAt: 1700000000,
+    updatedAt: 1700000010,
+  };
+  const offset = accountUsageOffset(null, 1700000000, 'turn-1', 250, 15);
+  assert.deepEqual(offset, { createdAt: 1700000000, tokensUsed: 250, timeUsedSeconds: 15, lastAccountedTurnId: 'turn-1' });
+  // Idempotent on same turnId.
+  assert.deepEqual(accountUsageOffset(offset, 1700000000, 'turn-1', 999, 99), offset);
+
+  const run = { turnId: 'turn-2', startedAt: 1700000020000, liveTokens: 50, codexCreatedAt: 1700000000, pendingStatus: null };
+  const live = projectGoal(codexGoal, run, offset, 1700000032500);
+  assert.equal(live.status, 'active');
+  assert.equal(live.tokensUsed, 400);
+  assert.equal(live.timeUsedSeconds, 37);
+  assert.equal(live.updatedAt, 1700000032); // Unix seconds, not ms
+
+  // Ignore goalRun when pendingStatus is set (prevents reverting terminal update back to active).
+  const finalizing = projectGoal({ ...codexGoal, status: 'complete' }, { ...run, pendingStatus: 'complete' }, offset, 1700000035000);
+  assert.equal(finalizing.status, 'complete');
+  assert.equal(finalizing.tokensUsed, 350);
+
+  // Ignore goalRun when already accounted into usageOffset (prevents double-count).
+  const accountedOffset = accountUsageOffset(offset, 1700000000, 'turn-2', 50, 12);
+  const noDoubleCount = projectGoal({ ...codexGoal, status: 'paused' }, run, accountedOffset, 1700000035000);
+  assert.equal(noDoubleCount.status, 'paused');
+  assert.equal(noDoubleCount.tokensUsed, 400);
+
+  // Ignore goalRun and usageOffset on createdAt mismatch.
+  const newerGoal = { ...codexGoal, createdAt: 1700009999 };
+  assert.equal(projectGoal(newerGoal, run, offset, 1700009999000), newerGoal);
+
+  // Zero codexCreatedAt during initial activation applies to first reply.
+  const activating = projectGoal(newerGoal, { ...run, codexCreatedAt: 0 }, offset, 1700009999000);
+  assert.equal(activating.status, 'active');
+  assert.equal(activating.tokensUsed, 150);
+});
+
+test('planInjectBatches keeps answered call/result pairs together, splits unanswered calls, and allows oversized units', () => {
+  const user = (stepIndex, text) => ({ kind: 'message', role: 'user', stepIndex, content: [{ kind: 'text', text }] });
+  const assistant = (stepIndex, text) => ({ kind: 'message', role: 'assistant', stepIndex, content: [{ kind: 'text', text }] });
+  const call = (stepIndex, callId) => ({ kind: 'tool_call', stepIndex, callId, name: 'read_file', arguments: { encoding: 'json', value: '{}' } });
+  const result = (stepIndex, callId, text = 'ok') => ({ kind: 'tool_result', stepIndex, callId, content: [{ kind: 'text', text }] });
+
+  const entries = [
+    user(0, 'start'),
+    call(1, 'c1'),
+    result(2, 'c1', 'content-1'),
+    call(3, 'c2-unanswered'),
+    assistant(4, 'done'),
+  ];
+  const project = batch => toInjectItems({ version: 1, scope: 'request', source: { format: 'agy-steps', value: [] }, entries: batch });
+  const batches = planInjectBatches(0, 5, entries, project, { maxItems: 2, maxBytes: 1024 * 1024 });
+  assert.equal(batches.length, 4);
+  // Batch 0: step 0 (user, 1 item)
+  assert.deepEqual([batches[0].start, batches[0].end, batches[0].final], [0, 1, false]);
+  // Batch 1: steps 1-2 kept together (call c1 + result c1, 2 items)
+  assert.deepEqual([batches[1].start, batches[1].end, batches[1].final], [1, 3, false]);
+  assert.deepEqual(batches[1].items.map(i => i.type), ['function_call', 'function_call_output']);
+  // Batch 2: step 3 (unanswered call c2 projects to function_call + unknownOutcome output, 2 items)
+  assert.deepEqual([batches[2].start, batches[2].end, batches[2].final], [3, 4, false]);
+  // Batch 3: step 4 (assistant, 1 item) -- split after unanswered call succeeded
+  assert.deepEqual([batches[3].start, batches[3].end, batches[3].final], [4, 5, true]);
+
+  // Oversized single call+result pair forms its own batch without throwing.
+  const big = [user(0, 'hi'), call(1, 'big'), result(2, 'big', 'x'.repeat(2000))];
+  const bigBatches = planInjectBatches(0, 3, big, project, { maxItems: 200, maxBytes: 500 });
+  assert.equal(bigBatches.length, 2);
+  assert.deepEqual([bigBatches[0].start, bigBatches[0].end, bigBatches[0].final], [0, 1, false]);
+  assert.deepEqual([bigBatches[1].start, bigBatches[1].end, bigBatches[1].final], [1, 3, true]);
+});

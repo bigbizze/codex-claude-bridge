@@ -19,6 +19,7 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
   agent.stdin.on('error', error => { failure = error; });
   const closed = new Promise(resolve => agent.once('close', resolve));
   const lines = createInterface({ input: agent.stdout })[Symbol.asyncIterator]();
+  const bufferedUpdates = [];
   let sequence = 0;
   async function call(method, params, live) {
     const id = ++sequence;
@@ -44,8 +45,12 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
         const next = await lines.next();
         if (next.done) throw failure ?? new Error('Antigravity exited during ' + method);
         const message = JSON.parse(next.value);
-        if (message.method === 'session/update' && message.params.sessionId === params.sessionId) {
-          if (live) live.update(message.params.update); else updates.push(message.params.update);
+        if (message.method === 'session/update') {
+          if (params.sessionId != null && message.params.sessionId === params.sessionId) {
+            if (live) live.update(message.params.update); else updates.push(message.params.update);
+          } else {
+            bufferedUpdates.push({ sessionId: message.params.sessionId, update: message.params.update });
+          }
         } else if (message.method === 'session/request_permission' && message.id !== undefined && live) {
           const result = message.params.sessionId === params.sessionId ? await Promise.race([live.permission(message.params),
             closed.then(() => { throw new Error('Antigravity exited during permission request'); })]) : { outcome: { outcome: 'cancelled' } };
@@ -53,16 +58,36 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
         }
         else if (message.method && message.id !== undefined) throw new Error('Unexpected ACP client request: ' + message.method);
         else if (!message.method && message.id === id) {
-          if (message.error) throw new Error(method + ': ' + message.error.message);
+          if (message.error) throw Object.assign(new Error(method + ': ' + message.error.message), { code: message.error.code, data: message.error.data });
           return { result: message.result, updates };
         }
       }
     } finally { clearTimeout(timer); clearTimeout(cancelTimer); callSignal?.removeEventListener('abort', cancel); }
   }
+  async function waitUpdate(sessionId, predicate, timeoutMs = 2000) {
+    const matchIndex = bufferedUpdates.findIndex(entry => (entry.sessionId == null || entry.sessionId === sessionId) && predicate(entry.update));
+    if (matchIndex >= 0) return bufferedUpdates.splice(matchIndex, 1)[0].update;
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; failure = new Error('Antigravity timeout waiting for update'); agent.kill('SIGKILL'); }, timeoutMs);
+    const abort = () => { failure = signal.reason; agent.kill('SIGKILL'); };
+    try {
+      signal?.throwIfAborted();
+      signal?.addEventListener('abort', abort, { once: true });
+      for (;;) {
+        const next = await lines.next();
+        if (next.done) throw failure ?? new Error(timedOut ? 'Antigravity timeout waiting for update' : 'Antigravity exited while waiting for update');
+        const message = JSON.parse(next.value);
+        if (message.method === 'session/update') {
+          if ((message.params.sessionId == null || message.params.sessionId === sessionId) && predicate(message.params.update)) return message.params.update;
+          bufferedUpdates.push({ sessionId: message.params.sessionId, update: message.params.update });
+        }
+      }
+    } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); }
+  }
   try {
     const { result } = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
     if (result?.protocolVersion !== 1 || !result.agentCapabilities?.loadSession) throw new Error('Incompatible Antigravity ACP session/load capability');
-    return await operation(call, result.agentCapabilities);
+    return await operation(call, result.agentCapabilities, waitUpdate);
   } finally {
     agent.stdin.end();
     agent.kill();

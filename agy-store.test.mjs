@@ -10,7 +10,9 @@ import { databasePath, snapshot, readRows, writeConversation } from './adapters/
 import { fromAgyRows } from './adapters/agy/export.mjs';
 import { planImport } from './adapters/agy/import.mjs';
 import { acpCheck } from './adapters/agy/acp-check.mjs';
-import { verifyInstallation } from './adapters/agy/guard.mjs';
+import { verifyInstallation, exportConversation, importConversation } from './adapters/agy/guard.mjs';
+import { toBinary, create } from '@bufbuild/protobuf';
+import { stepSchema, stepTypes, statuses } from './adapters/agy/descriptors.mjs';
 
 const history = entries => ({ version: 1, scope: 'request', entries });
 const message = (role, text) => ({ kind: 'message', role, content: [{ kind: 'text', text }] });
@@ -69,12 +71,121 @@ test('Gemini import retains same-provider refusals and the ordinary text of mixe
   assert.throws(() => planImport(history([{ ...mixed, content: [{ kind: 'opaque' }, refusal] }])), /requires text/);
 });
 
-test('installed agy replays imported fixtures and rejects a changed cached template',
+test('planImport projects goal_objective, agent_message, failed run_command replay text, and fromAgyRows defaults empty argumentsJson', () => {
+  const plan = planImport(history([
+    { kind: 'goal_objective', content: [{ kind: 'text', text: 'Ship the fix' }] },
+    { kind: 'agent_message', content: [{ kind: 'text', text: 'Subagent note' }] },
+    { kind: 'tool_call', callId: 'c1', name: 'run_command', arguments: { encoding: 'json', value: '{"CommandLine":"false"}' } },
+    { kind: 'tool_result', callId: 'c1', isError: true, content: [{ kind: 'text', text: 'exit code 1' }] },
+  ]));
+  assert.equal(plan.steps[0].userInput.userResponse, 'Goal objective update:\nShip the fix');
+  assert.equal(plan.steps[1].userInput.userResponse, 'Subagent note');
+  const failedReplay = plan.replay.find(e => e.kind === 'tool' && e.id === 'c1');
+  assert.equal(failedReplay.status, 'failed');
+  assert.equal(failedReplay.text, 'exit code 1');
+
+  const step = create(stepSchema, {
+    type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE,
+    status: statuses.CORTEX_STEP_STATUS_DONE,
+    plannerResponse: { toolCalls: [{ id: 'c2', name: 'read_file', argumentsJson: '' }] },
+  });
+  const exported = fromAgyRows([{ idx: 0, step_type: step.type, status: step.status, step_payload: toBinary(stepSchema, step) }]);
+  assert.equal(exported.entries[0].arguments.value, '{}');
+});
+
+test('acpCheck preserves ACP error code/data and buffers pre-reply session/update for waitUpdate', { timeout: 4000 }, async t => {
+  const cwd = workspace(t);
+  const binary = join(cwd, 'fake-agy-updates');
+  const source = `#!/usr/bin/env node
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const {method, id} = JSON.parse(line);
+      if (method === 'initialize') {
+        console.log(JSON.stringify({id, result:{protocolVersion:1, agentCapabilities:{loadSession:true}}}));
+      } else if (method === 'session/new') {
+        // Emit available_commands_update with unset sessionId before session/new replies.
+        console.log(JSON.stringify({method:'session/update', params:{update:{sessionUpdate:'available_commands_update', availableCommands:[{name:'goal'}]}}}));
+        console.log(JSON.stringify({id, result:{sessionId:'sess-1'}}));
+      } else if (method === 'session/prompt') {
+        console.log(JSON.stringify({id, error:{code:-32099, message:'quota hit', data:{reason:'STOP_REASON_QUOTA_EXHAUSTED'}}}));
+      }
+    });
+  `;
+  writeFileSync(binary, source, { mode: 0o700 });
+  const facts = { binary, binaryHash: createHash('sha256').update(source).digest('hex') };
+  await acpCheck(facts, cwd, cwd, async (call, _caps, waitUpdate) => {
+    const { result } = await call('session/new', { cwd, mcpServers: [] });
+    const update = await waitUpdate(result.sessionId, u => u.sessionUpdate === 'available_commands_update', 1000);
+    assert.ok(update.availableCommands.some(c => c.name === 'goal'));
+    await assert.rejects(
+      call('session/prompt', { sessionId: result.sessionId, prompt: [] }),
+      err => err.code === -32099 && err.data?.reason === 'STOP_REASON_QUOTA_EXHAUSTED',
+    );
+  });
+});
+
+test('installed agy replays imported fixtures, verifies supportsGoal on fresh and cached paths, and rejects a changed cached template',
   { skip: process.env.CODEX_AGY_INTEGRATION !== '1' }, async t => {
     const stateDir = workspace(t);
-    const facts = await verifyInstallation({ stateDir });
-    appendFileSync(facts.template, 'changed');
+    const fresh = await verifyInstallation({ stateDir });
+    assert.equal(fresh.supportsGoal, true);
+    const cached = await verifyInstallation({ stateDir });
+    assert.equal(cached.supportsGoal, true);
+    appendFileSync(fresh.template, 'changed');
     await assert.rejects(verifyInstallation({ stateDir }), /Invalid Antigravity verification cache/);
+  });
+
+test('installed agy runs /goal, disarms GoalState after cancel + failed run_command via clean rebuild, and handles 1-step plain follow-up',
+  { skip: process.env.CODEX_AGY_INTEGRATION !== '1', timeout: 120000 }, async t => {
+    const stateDir = workspace(t);
+    const home = workspace(t);
+    const cwd = workspace(t);
+    const facts = await verifyInstallation({ stateDir });
+    assert.equal(facts.supportsGoal, true);
+    // Step 1: Run a /goal that runs a failing shell command, cancel it mid-run, then rebuild cleanly.
+    let cancelledId;
+    await acpCheck(facts, home, cwd, async call => {
+      const { result } = await call('session/new', { cwd, mcpServers: [] });
+      cancelledId = result.sessionId;
+      const controller = new AbortController();
+      let sawTool = false;
+      const reply = await call('session/prompt', {
+        sessionId: cancelledId,
+        prompt: [{ type: 'text', text: '/goal Run the shell command `false` using run_command, then keep checking until a file named never-exists-xyz appears. Do not emit GOAL_COMPLETE.' }],
+      }, {
+        signal: controller.signal,
+        update: update => {
+          if ((update.sessionUpdate === 'tool_call_update' || update.sessionUpdate === 'tool_call') &&
+              ['failed', 'completed'].includes(update.status) && !sawTool) {
+            sawTool = true;
+            controller.abort();
+          }
+        },
+      });
+      assert.equal(reply.result.stopReason, 'cancelled');
+    }, true, undefined, ['--dangerously-skip-permissions']);
+
+    // Step 2: Export cancelled conversation, drop artifacts, rebuild via importConversation (also tests failed run_command checkReplay).
+    const exported = await exportConversation(cancelledId, { ...facts, home, stateDir });
+    const cleaned = { ...exported, entries: exported.entries.filter(entry => entry.kind !== 'artifact') };
+    const rebuilt = await importConversation(cleaned, { ...facts, home, stateDir, cwd });
+
+    // Step 3: Send a plain prompt on the rebuilt conversation — must finish in 1 step with no goal_stop_hook hijacking.
+    await acpCheck(facts, home, cwd, async call => {
+      await call('session/load', { sessionId: rebuilt.conversationId, cwd, mcpServers: [] });
+      let sawOutput = false;
+      let postUsage = 0;
+      const reply = await call('session/prompt', {
+        sessionId: rebuilt.conversationId,
+        prompt: [{ type: 'text', text: 'Reply with only the word OK and nothing else.' }],
+      }, {
+        update: update => {
+          if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(update.sessionUpdate)) sawOutput = true;
+          if (update.sessionUpdate === 'usage_update' && sawOutput && update.used > 0) postUsage += 1;
+        },
+      });
+      assert.equal(reply.result.stopReason, 'end_turn');
+      assert.equal(postUsage, 1);
+    }, true, undefined, ['--dangerously-skip-permissions']);
   });
 
 test('interrupt stops a pending ACP setup request', { timeout: 4000 }, async t => {

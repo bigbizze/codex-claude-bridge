@@ -39,7 +39,8 @@ export async function changeHistory(dir, method, params, call) {
   if (fork) copyLedger(dir, source, target);
   const isHelper = thread => thread?.ephemeral || (thread?.threadSource && thread.threadSource !== 'user');
   const helper = fork && Boolean(isHelper(params) || isHelper(result.thread));
-  const removedGemini = await cutGeminiHistory(dir, source, target, cutAnchors, helper);
+  const removedGemini = await cutGeminiHistory(dir, source, target, cutAnchors, helper,
+    { deferGoalContinuation: Boolean(fork && params.deferGoalContinuation), cwd: result.thread.cwd });
   const turnIds = [...removedNative, ...removedGemini];
   if (turnIds.length) appendRecord(dir, target, { kind: 'revert', turnIds });
   return result;
