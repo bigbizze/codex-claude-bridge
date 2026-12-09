@@ -8,6 +8,7 @@ import { displaySegments, pendingSegment, readState, syncInProgress } from '../.
 import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
 import { pickerPage, revertedTimeline, timelineRequest } from './timeline.mjs';
+import { readOptionalGoal } from '../../session/gemini-goal.mjs';
 import { geminiRouting } from '../../session/gemini-router.mjs';
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
@@ -80,10 +81,11 @@ export function routeCodex(socket, options, transport) {
   const picker = new Set();
   const paths = new Map();
   const internal = new Map();
+  const heldGoalUpdates = new Map();
   const ownerId = randomUUID();
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
   const gemini = ledgerDir && options.gemini && geminiRouting({ shared: options.shared, writerGroup: options.writerGroup, backend: options.gemini, dir: ledgerDir, ownerId, call, send,
-    url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN });
+    url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN, recover });
   function call(method, params) {
     if (!transport.available()) return Promise.reject(new Error('Codex writer disconnected'));
     const id = 'bridge-inject-' + randomUUID();
@@ -124,6 +126,7 @@ export function routeCodex(socket, options, transport) {
     let params = message.params;
     let openedId;
     let finishAttach;
+    let holdThreadId;
     try {
       if (ledgerDir && method) {
         if (options.shared && (method === 'thread/resume' || method === 'thread/fork')) {
@@ -166,8 +169,16 @@ export function routeCodex(socket, options, transport) {
           }
           const defaults = starting && options.fullAccessDefault
             ? { ...(!forwarded.permissions && !forwarded.sandbox && { sandbox: 'danger-full-access' }), ...(!forwarded.approvalPolicy && { approvalPolicy: 'never' }) } : {};
+          if (method === 'thread/resume' && params?.threadId) {
+            holdThreadId = params.threadId;
+            heldGoalUpdates.set(holdThreadId, { latest: null });
+          }
           const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : forwarded);
           openedId = base.thread.id;
+          if (method === 'thread/resume' && !holdThreadId) {
+            holdThreadId = openedId;
+            heldGoalUpdates.set(holdThreadId, { latest: null });
+          }
           if (!active && settings && userThread(base.thread)) {
             if (method === 'thread/resume' && Object.keys(settings).length) {
               const threadId = base.thread.id;
@@ -181,12 +192,28 @@ export function routeCodex(socket, options, transport) {
           const thread = base.thread;
           if (!options.shared && gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
           paths.set(thread.id, thread.path);
-          if (!gemini?.isRunning(thread.id) && (pendingSegment(ledgerDir, thread.id) || readState(ledgerDir, thread.id).terminal)) await recover(thread.id);
+          if (!gemini?.isRunning(thread.id)) {
+            const threadState = readState(ledgerDir, thread.id);
+            if (pendingSegment(ledgerDir, thread.id) || threadState.terminal) await recover(thread.id);
+            if (gemini && readState(ledgerDir, thread.id).goalRun) await gemini.reconcileGoalRun(thread.id, call);
+          }
+          let openSelection = selection;
+          let activeGoalWarning;
+          if (gemini && method === 'thread/resume' && !gemini.isRunning(thread.id) && userThread(base.thread)) {
+            const wantsGemini = selection.model?.startsWith('gemini/') || (!selection.model && readState(ledgerDir, thread.id).selection);
+            if (wantsGemini) {
+              const goal = await readOptionalGoal(call, thread.id);
+              if (goal?.status === 'active') {
+                openSelection = { ...selection, model: base.model ?? '__native__' };
+                activeGoalWarning = 'Thread resumed with an active Codex goal; pause it before switching to Gemini';
+              }
+            }
+          }
           if (gemini && method === 'thread/resume') finishAttach = options.shared?.stageAttach(thread.id, send);
           const merged = method === 'thread/resume' && await timelineRequest(ledgerDir, method, { ...params, threadId: thread.id },
             (name, args) => name === method ? base : call(name, args), () => {});
           if (socket.readyState !== socket.OPEN) return;
-          const result = gemini ? gemini.opened(method, selection, base) : base;
+          const result = gemini ? gemini.opened(method, openSelection, base) : base;
           if (method === 'thread/resume') resumeModel = undefined;
           if (merged) {
             result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
@@ -194,7 +221,14 @@ export function routeCodex(socket, options, transport) {
             if (merged.initialTurnsPage) result.initialTurnsPage = merged.initialTurnsPage;
           }
           send({ id, result });
+          if (holdThreadId) {
+            const held = heldGoalUpdates.get(holdThreadId)?.latest;
+            heldGoalUpdates.delete(holdThreadId);
+            holdThreadId = undefined;
+            if (held) send(gemini ? gemini.notification(held) : held);
+          }
           finishAttach?.(true); finishAttach = undefined;
+          if (activeGoalWarning) send({ method: 'warning', params: { threadId: thread.id, message: activeGoalWarning } });
           return;
         }
         if (method === 'thread/list') picker.add(id);
@@ -202,15 +236,11 @@ export function routeCodex(socket, options, transport) {
         if (timeline) { send({ id, result: await timeline }); return; }
         if (historyWrites.has(method) && validId(params?.threadId)) {
           const state = readState(ledgerDir, params.threadId);
-          if (state.selection || state.segments.length || state.terminal) gemini?.own(params.threadId);
+          if (state.selection || state.segments.length || state.terminal || state.goalRun) gemini?.own(params.threadId);
           if (gemini?.isRunning(params.threadId)) throw new Error('Finish or interrupt the active Gemini turn first');
           if (syncInProgress(ledgerDir, params.threadId)) throw new Error('Gemini sync in progress for this thread');
           if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
-          // Codex keeps the current status when the request omits it, and makes a new goal active.
-          if (method === 'thread/goal/set' && state.selection &&
-              (params.status ?? (await call('thread/goal/get', { threadId: params.threadId })).goal?.status ?? 'active') === 'active') {
-            throw new Error('Select a Codex or Claude model for this command');
-          }
+          if (gemini && readState(ledgerDir, params.threadId).goalRun) await gemini.reconcileGoalRun(params.threadId, call);
           if (method === 'thread/fork' || method === 'thread/revert') {
             if (method === 'thread/revert') {
               const base = await changeHistory(ledgerDir, method, params, call);
@@ -220,7 +250,11 @@ export function routeCodex(socket, options, transport) {
             const geminiModel = params.model?.startsWith('gemini/');
             const forwarded = gemini && (geminiModel || params.modelProvider === 'antigravity')
               ? { ...params, model: geminiModel ? null : params.model, modelProvider: null } : params;
-            const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call);
+            const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call, targetId => {
+              openedId = targetId;
+              holdThreadId = targetId;
+              heldGoalUpdates.set(holdThreadId, { latest: null });
+            });
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
@@ -231,8 +265,21 @@ export function routeCodex(socket, options, transport) {
               (name, args) => name === 'thread/read' ? { thread: base.thread } : call(name, args));
             if (socket.readyState !== socket.OPEN) return;
             const result = gemini ? gemini.opened(method, params, base) : base;
+            if (gemini && params.deferGoalContinuation && result.model?.startsWith('gemini/')) {
+              const goal = await readOptionalGoal(call, openedId);
+              if (goal?.status === 'active') {
+                await call('thread/goal/set', { threadId: openedId, status: 'paused', origin: 'automatic' });
+              }
+            }
             if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
-            send({ id, result }); return;
+            send({ id, result });
+            if (holdThreadId) {
+              const held = heldGoalUpdates.get(holdThreadId)?.latest;
+              heldGoalUpdates.delete(holdThreadId);
+              holdThreadId = undefined;
+              if (held) send(gemini ? gemini.notification(held) : held);
+            }
+            return;
           }
           if (options.shared?.writers.has(params.threadId)) {
             send({ id, result: await call(method, params) }); return;
@@ -243,6 +290,7 @@ export function routeCodex(socket, options, transport) {
     } catch (error) { fail(id, error); }
     finally {
       finishAttach?.(false);
+      if (holdThreadId) heldGoalUpdates.delete(holdThreadId);
       if (openedId) options.shared?.release(openedId);
     }
   }
@@ -274,6 +322,10 @@ export function routeCodex(socket, options, transport) {
       for await (const line of lines) {
         if (ledgerDir) {
           const message = JSON.parse(line);
+          if (message.method === 'thread/goal/updated' && heldGoalUpdates.has(message.params?.threadId)) {
+            heldGoalUpdates.get(message.params.threadId).latest = message;
+            continue;
+          }
           if (message.method && gemini) {
             const mapped = gemini.notification(message);
             if (mapped !== message) { send(mapped); continue; }

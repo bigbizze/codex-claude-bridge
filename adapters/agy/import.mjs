@@ -50,7 +50,7 @@ export function planImport(history) {
     steps.push({ type: stepTypes.CORTEX_STEP_TYPE_GENERIC, status: failed ? error : done, metadata: { toolCall: call },
       generic: { args: Object.entries(args).map(([key, value]) => ({ key, value: typeof value === 'string' ? value : JSON.stringify(value) })),
         result: { result: text } } });
-    replay.push({ kind: 'tool', id: call.id, name: call.name, args, status: failed ? 'failed' : 'completed', ...(!failed && { text }) });
+    replay.push({ kind: 'tool', id: call.id, name: call.name, args, status: failed ? 'failed' : 'completed', text });
     answered.add(call.id);
   }
   const resultIds = new Set(history.entries.filter(entry => entry.kind === 'tool_result').map(entry => entry.callId));

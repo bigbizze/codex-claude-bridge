@@ -4,10 +4,11 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import { join } from 'node:path';
 import { fromResponses } from '../history.mjs';
 import { displayRecord } from './timeline.mjs';
-import { exportConversation } from '../adapters/agy/guard.mjs';
+import { exportConversation, importConversation } from '../adapters/agy/guard.mjs';
 import { copyConversation } from '../adapters/agy/store.mjs';
 import { syncKey, toInjectItems } from '../adapters/codex/project.mjs';
 import { appendRecord, itemKey, ledgerRevision, nextRecord, readLedger, validId } from './ledger.mjs';
+import { planInjectBatches } from './gemini-goal.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function statePath(dir, id) {
@@ -44,19 +45,50 @@ export function updateThreadState(dir, id, patch) {
 // fork can make an older segment the one that continues. If a copy fails, that
 // segment imports the Codex history again. A helper fork never runs Gemini, so
 // it gets no Gemini state.
-export async function cutGeminiHistory(dir, source, target, cutAnchors, helper = false) {
-  const { selection, segments } = readState(dir, source);
-  if (!selection && !segments.length) return [];
+export async function cutGeminiHistory(dir, source, target, cutAnchors, helper = false,
+  { deferGoalContinuation = false, cwd, home = homedir(), stateDir, exportConv = exportConversation, importConv = importConversation } = {}) {
+  const { selection, segments, goalUsageOffset } = readState(dir, source);
+  if (!selection && !segments.length && !goalUsageOffset) return [];
   const removed = segments.filter(segment => cutAnchors.includes(segment.afterCodexTurnId));
   const kept = segments.filter(segment => !removed.includes(segment));
   const removedTurnIds = removed.flatMap(segment => segment.display?.map(record => record.turn.id) ?? []);
   if (helper) return removedTurnIds;
   if (source !== target) {
+    const activeByAnchor = new Map();
+    kept.forEach((segment, index) => {
+      if (segment.agyConversationId) activeByAnchor.set(segment.afterCodexTurnId ?? null, index);
+    });
     for (const [index, segment] of kept.entries()) {
       if (!segment.agyConversationId) continue;
-      try { kept[index] = { ...segment, agyConversationId: await copyConversation(homedir(), segment.agyConversationId) }; }
-      catch { kept[index] = { ...segment, agyConversationId: undefined }; }
+      if (activeByAnchor.get(segment.afterCodexTurnId ?? null) !== index) {
+        const { goalDirty: _dropped, ...superseded } = segment;
+        kept[index] = { ...superseded, agyConversationId: undefined };
+        continue;
+      }
+      try {
+        if (segment.goalDirty) {
+          const agyOpts = { home, ...(stateDir && { stateDir }) };
+          const exported = await exportConv(segment.agyConversationId, agyOpts);
+          if (exported.source?.value?.some(row => row.idx >= segment.syncedStepCount)) {
+            throw new Error('Unsynced Antigravity steps');
+          }
+          const targetCwd = cwd ?? segment.cwd;
+          const cleaned = { ...exported, entries: exported.entries.filter(entry => entry.kind !== 'artifact') };
+          const rebuilt = await importConv(cleaned, { ...agyOpts, cwd: targetCwd });
+          const { goalDirty: _dropped, ...cleanSegment } = segment;
+          kept[index] = { ...cleanSegment, cwd: targetCwd, agyConversationId: rebuilt.conversationId,
+            importedStepCount: rebuilt.importedStepCount, syncedStepCount: rebuilt.importedStepCount };
+        } else {
+          kept[index] = { ...segment, agyConversationId: await copyConversation(home, segment.agyConversationId) };
+        }
+      } catch {
+        const { goalDirty: _dropped, ...cleanSegment } = segment;
+        kept[index] = { ...cleanSegment, agyConversationId: undefined };
+      }
     }
+    updateThreadState(dir, target, { selection, segments: kept,
+      ...(deferGoalContinuation && goalUsageOffset ? { goalUsageOffset } : {}) });
+    return removedTurnIds;
   }
   updateThreadState(dir, target, { selection, segments: kept });
   return removedTurnIds;
@@ -181,8 +213,14 @@ async function finish(ctx, state, segment) {
   recordBatch(dir, threadId, pending);
   segment.syncedStepCount = pending.end;
   segment.ledgerRevision = ledgerRevision(dir, threadId);
-  if (state.terminal?.turnId === pending.turnId) delete state.terminal;
-  if (pending.display) (segment.display ??= []).push(pending.display);
+  const isFinal = pending.final !== false;
+  if (isFinal) {
+    if (state.terminal?.turnId === pending.turnId) delete state.terminal;
+    if (pending.goalDirty) segment.goalDirty = true;
+    if (pending.display) (segment.display ??= []).push(pending.display);
+  } else if (state.terminal?.turnId === pending.turnId) {
+    state.terminal = { ...state.terminal, refusalAnchor: [...(state.terminal.refusalAnchor ?? []), ...pending.keys] };
+  }
   delete segment.pendingSync;
   save(dir, threadId, state);
 }
@@ -206,7 +244,7 @@ export function recoverSync(ctx) {
 
 // Called after the terminal ACP result, including cancellation. fromStep is
 // inclusive. The export includes all committed rows through the end of the turn.
-export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turnId, model, refusedSteps = [], refused, stopReason, turn, warnings, afterCodexTurnId, cwd, startedEmpty }, read = exportConversation) {
+export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turnId, model, refusedSteps = [], refused, stopReason, turn, warnings, afterCodexTurnId, cwd, startedEmpty, goalDirty, refusalAnchor, chunkLimits }, read = exportConversation) {
   if (!validId(agyConversationId) || !validId(turnId) || !model || !Number.isSafeInteger(importedStepCount) || importedStepCount < 0) {
     throw new Error('Invalid Gemini turn identity');
   }
@@ -231,23 +269,32 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
     if (refused && lastReply) excluded.add(lastReply.stepIndex);
     const entries = history.entries.map(entry => entry.role === 'assistant' && excluded.has(entry.stepIndex)
       ? { ...entry, refusal: { provider: 'google' } } : entry);
-    const items = toInjectItems({ ...history, entries });
-    if (display && refused && lastReply) {
-      display.refusal = { anchor: items.map(syncKey), content: lastReply.content };
+    const batches = planInjectBatches(fromStep, rows.length, entries,
+      batchEntries => toInjectItems({ ...history, entries: batchEntries }), chunkLimits);
+    const priorAnchor = (state.terminal?.turnId === turnId ? state.terminal.refusalAnchor : undefined) ?? refusalAnchor ?? [];
+    const anchorKeys = [...priorAnchor, ...batches.flatMap(batch => batch.items.map(syncKey))];
+    if (display && refused && lastReply && anchorKeys.length) {
+      display.refusal = { anchor: anchorKeys, content: lastReply.content };
     }
     const end = fromStep + rows.length;
-    if (!items.length) {
+    if (!batches.length) {
       if (state.terminal?.turnId === turnId) delete state.terminal;
+      if (goalDirty) segment.goalDirty = true;
       segment.ledgerRevision = ledgerRevision(ctx.dir, ctx.threadId);
       if (display) (segment.display ??= []).push(display);
       segment.syncedStepCount = end;
       save(ctx.dir, ctx.threadId, state);
       return;
     }
-    const bytes = await prepareSyncThread(ctx);
-    segment.pendingSync = { batch: randomUUID(), turnId, model, start: fromStep, end, offset: bytes.length,
-      prefixHash: digest(bytes), keys: items.map(syncKey), items, display };
-    save(ctx.dir, ctx.threadId, state);
-    await finish(ctx, state, segment);
+    for (const batch of batches) {
+      const bytes = await prepareSyncThread(ctx);
+      segment.pendingSync = {
+        batch: randomUUID(), turnId, model, start: batch.start, end: batch.end, offset: bytes.length,
+        prefixHash: digest(bytes), keys: batch.items.map(syncKey), items: batch.items, final: batch.final,
+        ...(batch.final && { display, ...(goalDirty && { goalDirty: true }) }),
+      };
+      save(ctx.dir, ctx.threadId, state);
+      await finish(ctx, state, segment);
+    }
   });
 }

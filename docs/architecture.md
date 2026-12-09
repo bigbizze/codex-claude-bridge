@@ -239,7 +239,7 @@ Four stores hold thread data. Each one has one owner:
 | --- | --- | --- |
 | Model context for Backend A turns, including the projected Gemini turns (3.3) | Backend A rollout | Codex |
 | Full Gemini segment: steps, tool output, `agy` metadata | `agy` conversation database | `agy` |
-| Segment map, sync journal, display record of Gemini turns | `$XDG_STATE_HOME/codex-claude-bridge/threads/<threadId>.json` | bridge |
+| Segment map, sync journal, display record of Gemini turns, active Gemini goal run (`goalRun`) and goal usage offset (`goalUsageOffset`) | `$XDG_STATE_HOME/codex-claude-bridge/threads/<threadId>.json` | bridge |
 | Origin of each model-written item (provider, model, turn, refusal marker). No content. | `$XDG_STATE_HOME/codex-claude-bridge/threads/<threadId>.ledger.jsonl` (3.10) | bridge |
 | Original refusal content | Private files under `threads/refusals/`, keyed by source thread, item ID and semantic key (3.10) | bridge |
 
@@ -258,6 +258,7 @@ Segment record, one for each Gemini segment:
 | `syncedStepCount` | Zero-based index of the next agy step to export. Initially equals `importedStepCount`. |
 | `pendingSync` | Journal entry for a sync that started and is not confirmed (3.3). |
 | `codexRevision` | Identity of the Backend A history that the import used: the last Backend A turn ID and the chain value of the last ledger record (3.10). The segment can be reused only if this still matches. |
+| `goalDirty` | Set while a Gemini `/goal` turn is in flight or after an unclean exit (Esc, error, budget/quota/guardrail stop) so the next turn rebuilds the conversation without `agy`'s persistent `GoalState`. Cleared only on a clean `<!-- GOAL_COMPLETE -->` or `<!-- GOAL_CANCELLED -->` exit. |
 
 Display record, one for each Gemini turn: a stable turn ID, stable item IDs,
 start and end time, final status (`completed`, `interrupted`, `failed`), model,
@@ -564,7 +565,9 @@ Continuing after a resume:
 - `agy` manages its own context inside a Gemini segment. The shim does not
   trigger it.
 - While the selected model is `gemini/*`, `/compact` (`thread/compact/start`)
-  waits for the active Gemini turn to finish syncing, then runs on the thread's Backend A model, which is never `gemini/*`. The shim
+  rejects during an active Gemini `/goal` turn in both direct and shared modes.
+  For ordinary Gemini turns in direct mode it waits for the turn to finish syncing,
+  then runs on the thread's Backend A model, which is never `gemini/*`. The shim
   rejects `/review` (`review/start`) with a clear message.
 
 **Reading the active Backend A history (Q11, answered).** An import needs the
@@ -614,7 +617,10 @@ cannot go to another provider (for example an OpenAI `compaction` item with
 - Backend B: send ACP `session/cancel`, close open permission prompts (and tell
   the TUI that the request is resolved), wait for the terminal result of
   `session/prompt`, end the turn as `interrupted`, then sync the steps that
-  `agy` wrote (3.3). Calls with no result get the unknown-outcome text.
+  `agy` wrote (3.3). Calls with no result get the unknown-outcome text. For an
+  active Gemini `/goal` turn, interrupting pauses the Codex goal (`origin: 'automatic'`)
+  and leaves `goalDirty: true` on the segment so the next turn rebuilds without
+  `agy`'s persistent `GoalState`.
 - During a Gemini turn, `agy` cannot take input. For `turn/steer`, the shim
   first checks `expectedTurnId` as Codex does (error -32600 when it is empty or
   does not match the active turn). Then it replies with error -32600 and the
@@ -901,7 +907,8 @@ is built (Q7).
 
 | Methods | Handling |
 | --- | --- |
-| `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/goal/get`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
+| `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
+| `thread/goal/get`, `thread/goal/set`, `thread/goal/clear` | Codex `goals_1.sqlite` remains the durable owner. `thread/goal/get` forwards and projects live `goalRun` / `goalUsageOffset` totals. When `gemini/*` is selected, activating `thread/goal/set` persists `paused` (`origin: 'automatic'`) to Codex and delegates execution to `agy` native `/goal` inside a single turn; non-activating updates forward with `origin: 'automatic'`; `paused` during a Gemini goal aborts, syncs, and applies edits. `thread/goal/clear` rejects during an active Gemini turn, forwards first, then clears local goal state. See `docs/gemini-goals.md`. |
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
 | `model/list` | Clear the Antigravity provider filter so Codex can return the combined catalog. Forward other filters and pagination unchanged. |

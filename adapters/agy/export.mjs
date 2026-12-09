@@ -32,7 +32,7 @@ export function fromAgyRows(rows) {
         state: { provider: 'google', encoding: 'agy-steps', model: null, value: null } });
       if (response) add({ kind: 'message', role: 'assistant', content: text(response) });
       for (const call of toolCalls) add({ kind: 'tool_call', callId: call.id, name: call.name, namespace: null,
-        arguments: { encoding: 'json', value: call.argumentsJson } });
+        arguments: { encoding: 'json', value: call.argumentsJson || '{}' } });
       if (!thinking && !response && !toolCalls.length) artifact();
     } else if (step.type === stepTypes.CORTEX_STEP_TYPE_GENERIC && step.metadata?.toolCall?.id) {
       const isError = step.status !== statuses.CORTEX_STEP_STATUS_DONE;

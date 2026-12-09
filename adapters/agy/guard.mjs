@@ -36,13 +36,16 @@ function installation(options) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const cache = join(root, key);
   const template = join(cache, 'template.db');
+  let supportsGoal;
   if (existsSync(cache)) {
     const verdict = JSON.parse(readFileSync(join(cache, 'verified.json'), 'utf8'));
-    if (verdict.key !== key || verdict.version !== version || verdict.templateHash !== hash(readFileSync(template))) {
+    if (verdict.key !== key || verdict.version !== version || verdict.templateHash !== hash(readFileSync(template)) ||
+        typeof verdict.supportsGoal !== 'boolean') {
       throw new Error('Invalid Antigravity verification cache: ' + cache);
     }
+    supportsGoal = verdict.supportsGoal;
   } else verifyDescriptors(bytes);
-  return { binary, binaryHash, version, key, cache, template, root };
+  return { binary, binaryHash, version, key, cache, template, root, supportsGoal };
 }
 
 export function replayEvents(updates) {
@@ -106,11 +109,15 @@ function fixtures() {
   const goal = { kind: 'goal_objective', content: [{ kind: 'text', text: 'Complete the fixture goal.' }] };
   const call = { kind: 'tool_call', callId: 'bridge-fixture', name: 'read_file', arguments: { encoding: 'json', value: '{"Path":"fixture.txt"}' } };
   const result = { kind: 'tool_result', callId: call.callId, content: [{ kind: 'text', text: 'fixture result' }] };
+  const failedRun = [
+    { ...call, name: 'run_command', callId: 'check-run-fail', arguments: { encoding: 'json', value: '{"CommandLine":"false"}' } },
+    { ...result, callId: 'check-run-fail', isError: true, content: [{ kind: 'text', text: 'Command exited with code 1.' }] },
+  ];
   const tools = ['exec_command', 'apply_patch', 'run_command', 'read_file'].flatMap((name, index) => {
     const callId = 'check-' + index;
     return [{ ...call, name, callId }, { ...result, callId, content: [{ kind: 'text', text: name === 'read_file' ? '' : 'ok' }] }];
   });
-  return [[user, message('assistant', 'Calling tool.'), ...tools, message('assistant', 'Finished.'), user, message('assistant', 'Next turn.')], [user, goal, message('assistant', 'Fixture answer.')],
+  return [[user, message('assistant', 'Calling tool.'), ...tools, ...failedRun, message('assistant', 'Finished.'), user, message('assistant', 'Next turn.')], [user, goal, message('assistant', 'Fixture answer.')],
     [withImage, message('assistant', 'Image answer.'), message('assistant', 'Calling tool.'), imageOnly, message('assistant', 'Second image answer.')],
     [user, call, result], [user, call],
     Array.from({ length: 128 }, (_, index) => message(index % 2 ? 'assistant' : 'user', 'Replay fixture ' + index))];
@@ -124,8 +131,11 @@ export async function verifyInstallation(options = {}) {
   const pending = mkdtempSync(join(facts.root, '.verify-'));
   try {
     const template = join(pending, 'template.db');
-    await acpCheck(facts, home, home, async call => {
+    let supportsGoal = false;
+    await acpCheck(facts, home, home, async (call, _caps, waitUpdate) => {
       const { result } = await call('session/new', { cwd: home, mcpServers: [] });
+      const commands = await waitUpdate(result.sessionId, update => update.sessionUpdate === 'available_commands_update', 2000);
+      supportsGoal = Boolean(commands?.availableCommands?.some(cmd => cmd.name === 'goal'));
       const file = databasePath(home, result.sessionId);
       const deadline = Date.now() + 5000;
       while (!existsSync(file) && Date.now() < deadline) await delay(50, undefined, { signal: options.signal });
@@ -138,10 +148,10 @@ export async function verifyInstallation(options = {}) {
       await checkReplay(facts, home, home, conversationId, plan, true, options.signal);
     }
     writeFileSync(join(pending, 'verified.json'), JSON.stringify({ key: facts.key, version: facts.version,
-      templateHash: hash(readFileSync(template)) }), { mode: 0o600 });
+      templateHash: hash(readFileSync(template)), supportsGoal }), { mode: 0o600 });
     try { renameSync(pending, facts.cache); }
     catch (error) { if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; return installation(options); }
-    return facts;
+    return { ...facts, supportsGoal };
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(pending, { recursive: true, force: true });
@@ -155,7 +165,7 @@ export async function importConversation(history, options = {}) {
   const home = options.home ?? homedir();
   const imported = writeConversation(home, facts.template, plan.steps);
   try {
-    await checkReplay(facts, home, resolve(options.cwd ?? process.cwd()), imported.conversationId, plan, false, options.signal);
+    await checkReplay(facts, home, resolve(options.cwd ?? process.cwd()), imported.conversationId, plan, Boolean(options.home && options.home !== homedir()), options.signal);
     return imported;
   } catch (error) {
     const path = databasePath(home, imported.conversationId);

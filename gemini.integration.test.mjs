@@ -164,3 +164,68 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   assert.ok(history.includes('Use the selected skill.'));
   assert.ok(history.includes('/reply-marker'));
 });
+
+test('stock app-server client runs a Gemini-only /goal to completion through real codex app-server and agy', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'bridge-gemini-goal-live-'));
+  const env = { ...process.env, CODEX_BRIDGE_GEMINI: '1', CODEX_HOME: cwd, OPENAI_API_KEY: 'local-fixture',
+    CODEX_PI_STATE_KEY_FILE: join(cwd, 'key'), CODEX_PI_BRIDGE_TOKEN: 'fixture' };
+  const gemini = await discoverGemini();
+  assert.equal(gemini.facts.supportsGoal, true);
+  const claude = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages', input: ['text'], reasoning: true, contextWindow: 1000000 };
+  const claudeId = 'anthropic/claude-test';
+  const bridge = createBridge({ token: 'fixture', codec: createCodec(randomBytes(32)), ledgerDir: join(cwd, 'threads'),
+    registry: { getAvailable: () => [claude], async *streamSimple() { throw new Error('Backend A model must not run during Gemini /goal'); } } });
+  bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
+  t.after(() => bridge.close());
+  const captureUrl = 'http://127.0.0.1:' + bridge.server.address().port;
+  const models = join(cwd, 'models.json');
+  writeFileSync(models, JSON.stringify(withGeminiModels(catalog([claude]), gemini.families, gemini.images)));
+  writeFileSync(join(cwd, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }), { mode: 0o600 });
+  const args = ['--no-daemon', '-c', 'model_provider="pi_claude"', '-c', 'model_providers.pi_claude.name="Pi Claude"',
+    '-c', 'model_providers.pi_claude.base_url=' + JSON.stringify(captureUrl + '/v1'), '-c', 'model_providers.pi_claude.wire_api="responses"',
+    '-c', 'model_providers.pi_claude.env_http_headers={"x-codex-bridge-token"="CODEX_PI_BRIDGE_TOKEN"}',
+    '-c', 'model_providers.pi_claude.supports_websockets=false', '-c', 'model=' + JSON.stringify(claudeId),
+    '-c', 'web_search="disabled"', '-c', 'model_catalog_json=' + JSON.stringify(models)];
+  const client = await testClient(args, { cwd, env, gemini, captureUrl });
+  t.after(() => client.close());
+  await client.initialize();
+  const model = 'gemini/gemini-4-neon';
+  const { thread } = await client.call('thread/start', { cwd, model, effort: 'low', sandbox: 'danger-full-access', approvalPolicy: 'never' });
+  const threadId = thread.id;
+  t.after(() => {
+    for (const segment of readState(join(cwd, 'threads'), threadId).segments) {
+      if (!segment.agyConversationId) continue;
+      for (const suffix of ['', '-wal', '-shm']) rmSync(databasePath(homedir(), segment.agyConversationId) + suffix, { force: true });
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(120000) });
+  let goalReply;
+  try {
+    goalReply = await client.call('thread/goal/set', {
+      threadId,
+      objective: 'Create a file named goal-done.txt containing ok in the current directory, then reply with <!-- GOAL_COMPLETE -->.',
+      status: 'active',
+      origin: 'user',
+    });
+    assert.equal(goalReply.goal.status, 'active');
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      if (message.method === 'turn/completed') {
+        assert.equal(message.params.turn.status, 'completed', JSON.stringify(message.params.turn.error));
+        break;
+      }
+    }
+  } finally { await updates.return(); }
+
+  const fetched = await client.call('thread/goal/get', { threadId });
+  assert.equal(fetched.goal.status, 'complete');
+  assert.ok(fetched.goal.tokensUsed > 0);
+  const state = readState(join(cwd, 'threads'), threadId);
+  assert.equal(state.goalRun, null);
+  assert.equal(state.segments.at(-1).goalDirty, undefined);
+  assert.ok(!readFileSync(thread.path, 'utf8').includes('User set the goal:'));
+});

@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'n
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { threadName, syncGeminiTurn, pendingSegment, recoverSync } from './session/sync.mjs';
+import { cutGeminiHistory, pendingSegment, readState, recoverSync, syncGeminiTurn, threadName, updateThreadState } from './session/sync.mjs';
 import { readLedger } from './session/ledger.mjs';
 import { syncKey, toInjectItems } from './adapters/codex/project.mjs';
 import { fromAgyRows } from './adapters/agy/export.mjs';
@@ -133,4 +133,173 @@ test('Gemini thread names preserve whole emoji and fit the title limit', () => {
   assert.equal(threadName(prefix + '🙂'), prefix + '🙂');
   assert.equal(threadName(prefix + '🙂b'), prefix + '…');
   assert.equal(threadName('a'.repeat(58) + '👩‍💻bc'), 'a'.repeat(58) + '👩‍💻…');
+});
+
+test('chunked sync gates terminal cleanup on final batch, preserves refusal anchor across crash recovery, and persists goalDirty on empty sync', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gemini-chunk-sync-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const threadId = randomUUID();
+  const path = join(dir, 'rollout');
+  const record = row => appendFileSync(path, JSON.stringify(row) + '\n');
+  record({ type: 'session_meta', payload: { id: threadId } });
+  const append = item => record({ type: 'response_item', payload: item });
+
+  const agyConversationId = randomUUID();
+  const turnId = randomUUID();
+  const turnObj = { id: turnId, status: 'completed', durationMs: 500, items: [{ type: 'agentMessage', id: 'm1', text: 'nope' }] };
+  const allEntries = [
+    { kind: 'message', role: 'user', stepIndex: 0, content: text('step 0') },
+    { kind: 'tool_call', stepIndex: 1, callId: 'c1', name: 'read_file', arguments: { encoding: 'json', value: '{}' } },
+    { kind: 'tool_result', stepIndex: 2, callId: 'c1', content: text('res 1') },
+    { kind: 'message', role: 'assistant', stepIndex: 3, content: text('refused reply') },
+  ];
+  const sliceHistory = fromStep => ({
+    version: 1,
+    scope: 'request',
+    source: { format: 'agy-steps', value: [0, 1, 2, 3].filter(idx => idx >= fromStep).map(idx => ({ idx })) },
+    entries: allEntries.filter(e => e.stepIndex >= fromStep),
+  });
+
+  const savedTerminal = {
+    agyConversationId, turnId, importedStepCount: 0, model: 'gemini-test',
+    turn: turnObj, refused: true, goalDirty: true, chunkLimits: { maxItems: 2, maxBytes: 1024 * 1024 },
+  };
+  updateThreadState(dir, threadId, { terminal: savedTerminal });
+
+  // Case A: fail on non-final batch 0 (final: false), then recover via recoverSync + syncGeminiTurn(terminal)
+  // (matching recoverTerminal), ensuring refusal.anchor has exact length 3 with zero duplicated keys.
+  let batch0Failed = false;
+  const ctxBatch0 = {
+    dir, path, threadId, ownerId: randomUUID(),
+    call: async () => {
+      batch0Failed = true;
+      throw new Error('disconnected on batch 0');
+    },
+  };
+  await assert.rejects(
+    syncGeminiTurn(ctxBatch0, savedTerminal, (_id, { fromStep }) => sliceHistory(fromStep)),
+    /disconnected on batch 0/,
+  );
+  assert.equal(batch0Failed, true);
+  assert.equal(readState(dir, threadId).segments[0].pendingSync.final, false);
+
+  const next = {
+    dir, path, threadId, ownerId: randomUUID(),
+    call: async (_method, { items }) => { items.forEach(append); return {}; },
+  };
+  // recoverSync commits batch 0 (final: false), appending batch 0's 1 key to state.terminal.refusalAnchor.
+  await recoverSync(next);
+  const afterBatch0 = readState(dir, threadId);
+  assert.ok(afterBatch0.terminal);
+  assert.equal(afterBatch0.terminal.refusalAnchor.length, 1);
+  assert.equal(afterBatch0.segments[0].syncedStepCount, 1);
+  assert.equal(afterBatch0.segments[0].display, undefined);
+
+  // syncGeminiTurn on remaining terminal commits final batch 1 (steps 1-3) with exact 3-key anchor (no duplicates).
+  await syncGeminiTurn(next, afterBatch0.terminal, (_id, { fromStep }) => sliceHistory(fromStep));
+  const done = readState(dir, threadId);
+  assert.equal(done.terminal, undefined);
+  assert.equal(done.segments[0].goalDirty, true);
+  assert.equal(done.segments[0].syncedStepCount, 4);
+  assert.equal(done.segments[0].display.length, 1);
+  assert.equal(done.segments[0].display[0].refusal.anchor.length, 3);
+  assert.equal(new Set(done.segments[0].display[0].refusal.anchor).size, 3);
+
+  // Empty-batch sync still sets goalDirty and clears terminal.
+  const emptyTurnId = randomUUID();
+  const emptyRecord = {
+    agyConversationId, turnId: emptyTurnId, importedStepCount: 0, model: 'gemini-test',
+    turn: { id: emptyTurnId, status: 'interrupted', durationMs: 100, items: [] }, goalDirty: true,
+  };
+  updateThreadState(dir, threadId, {
+    segments: [{ ...done.segments[0], goalDirty: undefined }],
+    terminal: emptyRecord,
+  });
+  await syncGeminiTurn(next, emptyRecord, (_id, { fromStep }) => ({
+    version: 1, scope: 'request', source: { format: 'agy-steps', value: [{ idx: fromStep }] },
+    entries: [{ kind: 'artifact', stepIndex: fromStep }],
+  }));
+  const afterEmpty = readState(dir, threadId);
+  assert.equal(afterEmpty.terminal, undefined);
+  assert.equal(afterEmpty.segments[0].goalDirty, true);
+});
+
+test('cutGeminiHistory scopes goalUsageOffset to deferGoalContinuation, omits goalRun, skips superseded segments, and handles dirty rebuild success and fallback', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gemini-cut-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = randomUUID(), forkNoDefer = randomUUID(), forkDefer = randomUUID();
+  const supersededId = randomUUID(), activeDirtyId = randomUUID(), rebuiltId = randomUUID();
+  const offset = { createdAt: 1700000000, tokensUsed: 420, timeUsedSeconds: 12, lastAccountedTurnId: 't1' };
+  updateThreadState(dir, source, {
+    selection: { model: 'gemini/gemini-4-neon', effort: 'medium' },
+    goalRun: { turnId: 'stale', startedAt: 1000, liveTokens: 10, codexCreatedAt: 1700000000, pendingStatus: null },
+    goalUsageOffset: offset,
+    segments: [
+      { agyConversationId: supersededId, afterCodexTurnId: null, cwd: dir, importedStepCount: 0, syncedStepCount: 1, goalDirty: true },
+      { agyConversationId: activeDirtyId, afterCodexTurnId: null, cwd: dir, importedStepCount: 0, syncedStepCount: 3, goalDirty: true },
+    ],
+  });
+
+  // Fallback path (export fails): never touches real ~/.gemini, drops goalDirty and agyConversationId.
+  const exportedIds = [];
+  await cutGeminiHistory(dir, source, forkNoDefer, [], false, {
+    deferGoalContinuation: false, cwd: dir, home: dir, stateDir: dir,
+    exportConv: async id => { exportedIds.push(id); throw new Error('missing db'); },
+  });
+  // Superseded segment with same anchor was skipped without calling exportConv.
+  assert.deepEqual(exportedIds, [activeDirtyId]);
+  const noDeferState = readState(dir, forkNoDefer);
+  assert.equal(noDeferState.goalRun, undefined);
+  assert.equal(noDeferState.goalUsageOffset, undefined);
+  assert.equal(noDeferState.segments[0].goalDirty, undefined);
+  assert.equal(noDeferState.segments[0].agyConversationId, undefined);
+  assert.equal(noDeferState.segments[1].goalDirty, undefined);
+  assert.equal(noDeferState.segments[1].agyConversationId, undefined);
+
+  // Success path: strips artifact entries, drops goalDirty, updates cwd/conversation ID/step counts, copies offset on deferGoalContinuation.
+  const forkCwd = join(dir, 'fork-cwd');
+  let importedEntries;
+  await cutGeminiHistory(dir, source, forkDefer, [], false, {
+    deferGoalContinuation: true, cwd: forkCwd, home: dir, stateDir: dir,
+    exportConv: async id => {
+      assert.equal(id, activeDirtyId);
+      return {
+        version: 1, scope: 'request',
+        source: { format: 'agy-steps', value: [{ idx: 0 }, { idx: 1 }, { idx: 2 }] },
+        entries: [
+          { kind: 'message', role: 'user', content: text('/goal hi') },
+          { kind: 'artifact', provider: 'google' },
+          { kind: 'message', role: 'assistant', content: text('working') },
+        ],
+      };
+    },
+    importConv: async (cleaned, opts) => {
+      assert.equal(opts.cwd, forkCwd);
+      importedEntries = cleaned.entries;
+      return { conversationId: rebuiltId, importedStepCount: 2 };
+    },
+  });
+  const deferState = readState(dir, forkDefer);
+  assert.equal(deferState.goalRun, undefined);
+  assert.deepEqual(deferState.goalUsageOffset, offset);
+  assert.equal(deferState.segments[0].agyConversationId, undefined);
+  assert.equal(deferState.segments[1].goalDirty, undefined);
+  assert.equal(deferState.segments[1].cwd, forkCwd);
+  assert.equal(deferState.segments[1].agyConversationId, rebuiltId);
+  assert.equal(deferState.segments[1].importedStepCount, 2);
+  assert.equal(deferState.segments[1].syncedStepCount, 2);
+  assert.equal(importedEntries.some(e => e.kind === 'artifact'), false);
+
+  // Unsynced trailing rows (idx >= syncedStepCount) fall back to agyConversationId: undefined instead of baking unsynced steps.
+  const forkUnsynced = randomUUID();
+  await cutGeminiHistory(dir, source, forkUnsynced, [], false, {
+    deferGoalContinuation: false, cwd: dir, home: dir, stateDir: dir,
+    exportConv: async () => ({
+      version: 1, scope: 'request',
+      source: { format: 'agy-steps', value: [{ idx: 0 }, { idx: 3 }] },
+      entries: [{ kind: 'message', role: 'user', content: text('unsynced') }],
+    }),
+    importConv: async () => { throw new Error('must not import unsynced conversation'); },
+  });
+  assert.equal(readState(dir, forkUnsynced).segments[1].agyConversationId, undefined);
 });
