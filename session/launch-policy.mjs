@@ -17,10 +17,14 @@ export function launchPolicy(args, { direct = false } = {}) {
     flags[name] = value;
   }
   let unsupported;
-  let positional = false, resume = false, explicitCwd = false;
+  let positional = false, resume = false, resumeSubcommand = false, resumeTarget = false, explicitCwd = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '--') { client.push(...args.slice(i)); break; }
+    if (arg === '--') {
+      if (resumeSubcommand && i + 1 < args.length) resumeTarget = true;
+      client.push(...args.slice(i));
+      break;
+    }
     const equals = arg.indexOf('=');
     const short = /^(-[caps])(.+)$/.exec(arg);
     const flag = short ? short[1] : equals > 0 ? arg.slice(0, equals) : arg;
@@ -63,7 +67,10 @@ export function launchPolicy(args, { direct = false } = {}) {
     }
     if (!positional && ['resume','fork','agents'].includes(arg)) {
       resume = true;
+      resumeSubcommand = arg === 'resume';
       seen = new Set();
+    } else if (resumeSubcommand && (arg === '--last' || arg === '--all' || !arg.startsWith('-'))) {
+      resumeTarget = true;
     }
     if (flag === '-C' || flag === '--cd') explicitCwd = true;
     client.push(arg);
@@ -82,7 +89,8 @@ export function launchPolicy(args, { direct = false } = {}) {
   if (autoReview) Object.assign(policy, { sandbox: 'workspace-write', approval: 'on-request', reviewer: 'auto_review' });
   if (bypass) Object.assign(policy, { sandbox: 'danger-full-access', approval: 'never' });
   validatePolicy(policy);
-  if (!resume && !explicitCwd) client.unshift('-C', process.cwd());
+  const resumePicker = resumeSubcommand && !resumeTarget;
+  if ((!resume || resumePicker) && !explicitCwd) client.unshift('-C', process.cwd());
   return { client, policy };
 }
 
