@@ -190,7 +190,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       }
     }
     if (!thread.choice) await guardActiveCodexGoal(threadId, call);
-    const turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now());
+    const turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now(), params.clientUserMessageId ?? null);
     let writer;
     if (shared) {
       shared.starting.add(threadId);
