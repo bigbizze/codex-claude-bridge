@@ -65,6 +65,17 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       }
     }
   }
+  async function ensureGoalRecovered(threadId, callFn = call) {
+    try {
+      await ensureRecovered(threadId, callFn);
+    } catch (error) {
+      const message = error.message.startsWith('Gemini sync in progress')
+        ? error.message
+        : `Gemini history recovery failed: ${error.message}`;
+      notify('warning', { threadId, message });
+      throw Object.assign(new Error(message, { cause: error }), { code: error.code, data: error.data });
+    }
+  }
   async function reconcileGoalRun(threadId, callFn = call) {
     let state = readState(dir, threadId);
     if (!state.goalRun) return false;
@@ -581,7 +592,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         }
         rejectGoal(params.threadId, 'Finish or interrupt the active Gemini turn first');
       }
-      await ensureRecovered(params.threadId, call);
+      await ensureGoalRecovered(params.threadId, call);
       await reconcileGoalRun(params.threadId, call);
       if (!thread.choice) {
         const result = await call(method, params);
@@ -602,7 +613,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
     if (method === 'thread/goal/clear') {
       if (active) rejectGoal(params.threadId, 'Finish or interrupt the active Gemini turn first');
-      await ensureRecovered(params.threadId, call);
+      await ensureGoalRecovered(params.threadId, call);
       await reconcileGoalRun(params.threadId, call);
       const result = await call(method, params);
       const current = readState(dir, params.threadId);
