@@ -242,6 +242,19 @@ export function recoverSync(ctx) {
   });
 }
 
+// agy cancels ask_question over ACP and streams the question as text that it never stores.
+export function unsavedQuestion(turn, entries) {
+  const items = turn?.items ?? [];
+  const last = items.at(-1);
+  const call = items.at(-2);
+  if (last?.type !== 'agentMessage' || call?.type !== 'dynamicToolCall' || call.tool !== 'ask_question') return null;
+  const text = last.text.trim();
+  if (!text) return null;
+  const saved = entries.some(entry => entry.kind === 'message' && entry.role === 'assistant' &&
+    entry.content.some(part => part.kind === 'text' && part.text.trim() === text));
+  return saved ? null : text;
+}
+
 // Called after the terminal ACP result, including cancellation. fromStep is
 // inclusive. The export includes all committed rows through the end of the turn.
 export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turnId, model, refusedSteps = [], refused, stopReason, turn, warnings, afterCodexTurnId, cwd, startedEmpty, goalDirty, refusalAnchor, chunkLimits }, read = exportConversation) {
@@ -269,6 +282,9 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
     if (refused && lastReply) excluded.add(lastReply.stepIndex);
     const entries = history.entries.map(entry => entry.role === 'assistant' && excluded.has(entry.stepIndex)
       ? { ...entry, refusal: { provider: 'google' } } : entry);
+    const question = rows.length ? unsavedQuestion(turn, history.entries) : null;
+    if (question) entries.push({ id: 'bridge:question:' + turnId, origin: [], stepIndex: rows.at(-1).idx,
+      kind: 'message', role: 'assistant', content: [{ kind: 'text', text: question }] });
     const batches = planInjectBatches(fromStep, rows.length, entries,
       batchEntries => toInjectItems({ ...history, entries: batchEntries }), chunkLimits);
     const priorAnchor = (state.terminal?.turnId === turnId ? state.terminal.refusalAnchor : undefined) ?? refusalAnchor ?? [];

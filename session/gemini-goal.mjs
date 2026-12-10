@@ -253,6 +253,10 @@ export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseT
       if (markers.cancelled) return { status: 'paused', dirtySegment: false, tokensDelta, durationSeconds, warning: null };
       if (markers.complete) return { status: 'complete', dirtySegment: false, tokensDelta, durationSeconds, warning: null };
     }
+    if (turn.items.at(-2)?.type === 'dynamicToolCall' && turn.items.at(-2).tool === 'ask_question') {
+      return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds,
+        warning: 'Gemini goal paused: Gemini asked a question. Answer it, then run /goal resume.' };
+    }
   }
   return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: null };
 }

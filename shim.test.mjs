@@ -1021,3 +1021,21 @@ test('goal commands report Gemini history recovery failures as warnings without 
   );
   assert.deepEqual(warnings, []);
 });
+
+test('goal update errors from Codex are also sent as warnings, because the TUI hides the reason', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-goal-error-warn-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const id = randomUUID();
+  const warnings = [];
+  const router = geminiRouting({
+    backend: { families: [{ model: 'gemini/gemini-4-neon', ids: { low: 'neon-low' } }], facts: { supportsGoal: true } },
+    dir,
+    ownerId: randomUUID(),
+    send: message => { if (message.method === 'warning') warnings.push(message.params); },
+    call: async method => { if (method === 'thread/goal/set') throw new Error('goal store is locked'); return {}; },
+  });
+  t.after(async () => { await router.close(); });
+  router.opened('thread/start', { model: 'openai/gpt-5' }, { thread: { id, path: join(dir, 'rollout.jsonl') }, cwd: dir });
+  await assert.rejects(router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, status: 'active' } }), /goal store is locked/);
+  assert.deepEqual(warnings, [{ threadId: id, message: 'Goal update failed: goal store is locked' }]);
+});
