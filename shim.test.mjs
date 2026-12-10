@@ -13,6 +13,7 @@ import { askQuestion } from './session/questions.mjs';
 import { geminiRouting } from './session/gemini-router.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
 import { selectModel } from './adapters/agy/models.mjs';
+import { launchPolicy } from './session/launch-policy.mjs';
 import { shimLaunch } from './session/router.mjs';
 
 test('launcher preserves backend approval policy and never attaches a noninteractive command', () => {
@@ -20,6 +21,18 @@ test('launcher preserves backend approval policy and never attaches a noninterac
   const launch = shimLaunch([...args, 'resume', '--last'], true, true, 'anthropic/test');
   assert.deepEqual(launch.backend, ['-c', 'model="openai/test"', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="on-request"']);
   assert.deepEqual(launch.client, ['-m', 'openai/test', 'resume', '--last']);
+  assert.deepEqual(shimLaunch([], true, true, 'anthropic/test').client, ['-m', 'anthropic/test', '-C', process.cwd()]);
+  assert.deepEqual(shimLaunch(['resume'], true, true, 'anthropic/test').client, ['-C', process.cwd(), 'resume']);
+  assert.deepEqual(shimLaunch(['-C', '/x', 'resume'], true, true, 'anthropic/test').client, ['-C', '/x', 'resume']);
+  assert.deepEqual(shimLaunch(['resume', 'abc-123'], true, true, 'anthropic/test').client, ['resume', 'abc-123']);
+  assert.deepEqual(shimLaunch(['resume', '--all'], true, true, 'anthropic/test').client, ['resume', '--all']);
+  assert.deepEqual(launchPolicy([]).client, ['-C', process.cwd()]);
+  assert.deepEqual(launchPolicy(['resume']).client, ['-C', process.cwd(), 'resume']);
+  assert.deepEqual(launchPolicy(['-C', '/x', 'resume']).client, ['-C', '/x', 'resume']);
+  assert.deepEqual(launchPolicy(['resume', '--last']).client, ['resume', '--last']);
+  assert.deepEqual(launchPolicy(['resume', 'abc-123']).client, ['resume', 'abc-123']);
+  assert.deepEqual(launchPolicy(['resume', '--all']).client, ['resume', '--all']);
+  assert.deepEqual(launchPolicy(['fork']).client, ['fork']);
   assert.equal(shimLaunch([...args, 'exec', 'prompt'], true, true), undefined);
   assert.equal(shimLaunch([], true, false), undefined);
   assert.equal(shimLaunch([], false, true), undefined);
@@ -948,4 +961,36 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     router2.handle({ id: 3, method: 'thread/goal/set', params: { threadId: id2, status: 'paused', objective: 'edited' } }),
     /edits could not be saved/,
   );
+});
+
+test('goal commands report Gemini history recovery failures as warnings without affecting settings updates', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-goal-recover-warn-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  updateThreadState(dir, id, { terminal: { turnId: 'turn-1', status: 'interrupted' } });
+  const warnings = [];
+  const router = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal: true } },
+    dir,
+    ownerId: randomUUID(),
+    send: message => { if (message.method === 'warning') warnings.push(message.params); },
+    call: async () => ({}),
+    recover: async () => { throw Object.assign(new Error('inject rejected'), { code: -32602, data: { detail: 'bad' } }); },
+  });
+  t.after(async () => { await router.close(); });
+  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout.jsonl') }, cwd: dir, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+
+  await assert.rejects(
+    router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Run goal', status: 'active' } }),
+    error => error.message === 'Gemini history recovery failed: inject rejected' && error.code === -32602 && error.data?.detail === 'bad',
+  );
+  assert.deepEqual(warnings, [{ threadId: id, message: 'Gemini history recovery failed: inject rejected' }]);
+
+  warnings.length = 0;
+  await assert.rejects(
+    router.handle({ id: 2, method: 'thread/settings/update', params: { threadId: id, model: 'openai/gpt-5' } }),
+    error => error.message === 'inject rejected' && error.code === -32602,
+  );
+  assert.deepEqual(warnings, []);
 });
