@@ -303,3 +303,31 @@ test('cutGeminiHistory scopes goalUsageOffset to deferGoalContinuation, omits go
   });
   assert.equal(readState(dir, forkUnsynced).segments[1].agyConversationId, undefined);
 });
+
+test('a question Gemini prints after agy cancels ask_question reaches Codex history once', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gemini-question-sync-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const threadId = randomUUID();
+  const path = join(dir, 'rollout');
+  appendFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n');
+  const ctx = { dir, path, threadId, ownerId: randomUUID(), call: async (_method, { items }) => {
+    for (const item of items) appendFileSync(path, JSON.stringify({ type: 'response_item', payload: item }) + '\n');
+    return {};
+  } };
+  const question = 'Red or blue?\n- [1] Red\n- [2] Blue';
+  const ask = { kind: 'tool_call', stepIndex: 1, callId: 'ask', name: 'ask_question', arguments: { encoding: 'json', value: '{}' } };
+  const exported = { version: 1, scope: 'request', source: { format: 'agy-steps', value: [{ idx: 0 }, { idx: 1 }, { idx: 2 }] },
+    entries: [{ kind: 'message', role: 'user', stepIndex: 0, content: text('Pick') }, ask,
+      { kind: 'tool_result', stepIndex: 2, callId: 'ask', isError: true, content: text('The tool outcome is unknown.') }] };
+  const record = { ...turn(), turn: { id: randomUUID(), status: 'completed', items: [
+    { type: 'userMessage', id: 'u', content: [] },
+    { type: 'dynamicToolCall', id: 'ask', tool: 'ask_question', status: 'failed' },
+    { type: 'agentMessage', id: 'm', text: '\n' + question + '\n' }] } };
+  record.turnId = record.turn.id;
+  await syncGeminiTurn(ctx, record, () => exported);
+  const rows = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(row => row.type === 'response_item');
+  const last = rows.at(-1).payload;
+  assert.equal(last.role, 'assistant');
+  assert.deepEqual(last.content, [{ type: 'output_text', text: question }]);
+  assert.equal(rows.filter(row => row.payload.role === 'assistant').length, 1);
+});
