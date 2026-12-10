@@ -287,7 +287,13 @@ export function routeCodex(socket, options, transport) {
         }
       } else if (gemini && await gemini.handle(message)) return;
       if (!transport.write(line)) socket.pause();
-    } catch (error) { fail(id, error); }
+    } catch (error) {
+      // The TUI replaces a settings error with its own generic text, so show the reason as a warning too.
+      if (['thread/settings/update', 'turn/settings/update'].includes(method)) {
+        send({ method: 'warning', params: { threadId: params?.threadId ?? null, message: 'Cannot change settings: ' + error.message } });
+      }
+      fail(id, error);
+    }
     finally {
       finishAttach?.(false);
       if (holdThreadId) heldGoalUpdates.delete(holdThreadId);
