@@ -55,10 +55,10 @@ export async function discoverGemini() {
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 // Verify an updated agy before a new turn uses it. Concurrent callers share one discovery.
-export async function refreshGemini(backend) {
+export async function refreshGemini(backend, { discover = discoverGemini, stamp = executableStamp } = {}) {
   if (backend?.refreshing) return backend.refreshing;
-  if (!backend?.stamp || executableStamp() === backend.stamp) return;
-  backend.refreshing = discoverGemini()
+  if (!backend?.stamp || stamp() === backend.stamp) return;
+  backend.refreshing = discover()
     .then(found => {
       // Keep the old stamp so the next turn tries again.
       if (!found.families.length) throw new Error('Antigravity returned no Gemini models');

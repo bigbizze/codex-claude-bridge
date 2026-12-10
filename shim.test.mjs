@@ -12,7 +12,7 @@ import { sharedGeminiRuntime } from './session/control.mjs';
 import { askQuestion } from './session/questions.mjs';
 import { geminiRouting } from './session/gemini-router.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
-import { selectModel } from './adapters/agy/models.mjs';
+import { refreshGemini, selectModel } from './adapters/agy/models.mjs';
 import { shimLaunch } from './session/router.mjs';
 
 test('launcher preserves backend approval policy and never attaches a noninteractive command', () => {
@@ -948,4 +948,31 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     router2.handle({ id: 3, method: 'thread/goal/set', params: { threadId: id2, status: 'paused', objective: 'edited' } }),
     /edits could not be saved/,
   );
+});
+
+test('refreshGemini shares one concurrent discovery, updates backend in place, and retries after empty discovery', async () => {
+  const backend = { stamp: 'v1', facts: { binaryHash: 'old' }, families: [{ model: 'gemini/gemini-4-neon', ids: { low: 'old-low' } }] };
+  let calls = 0;
+  await refreshGemini(backend, { stamp: () => 'v1', discover: async () => { calls++; return backend; } });
+  assert.equal(calls, 0);
+
+  let currentStamp = 'v2';
+  const gate = Promise.withResolvers();
+  const discovered = { stamp: 'v2', facts: { binaryHash: 'new' }, families: [{ model: 'gemini/gemini-4-neon', ids: { low: 'new-low' } }] };
+  const p1 = refreshGemini(backend, { stamp: () => currentStamp, discover: async () => { calls++; return gate.promise; } });
+  const p2 = refreshGemini(backend, { stamp: () => currentStamp, discover: async () => { calls++; return discovered; } });
+  gate.resolve(discovered);
+  await Promise.all([p1, p2]);
+  assert.equal(calls, 1);
+  assert.equal(backend.stamp, 'v2');
+  assert.equal(backend.facts.binaryHash, 'new');
+  assert.equal(backend.refreshing, undefined);
+
+  currentStamp = 'v3';
+  await assert.rejects(
+    refreshGemini(backend, { stamp: () => currentStamp, discover: async () => ({ stamp: 'v3', facts: { binaryHash: 'bad' }, families: [] }) }),
+    /no Gemini models/,
+  );
+  assert.equal(backend.stamp, 'v2');
+  assert.equal(backend.facts.binaryHash, 'new');
 });
