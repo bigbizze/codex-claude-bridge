@@ -1,7 +1,8 @@
 import { basename } from 'node:path';
 
-export function beginTurn(id, input, itemId, now) {
-  const item = { type: 'userMessage', id: itemId, clientId: null, content: input, startedAtMs: now, completedAtMs: now };
+// clientId lets the TUI recognize the echo of a message it already shows.
+export function beginTurn(id, input, itemId, now, clientId = null) {
+  const item = { type: 'userMessage', id: itemId, clientId, content: input, startedAtMs: now, completedAtMs: now };
   return { id, rootTurnId: id, items: [item], itemsView: 'full', status: 'inProgress', error: null,
     startedAt: Math.floor(now / 1000), completedAt: null, durationMs: null };
 }
