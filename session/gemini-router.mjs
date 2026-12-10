@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { beginTurn, endTurn } from '../adapters/agy/events.mjs';
-import { selectModel } from '../adapters/agy/models.mjs';
+import { refreshGemini, selectModel } from '../adapters/agy/models.mjs';
 import { storeInlineImages } from '../image-data.mjs';
 import { validId } from './ledger.mjs';
 import { pendingSegment, prepareSyncThread, readState, syncInProgress, threadName, updateThreadState } from './sync.mjs';
@@ -162,6 +162,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   async function start(id, params, thread, model) {
     const threadId = params.threadId;
     if (running.has(threadId)) throw new Error('A Gemini turn is already active');
+    await refreshGemini(backend);
     const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
@@ -217,6 +218,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   }
   async function startGoalTurn(id, params, thread, existing) {
     const threadId = params.threadId;
+    await refreshGemini(backend);
     if (!backend?.facts?.supportsGoal) {
       rejectGoal(threadId, 'Installed Antigravity does not advertise /goal support');
     }

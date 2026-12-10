@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { verifyInstallation } from './guard.mjs';
+import { installedBinary, verifyInstallation } from './guard.mjs';
 import { acpCheck } from './acp-check.mjs';
 
 import { sortCatalog } from '../../proxy/model-catalog.mjs';
@@ -36,14 +36,30 @@ export function withGeminiModels(catalog, families, images) {
   });
   return sortCatalog([...catalog.models, ...entries]);
 }
+// A replaced or updated agy changes its resolved path, inode, size or times.
+function executableStamp() {
+  const binary = installedBinary('agy');
+  const { ino, size, mtimeMs, ctimeMs } = statSync(binary);
+  return JSON.stringify([binary, ino, size, mtimeMs, ctimeMs]);
+}
 export async function discoverGemini() {
+  const stamp = executableStamp();
   const facts = await verifyInstallation();
   const home = mkdtempSync(join(tmpdir(), 'bridge-agy-models-'));
   try {
     return await acpCheck(facts, home, home, async (call, capabilities) => {
       const { result } = await call('session/new', { cwd: home, mcpServers: [] });
       // List image input only when this agy accepts image prompts.
-      return { facts, images: Boolean(capabilities.promptCapabilities?.image), families: modelFamilies(result.models.availableModels) };
+      return { stamp, facts, images: Boolean(capabilities.promptCapabilities?.image), families: modelFamilies(result.models.availableModels) };
     }, true);
   } finally { rmSync(home, { recursive: true, force: true }); }
+}
+// Verify an updated agy before a new turn uses it. Concurrent callers share one discovery.
+export function refreshGemini(backend) {
+  if (backend?.refreshing) return backend.refreshing;
+  if (!backend?.stamp || executableStamp() === backend.stamp) return Promise.resolve();
+  backend.refreshing = discoverGemini()
+    .then(found => { Object.assign(backend, found); })
+    .finally(() => { delete backend.refreshing; });
+  return backend.refreshing;
 }

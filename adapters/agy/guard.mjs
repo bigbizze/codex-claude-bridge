@@ -17,7 +17,7 @@ import schema from './schema.json' with { type: 'json' };
 const hash = data => createHash('sha256').update(data).digest('hex');
 const importerVersion = 1;
 
-function installedBinary(command) {
+export function installedBinary(command) {
   for (const candidate of command.includes('/') ? [command] : process.env.PATH.split(delimiter).map(dir => join(dir, command))) {
     try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); } catch {}
   }
