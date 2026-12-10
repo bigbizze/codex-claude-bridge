@@ -19,7 +19,27 @@ function closeMessage(items, now, events) {
   return [...items.slice(0, -1), item];
 }
 
-export function applyUpdate(turn, update, newId, now) {
+function commandFor(update, cwd) {
+  const input = update.rawInput ?? update.args ?? {};
+  if (update.kind === 'execute' && typeof input.CommandLine === 'string') {
+    return { command: input.CommandLine, cwd: typeof input.Cwd === 'string' ? input.Cwd : cwd, commandActions: [{ type: 'unknown', command: input.CommandLine }] };
+  }
+  if (update.kind === 'read' && typeof input.Path === 'string') {
+    const command = 'read ' + input.Path;
+    return { command, cwd, commandActions: [{ type: 'read', command, name: input.Path.split('/').at(-1), path: input.Path }] };
+  }
+  return null;
+}
+
+function outputText(update) {
+  const parts = (update.content ?? []).filter(part => part.content?.type === 'text').map(part => part.content.text);
+  if (parts.length) return parts.join('\n');
+  if (update.rawOutput == null) return null;
+  if (typeof update.rawOutput === 'string') return update.rawOutput;
+  return typeof update.rawOutput.output === 'string' ? update.rawOutput.output : JSON.stringify(update.rawOutput);
+}
+
+export function applyUpdate(turn, update, newId, now, cwd = null) {
   let items = turn.items;
   const events = [];
   if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
@@ -35,12 +55,22 @@ export function applyUpdate(turn, update, newId, now) {
     events.push({ method: 'item/agentMessage/delta', params: { itemId: item.id, delta } });
   } else if (['tool_call','tool_call_update'].includes(update.sessionUpdate)) {
     items = closeMessage(items, now, events);
-    const prior = items.find(item => item.type === 'dynamicToolCall' && item.id === update.toolCallId);
-    const item = prior ?? { type: 'dynamicToolCall', id: update.toolCallId, namespace: 'antigravity',
-      tool: update.name || update.title || update.kind || 'tool', arguments: update.rawInput ?? {}, status: 'inProgress',
-      contentItems: null, success: null, durationMs: null, startedAtMs: now, completedAtMs: null };
+    const prior = items.find(item => ['dynamicToolCall','commandExecution'].includes(item.type) && item.id === update.toolCallId);
+    const command = !prior && commandFor(update, cwd);
+    const item = prior ?? (command
+      ? { type: 'commandExecution', id: update.toolCallId, pluginId: null, scriptPath: null, ...command, processId: null,
+        source: 'agent', status: 'inProgress', aggregatedOutput: null, exitCode: null, durationMs: null, startedAtMs: now, completedAtMs: null }
+      : { type: 'dynamicToolCall', id: update.toolCallId, namespace: 'antigravity',
+        tool: update.name || update.title || update.kind || 'tool', arguments: update.rawInput ?? update.args ?? {}, status: 'inProgress',
+        contentItems: null, success: null, durationMs: null, startedAtMs: now, completedAtMs: null });
     if (!prior) { items = [...items, item]; events.push(event('started', item, now)); }
-    if (item.status === 'inProgress' && ['completed','failed'].includes(update.status)) {
+    if (item.status === 'inProgress' && ['completed','failed'].includes(update.status) && item.type === 'commandExecution') {
+      const exitCode = Number.isInteger(update.rawOutput?.exit_code) ? update.rawOutput.exit_code : null;
+      const completed = { ...item, status: update.status, aggregatedOutput: outputText(update), exitCode,
+        completedAtMs: now, durationMs: now - item.startedAtMs };
+      items = items.map(old => old === item ? completed : old);
+      events.push(event('completed', completed, now));
+    } else if (item.status === 'inProgress' && ['completed','failed'].includes(update.status)) {
       const contentItems = (update.content ?? []).filter(part => part.content?.type === 'text')
         .map(part => ({ type: 'inputText', text: part.content.text }));
       if (!contentItems.length && update.rawOutput != null) contentItems.push({ type: 'inputText',
@@ -57,6 +87,11 @@ export function applyUpdate(turn, update, newId, now) {
 export function endTurn(turn, status, error, now) {
   const events = [];
   const items = closeMessage(turn.items, now, events).map(item => {
+    if (item.type === 'commandExecution' && item.status === 'inProgress') {
+      const failed = { ...item, status: 'failed', durationMs: now - item.startedAtMs, completedAtMs: now, aggregatedOutput: 'The tool outcome is unknown.' };
+      events.push(event('completed', failed, now));
+      return failed;
+    }
     if (item.type !== 'dynamicToolCall' || item.status !== 'inProgress') return item;
     const failed = { ...item, status: 'failed', success: false, durationMs: now - item.startedAtMs, completedAtMs: now,
       contentItems: [{ type: 'inputText', text: 'The tool outcome is unknown.' }] };

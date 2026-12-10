@@ -1,5 +1,8 @@
 const outputLimit = 65536;
 function boundedTool(item) {
+  if (item.type === 'commandExecution' && item.aggregatedOutput?.length > outputLimit) {
+    return { ...item, aggregatedOutput: item.aggregatedOutput.slice(0, outputLimit) + '\n[Tool output truncated in saved history.]' };
+  }
   if (item.type !== 'dynamicToolCall' || !item.contentItems) return item;
   let remaining = outputLimit;
   const contentItems = [];
