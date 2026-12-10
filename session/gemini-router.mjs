@@ -164,6 +164,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     if (running.has(threadId)) throw new Error('A Gemini turn is already active');
     await refreshGemini(backend);
     const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+    // A later refresh must not change the facts of a turn that already started.
+    const turnBackend = { facts: backend.facts };
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
     if (shared) {
@@ -209,7 +211,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
           approvalPolicy, bypass: approvalPolicy === 'never' && sandbox?.type === 'dangerFullAccess', url, token,
           reconcileGoalRun: () => reconcileGoalRun(threadId, writer?.call ?? call) };
-        ({ turn: finished } = await runGeminiTurn(ctx, backend, choice, turn, controller.signal, emit,
+        ({ turn: finished } = await runGeminiTurn(ctx, turnBackend, choice, turn, controller.signal, emit,
           (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args)));
       } catch (error) { finished = endTurn(turn, 'failed', error, Date.now()).turn; }
       finally { running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
@@ -218,13 +220,15 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   }
   async function startGoalTurn(id, params, thread, existing) {
     const threadId = params.threadId;
-    await refreshGemini(backend);
+    try { await refreshGemini(backend); }
+    catch (error) { rejectGoal(threadId, error.message); }
     if (!backend?.facts?.supportsGoal) {
       rejectGoal(threadId, 'Installed Antigravity does not advertise /goal support');
     }
     let choice;
     try { choice = selectModel(backend.families, thread.choice.model, thread.choice.effort); }
     catch (error) { rejectGoal(threadId, error.message); }
+    const turnBackend = { facts: backend.facts };
     const sandbox = thread.settings.sandboxPolicy;
     const approvalPolicy = thread.settings.approvalPolicy;
     if (approvalPolicy === 'never' && sandbox?.type !== 'dangerFullAccess') {
@@ -324,7 +328,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         try {
           own(threadId);
           outcome = await runGeminiTurn(
-            ctx, backend, choice, turn, controller.signal, emit,
+            ctx, turnBackend, choice, turn, controller.signal, emit,
             (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args),
             {
               acpText: promptInfo.acpText,
