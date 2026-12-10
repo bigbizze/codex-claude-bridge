@@ -1,3 +1,5 @@
+import { basename } from 'node:path';
+
 export function beginTurn(id, input, itemId, now) {
   const item = { type: 'userMessage', id: itemId, clientId: null, content: input, startedAtMs: now, completedAtMs: now };
   return { id, rootTurnId: id, items: [item], itemsView: 'full', status: 'inProgress', error: null,
@@ -20,26 +22,32 @@ function closeMessage(items, now, events) {
 }
 
 function commandFor(update, cwd) {
-  const input = update.rawInput ?? update.args ?? {};
+  const input = update.rawInput ?? {};
+  const effectiveCwd = typeof cwd === 'string' ? cwd : '';
   if (update.kind === 'execute' && typeof input.CommandLine === 'string') {
-    return { command: input.CommandLine, cwd: typeof input.Cwd === 'string' ? input.Cwd : cwd, commandActions: [{ type: 'unknown', command: input.CommandLine }] };
+    return { command: input.CommandLine, cwd: typeof input.Cwd === 'string' ? input.Cwd : effectiveCwd, commandActions: [{ type: 'unknown', command: input.CommandLine }] };
   }
   if (update.kind === 'read' && typeof input.Path === 'string') {
     const command = 'read ' + input.Path;
-    return { command, cwd, commandActions: [{ type: 'read', command, name: input.Path.split('/').at(-1), path: input.Path }] };
+    return { command, cwd: effectiveCwd, commandActions: [{ type: 'read', command, name: basename(input.Path), path: input.Path }] };
   }
   return null;
 }
 
-function outputText(update) {
+function textParts(update, preferOutput = false) {
   const parts = (update.content ?? []).filter(part => part.content?.type === 'text').map(part => part.content.text);
-  if (parts.length) return parts.join('\n');
-  if (update.rawOutput == null) return null;
-  if (typeof update.rawOutput === 'string') return update.rawOutput;
-  return typeof update.rawOutput.output === 'string' ? update.rawOutput.output : JSON.stringify(update.rawOutput);
+  if (parts.length || update.rawOutput == null) return parts;
+  if (typeof update.rawOutput === 'string') return [update.rawOutput];
+  if (preferOutput && typeof update.rawOutput.output === 'string') return [update.rawOutput.output];
+  return [JSON.stringify(update.rawOutput)];
 }
 
-export function applyUpdate(turn, update, newId, now, cwd = null) {
+function outputText(update) {
+  const parts = textParts(update, true);
+  return parts.length ? parts.join('\n') : null;
+}
+
+export function applyUpdate(turn, update, newId, now, cwd = '') {
   let items = turn.items;
   const events = [];
   if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
@@ -61,7 +69,7 @@ export function applyUpdate(turn, update, newId, now, cwd = null) {
       ? { type: 'commandExecution', id: update.toolCallId, pluginId: null, scriptPath: null, ...command, processId: null,
         source: 'agent', status: 'inProgress', aggregatedOutput: null, exitCode: null, durationMs: null, startedAtMs: now, completedAtMs: null }
       : { type: 'dynamicToolCall', id: update.toolCallId, namespace: 'antigravity',
-        tool: update.name || update.title || update.kind || 'tool', arguments: update.rawInput ?? update.args ?? {}, status: 'inProgress',
+        tool: update.name || update.title || update.kind || 'tool', arguments: update.rawInput ?? {}, status: 'inProgress',
         contentItems: null, success: null, durationMs: null, startedAtMs: now, completedAtMs: null });
     if (!prior) { items = [...items, item]; events.push(event('started', item, now)); }
     if (item.status === 'inProgress' && ['completed','failed'].includes(update.status) && item.type === 'commandExecution') {
@@ -71,10 +79,7 @@ export function applyUpdate(turn, update, newId, now, cwd = null) {
       items = items.map(old => old === item ? completed : old);
       events.push(event('completed', completed, now));
     } else if (item.status === 'inProgress' && ['completed','failed'].includes(update.status)) {
-      const contentItems = (update.content ?? []).filter(part => part.content?.type === 'text')
-        .map(part => ({ type: 'inputText', text: part.content.text }));
-      if (!contentItems.length && update.rawOutput != null) contentItems.push({ type: 'inputText',
-        text: typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput) });
+      const contentItems = textParts(update).map(text => ({ type: 'inputText', text }));
       const completed = { ...item, contentItems, status: update.status, success: update.status === 'completed',
         completedAtMs: now, durationMs: now - item.startedAtMs };
       items = items.map(old => old === item ? completed : old);

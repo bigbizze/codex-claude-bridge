@@ -642,8 +642,9 @@ its file. The file edit completed without an approval prompt.
   errors. Codex runs the tools.
 - Backend B: ACP `session/request_permission` becomes `item/tool/requestUserInput`
   with "Allow once" and "Deny once", as `gemini-tui/session.mjs` does now. `agy`
-  runs the tool after the answer. The TUI only shows `agy` tool calls as
-  `dynamicToolCall` items.
+  runs the tool after the answer. The TUI shows `agy` shell (`execute`) and
+  file-read (`read`) tool calls as `commandExecution` items, and other tool
+  calls as `dynamicToolCall` items.
 - The shim gives each request to the TUI its own ID and stores
   `{ backend, connection generation, threadId, turnId, backend request ID }` in
   the session state. An answer is accepted only if the entry still exists. A
