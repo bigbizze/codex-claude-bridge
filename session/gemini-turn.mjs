@@ -163,7 +163,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
               goal.abort(new Error('Gemini goal guardrail: ' + tracked.cancelReason));
             }
           }
-          const applied = applyUpdate(turn, update, randomUUID(), Date.now());
+          const applied = applyUpdate(turn, update, randomUUID(), Date.now(), ctx.cwd);
           apply(applied, force);
           if (force && !applied.events.length && prompted && turn.status === 'inProgress') checkpoint(true);
         },
