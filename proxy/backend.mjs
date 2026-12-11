@@ -6,19 +6,23 @@ import { codexRateLimit } from './usage.mjs';
 
 // Codex reads usage limits only from its ChatGPT backend, and it requires HTTPS
 // for that origin. This proxy is that backend: it forwards every request to the
-// fixed ChatGPT origin and adds Claude to the `/wham/usage` response.
+// fixed ChatGPT origin and adds Claude and Gemini to the `/wham/usage` response.
 const ORIGIN = 'chatgpt.com';
 const hopByHop = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'content-length', 'accept-encoding', 'expect']);
 
-export function mergeUsage(body, claude, now = Date.now()) {
-  if (!claude || !body || typeof body !== 'object' || !('rate_limit' in body)) return body;
-  const others = (Array.isArray(body.additional_rate_limits) ? body.additional_rate_limits : []).filter(entry => entry?.metered_feature !== 'claude');
-  return { ...body, additional_rate_limits: [...others, codexRateLimit(claude, now)] };
+export function mergeUsage(body, extras, now = Date.now()) {
+  const list = (Array.isArray(extras) ? extras : [extras]).filter(Boolean);
+  if (!list.length || !body || typeof body !== 'object' || !('rate_limit' in body)) return body;
+  const entries = list.map(usage => codexRateLimit(usage, now));
+  const features = new Set(entries.map(entry => entry.metered_feature));
+  const others = (Array.isArray(body.additional_rate_limits) ? body.additional_rate_limits : [])
+    .filter(entry => !features.has(entry?.metered_feature));
+  return { ...body, additional_rate_limits: [...others, ...entries] };
 }
 
 // Codex cannot send a header to its backend, so a per-launch secret is the first
 // path segment of chatgpt_base_url. It is visible in the process list. The proxy
-// adds no credentials, so a user who reads it can see only the Claude usage.
+// adds no credentials, so a user who reads it can see only Claude and Gemini usage.
 const unprefixed = (path, secret) => path.startsWith(`/${secret}/`) ? path.slice(secret.length + 1) : undefined;
 
 // Certificate errors stay until the user acts, for example after TLS inspection
@@ -41,10 +45,11 @@ export function createBackend({ key, cert, secret, usageReader, fetchImpl = fetc
       }
       const hasBody = !['GET', 'HEAD'].includes(req.method);
       const usage = req.method === 'GET' && url.pathname.replace(/\/+$/, '').endsWith('/wham/usage');
-      const [upstream, claude] = await Promise.all([
+      const [upstream, claude, gemini] = await Promise.all([
         fetchImpl(url, { method: req.method, headers, body: hasBody ? Readable.toWeb(req) : undefined, duplex: hasBody ? 'half' : undefined,
           redirect: 'manual', signal: controller.signal }),
-        usage ? usageReader?.claude().catch(() => undefined) : undefined,
+        usage ? usageReader?.claude?.().catch(() => undefined) : undefined,
+        usage ? usageReader?.gemini?.().catch(() => undefined) : undefined,
       ]);
       const responseHeaders = {};
       // fetch decodes the body, so the upstream encoding and length are no longer valid.
@@ -56,8 +61,8 @@ export function createBackend({ key, cert, secret, usageReader, fetchImpl = fetc
         let body = text;
         let parsed;
         try { parsed = JSON.parse(text); } catch {}
-        if (!parsed || typeof parsed !== 'object' || !('rate_limit' in parsed)) warn('ChatGPT usage format changed. Claude limits are not shown in /status until the bridge is updated.');
-        else body = JSON.stringify(mergeUsage(parsed, claude));
+        if (!parsed || typeof parsed !== 'object' || !('rate_limit' in parsed)) warn('ChatGPT usage format changed. Claude and Gemini limits are not shown in /status until the bridge is updated.');
+        else body = JSON.stringify(mergeUsage(parsed, [claude, gemini]));
         res.writeHead(upstream.status, responseHeaders);
         res.end(body);
         return;

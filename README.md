@@ -9,7 +9,7 @@ The default model is `anthropic/claude-opus-5-5` with medium reasoning effort.
 
 Requirements: Node.js 22.16 or newer, the `codex` and `pi` CLIs on `PATH`, and
 Anthropic access configured in Pi, and OpenAI access configured with `codex login`.
-`openssl` is optional. It is necessary only to show Claude limits in `/status`.
+`openssl` is optional. It is necessary only to show Claude and Gemini limits in `/status`.
 The combined model picker and routing are tested with Codex 0.173.0 and Pi 1.7.0.
 Use Pi 1.3.0 or newer. Pi's catalog service sends older Pi versions an older
 Anthropic model list, so newer models such as `claude-fable-5-2` are missing
@@ -259,23 +259,24 @@ and removes files in it that are older than 3 days:
 
 ## Usage limits
 
-`/status` shows your Claude subscription limits (5-hour and weekly) below the
-ChatGPT limits. Codex reads limits only from its ChatGPT backend, and it
-requires HTTPS for that backend. So each launch does these steps:
+`/status` shows your Claude and Gemini subscription limits (5-hour and weekly)
+below the ChatGPT limits. Codex reads limits only from its ChatGPT backend, and
+it requires HTTPS for that backend. So each launch does these steps:
 
 1. It creates a CA and a `localhost` certificate with `openssl`, valid for 30
    days, in the temporary run folder. It deletes the CA private key after it
    signs the certificate, so the CA cannot sign other certificates.
 2. Pi serves a loopback HTTPS proxy. The proxy sends every request to
    `https://chatgpt.com` without changes. In the `/wham/usage` response, it
-   adds one `claude` entry from Anthropic's usage endpoint (cached for 60 s).
-   Anthropic rate-limits that endpoint per account, and each bridge session
-   runs its own Pi process. So all sessions share the last reading and the
-   request timing in `${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/claude-usage.json`
-   (mode 0600). The sessions together send at most one request every 30 s.
-   After an HTTP 429 or a server error, requests stop for 1 minute, then 2, 4
-   and so on up to 15 minutes, and the last good reading from the past 10
-   minutes is shown instead.
+   adds a `claude` entry from Anthropic's usage endpoint and, when `agy` is
+   available and `CODEX_BRIDGE_GEMINI` is not `0`, a `gemini` entry from
+   `agy usage --json` (each cached for 60 s). Each bridge session runs its own
+   Pi process, so all sessions share the last reading and request timing in
+   `${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/claude-usage.json`
+   and `gemini-usage.json` (mode 0600). Across sessions, each provider is read
+   at most once every 30 s. After a rate limit or failure, reads pause for 1
+   minute, then 2, 4 and so on up to 15 minutes, and the last good reading from
+   the past 10 minutes is shown instead.
 3. Codex starts with `chatgpt_base_url` set to the proxy and
    `CODEX_CA_CERTIFICATE` set to the CA. This adds one trusted CA for that
    Codex process only. The system certificates stay trusted. If you already set
@@ -283,14 +284,14 @@ requires HTTPS for that backend. So each launch does these steps:
    of that file. The proxy accepts only requests whose path starts with a
    per-launch secret. This secret is in the Codex command line, so it is not
    the bridge token. The proxy adds no credentials, so a user who can read the
-   secret can see only your Claude usage. If you use TLS inspection, set `NODE_EXTRA_CA_CERTS`
-   for the bridge so the proxy can reach `chatgpt.com`.
+   secret can see only your Claude and Gemini usage. If you use TLS inspection,
+   set `NODE_EXTRA_CA_CERTS` for the bridge so the proxy can reach `chatgpt.com`.
 
-If `openssl` is missing, or the Claude usage request fails and there is no
-reading from the past 10 minutes, `/status` shows the ChatGPT limits only.
-`codex-claude --check` shows when Anthropic rate-limited the usage endpoint and
-when the next read is allowed. Set `CODEX_BRIDGE_STATUS=0` to turn this off. Claude
-limits do not appear in the status line or in `/usage` analytics.
+If `openssl` is missing, or a provider usage read fails and there is no reading
+from the past 10 minutes, `/status` omits that provider's row.
+`codex-claude --check` shows when a provider usage read is backed off and when
+the next read is allowed. Set `CODEX_BRIDGE_STATUS=0` to turn this off. Claude
+and Gemini limits do not appear in the status line or in `/usage` analytics.
 
 When a model reaches its usage limit before it sends any output, the bridge
 can wait until the limit resets and then send the same request again. Codex
@@ -323,10 +324,10 @@ changed format, removed endpoint or proxy certificate failure, and prints the
 list after Codex exits under `codex-claude-bridge warnings`. Network failures
 and temporary server errors are not in this list.
 
-`codex-claude --check` also reads the Claude usage endpoint and the ChatGPT
-limits through the `/status` proxy. It makes no model request, so it uses no
-usage. It exits with an error if a format changed or if Codex does not show the
-Claude row.
+`codex-claude --check` also reads the Claude and Gemini usage sources and the
+ChatGPT limits through the `/status` proxy. It makes no model request, so it
+uses no usage. It exits with an error if a format changed or if Codex does not
+show a row for an available provider.
 
 ## Supported and unsupported operations
 

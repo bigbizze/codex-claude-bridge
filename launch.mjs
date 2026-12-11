@@ -108,12 +108,12 @@ async function main() {
   warningsFile = join(runtimeDir, 'warnings.log');
   const env = { ...process.env, CODEX_PI_BRIDGE_TOKEN: token, CODEX_PI_STATE_KEY_FILE: keyFile, CODEX_PI_READY_FILE: readyFile, CODEX_PI_OPENAI_CATALOG: openaiCatalogFile,
     CODEX_PI_WARNINGS_FILE: warningsFile, CODEX_PI_BACKEND_SECRET: backendSecret };
-  // Claude limits in /status need a local HTTPS ChatGPT backend. Without openssl
-  // the bridge still works, and /status shows ChatGPT limits only.
+  // Claude and Gemini limits in /status need a local HTTPS ChatGPT backend. Without
+  // openssl the bridge still works, and /status shows ChatGPT limits only.
   let certificates;
   if (process.env.CODEX_BRIDGE_STATUS !== '0') {
     try { certificates = await createLocalCertificates(runtimeDir); }
-    catch (error) { console.error(`Claude limits will not show in /status: cannot create a local certificate (${error.code === 'ENOENT' ? 'openssl is not installed' : error.message}).`); }
+    catch (error) { console.error(`Claude and Gemini limits will not show in /status: cannot create a local certificate (${error.code === 'ENOENT' ? 'openssl is not installed' : error.message}).`); }
   }
   if (certificates) Object.assign(env, { CODEX_PI_TLS_KEY: certificates.key, CODEX_PI_TLS_CERT: certificates.cert });
   const pi = child('pi', ['--mode', 'rpc', '--no-session', '--no-extensions', '-e', join(here, 'proxy', 'extension.ts'),
@@ -227,23 +227,43 @@ async function main() {
 async function checkUsage(ready, token, config, env) {
   const percent = window => window ? `${Math.round(window.usedPercent)}%` : 'none';
   const usage = await fetch(`http://127.0.0.1:${ready.port}/usage`, { headers: { authorization: `Bearer ${token}` } }).then(response => response.json());
+  const clock = time => new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const claude = usage.claude?.windows ?? [];
   const state = usage.claudeState;
-  const clock = time => new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const limited = state?.backoffUntil ? ` Anthropic's usage endpoint returned HTTP ${state.failure}; next read after ${clock(state.backoffUntil)}.` : '';
   console.log(usage.claude
     ? `Claude usage: OK; 5-hour ${percent(claude.find(item => item.id === 'five_hour'))}, weekly ${percent(claude.find(item => item.id === 'seven_day'))}`
       + `${state?.at ? ` (read at ${clock(state.at)})` : ''}.${limited}`
     : `Claude usage: unavailable.${limited}`);
+  if (process.env.CODEX_BRIDGE_GEMINI === '0') console.log('Gemini usage: off (CODEX_BRIDGE_GEMINI=0).');
+  else {
+    const gemini = usage.gemini?.windows ?? [];
+    const geminiState = usage.geminiState;
+    const geminiLimited = geminiState?.backoffUntil ? ` agy usage failed (${geminiState.failure}); next read after ${clock(geminiState.backoffUntil)}.` : '';
+    console.log(usage.gemini
+      ? `Gemini usage: OK; 5-hour ${percent(gemini.find(item => item.id === 'five_hour'))}, weekly ${percent(gemini.find(item => item.id === 'seven_day'))}`
+        + `${geminiState?.at ? ` (read at ${clock(geminiState.at)})` : ''}.${geminiLimited}`
+      : `Gemini usage: unavailable.${geminiLimited}`);
+  }
   if (!ready.backendPort) console.log('/status proxy: off (CODEX_BRIDGE_STATUS=0 or no openssl).');
   else {
     const client = codexClient(config, { env });
     try {
       await client.initialize();
       const limits = await client.call('account/rateLimits/read');
-      const shown = Object.entries(limits.rateLimitsByLimitId ?? {}).some(([id, item]) => id === 'claude' || item?.limitName === 'Claude');
-      if (shown || !usage.claude?.windows.length) console.log(`/status proxy: OK; ChatGPT limits read${shown ? '; Claude row shown' : ''}.`);
-      else { console.log('/status proxy: Codex did not read the Claude row. Codex changed how it reads limits; the bridge needs an update.'); return false; }
+      const byId = Object.entries(limits.rateLimitsByLimitId ?? {});
+      const claudeShown = byId.some(([id, item]) => id === 'claude' || item?.limitName === 'Claude');
+      const geminiShown = byId.some(([id, item]) => id === 'gemini' || item?.limitName === 'Gemini');
+      const missing = [
+        usage.claude?.windows.length && !claudeShown && 'Claude',
+        usage.gemini?.windows.length && !geminiShown && 'Gemini',
+      ].filter(Boolean);
+      if (missing.length) {
+        console.log(`/status proxy: Codex did not read the ${missing.join(' and ')} row. Codex changed how it reads limits; the bridge needs an update.`);
+        return false;
+      }
+      const rows = [claudeShown && 'Claude row shown', geminiShown && 'Gemini row shown'].filter(Boolean);
+      console.log(`/status proxy: OK; ChatGPT limits read${rows.length ? `; ${rows.join('; ')}` : ''}.`);
     } catch (error) {
       console.log(`/status proxy: ChatGPT limits not read (${error.message}). API-key accounts have no ChatGPT limits.`);
     } finally { await client.close(); }
