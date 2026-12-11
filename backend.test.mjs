@@ -45,10 +45,12 @@ test('the proxy needs the secret, forwards only to the fixed origin, and keeps C
   const calls = [];
   const warnings = [];
   let usageBody = chatgpt;
+  const readOptions = [];
   let claudeReader = async () => { throw new Error('offline'); };
   let geminiReader = async () => undefined;
   const backend = createBackend({ key: readFileSync(files.key), cert: readFileSync(files.cert), secret: 'secret',
-    usageReader: { claude: () => claudeReader(), gemini: () => geminiReader() }, warn: message => warnings.push(message),
+    usageReader: { claude: options => { readOptions.push(options); return claudeReader(); }, gemini: options => { readOptions.push(options); return geminiReader(); } },
+    warn: message => warnings.push(message),
     fetchImpl: async (url, options) => {
       calls.push({ url: String(url), headers: options.headers });
       return url.pathname.endsWith('/wham/usage') ? Response.json(usageBody) : new Response('plain', { headers: { 'content-type': 'text/plain' } });
@@ -63,6 +65,8 @@ test('the proxy needs the secret, forwards only to the fixed origin, and keeps C
   });
   const usage = await get('/secret/backend-api/wham/usage');
   assert.deepEqual(JSON.parse(usage.body), chatgpt);
+  // Each /status asks both providers for a fresh read.
+  assert.deepEqual(readOptions, [{ fresh: true }, { fresh: true }]);
   // Gemini still appears when Claude fails, and both appear when both succeed.
   geminiReader = async () => gemini;
   const geminiOnly = JSON.parse((await get('/secret/backend-api/wham/usage')).body);

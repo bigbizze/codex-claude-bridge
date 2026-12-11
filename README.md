@@ -270,7 +270,8 @@ it requires HTTPS for that backend. So each launch does these steps:
    `https://chatgpt.com` without changes. In the `/wham/usage` response, it
    adds a `claude` entry from Anthropic's usage endpoint and, when `agy` is
    available and `CODEX_BRIDGE_GEMINI` is not `0`, a `gemini` entry from
-   `agy usage --json` (each cached for 60 s). Each bridge session runs its own
+   `agy usage --json`. Each `/status` asks both providers for a fresh reading;
+   other reads use a 60 s cache. Each bridge session runs its own
    Pi process, so all sessions share the last reading and request timing in
    `${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/claude-usage.json`
    and `gemini-usage.json` (mode 0600). Across sessions, each provider is read

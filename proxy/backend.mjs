@@ -48,8 +48,8 @@ export function createBackend({ key, cert, secret, usageReader, fetchImpl = fetc
       const [upstream, claude, gemini] = await Promise.all([
         fetchImpl(url, { method: req.method, headers, body: hasBody ? Readable.toWeb(req) : undefined, duplex: hasBody ? 'half' : undefined,
           redirect: 'manual', signal: controller.signal }),
-        usage ? usageReader?.claude?.().catch(() => undefined) : undefined,
-        usage ? usageReader?.gemini?.().catch(() => undefined) : undefined,
+        usage ? usageReader?.claude?.({ fresh: true }).catch(() => undefined) : undefined,
+        usage ? usageReader?.gemini?.({ fresh: true }).catch(() => undefined) : undefined,
       ]);
       const responseHeaders = {};
       // fetch decodes the body, so the upstream encoding and length are no longer valid.
