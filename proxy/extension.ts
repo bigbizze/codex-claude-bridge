@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createBridge, createCodec } from './bridge.mjs';
-import { createUsage } from './usage.mjs';
+import { createUsage, findAgy, readAgyUsage } from './usage.mjs';
 import { waitPolicy, parseDuration } from './limits.mjs';
 import { createBackend } from './backend.mjs';
 import { createWarnings } from '../warnings.mjs';
@@ -14,6 +14,7 @@ const listen = (server: any) => new Promise<void>((resolve, reject) => {
 export default function (pi: any) {
   let bridge: ReturnType<typeof createBridge> | undefined;
   let backend: ReturnType<typeof createBackend> | undefined;
+  const shutdown = new AbortController();
   pi.on('session_start', async (_event: unknown, ctx: any) => {
     const token = process.env.CODEX_PI_BRIDGE_TOKEN;
     const keyFile = process.env.CODEX_PI_STATE_KEY_FILE;
@@ -25,8 +26,11 @@ export default function (pi: any) {
     if (process.env.CODEX_BRIDGE_WAIT_MAX && parseDuration(process.env.CODEX_BRIDGE_WAIT_MAX) === undefined) {
       warn(`CODEX_BRIDGE_WAIT_MAX="${process.env.CODEX_BRIDGE_WAIT_MAX}" is not valid, so the default of 6h was used. Use a number with s, m or h, for example 90m.`);
     }
+    const agyBinary = process.env.CODEX_BRIDGE_GEMINI === '0' ? undefined : findAgy();
+    const geminiUsage = agyBinary ? () => readAgyUsage({ binary: agyBinary, signal: shutdown.signal }) : undefined;
     const usageReader = createUsage({ claudeToken: () => ctx.modelRegistry.getApiKeyForProvider('anthropic'),
-      cacheFile: join(dirname(keyFile), 'claude-usage.json'), log, warn });
+      cacheFile: join(dirname(keyFile), 'claude-usage.json'), geminiUsage,
+      geminiCacheFile: join(dirname(keyFile), 'gemini-usage.json'), log, warn });
     bridge = createBridge({ registry: ctx.modelRegistry, token, codec: createCodec(readFileSync(keyFile)), usageReader, limitPolicy: waitPolicy(),
       ledgerDir: join(dirname(keyFile), 'threads'), warn,
       openai: openaiCatalogFile ? { catalog: openaiCatalog } : undefined });
@@ -46,6 +50,7 @@ export default function (pi: any) {
     renameSync(readyFile + '.tmp', readyFile);
   });
   pi.on('session_shutdown', async () => {
+    shutdown.abort();
     bridge?.close();
     backend?.closeAllConnections();
     backend?.close();

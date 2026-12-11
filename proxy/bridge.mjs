@@ -41,8 +41,16 @@ export function createBridge({ adapters = [], registry, token, codec, ledgerDir,
     const path = new URL(req.url, 'http://localhost').pathname;
     if (path.startsWith('/capture/')) return json(res, ...captureEndpoint(captures, path, req.method));
     if (req.method === 'GET' && path === '/health') return json(res, 200, { service: 'codex-claude-bridge', version: 2 });
-    if (req.method === 'GET' && path === '/usage') return json(res, 200, { claude: await usageReader?.claude({ fresh: true }).catch(() => undefined) ?? null,
-      claudeState: usageReader?.claudeState?.() ?? null });
+    if (req.method === 'GET' && path === '/usage') {
+      const [claudeUsage, geminiUsage] = await Promise.all([
+        usageReader?.claude?.({ fresh: true }).catch(() => undefined),
+        usageReader?.gemini?.({ fresh: true }).catch(() => undefined),
+      ]);
+      return json(res, 200, {
+        claude: claudeUsage ?? null, claudeState: usageReader?.claudeState?.() ?? null,
+        gemini: geminiUsage ?? null, geminiState: usageReader?.geminiState?.() ?? null,
+      });
+    }
     if (req.method === 'GET' && path === '/v1/models') return json(res, 200, models());
     if (req.method !== 'POST' || path !== '/v1/responses') return json(res, 404, { error: { message: 'Unsupported endpoint.' } });
     const controller = new AbortController();
