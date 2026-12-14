@@ -638,8 +638,9 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   preserving `sawOutput: true` and `liveTokens`, and sends a plain follow-up
   `session/prompt` (no `/goal` prefix even in `/goal` mode) on the same `agy acp`
   process and `sessionId`. Outer cancellation (Esc, `/goal pause`, unsubscribe,
-  or goal guardrails) always preempts queued steers. `thread/queue/*` remains
-  rejected during an active Gemini turn.
+  or goal guardrails) always preempts queued steers. Mutating `thread/queue/*`
+  methods remain rejected during an active Gemini turn, while read-only
+  `thread/queue/list` passes through.
 
 ### 3.7 Permissions and approvals
 
@@ -681,6 +682,32 @@ workspace routing discovery.
 
 Warnings to the user are app-server `warning` notifications, or an agent
 message in a Gemini turn. There is no warning item type.
+
+`routeCodex` owns a single error boundary for dispatched RPCs:
+
+1. **Reply first:** send the JSON-RPC error reply (`fail(id, error)`) for
+   requests (`id !== undefined`) before any warning or logging, and never send
+   error replies for notifications.
+2. **TUI warnings for swallowed live RPCs:** Codex TUI hides `error.message`
+   behind a generic `... failed in TUI` line for `thread/goal/set`,
+   `thread/goal/clear`, and `thread/settings/update` while staying alive, and
+   permanently suppresses identical `warning` strings after `F2` is dismissed
+   with `Esc`. For those three methods on non-helper threads, `routeCodex` sends
+   a per-connection numbered `warning` (`[n] <method>: <message>`) on the
+   requesting socket only. Active-turn rejections tell the user to finish or
+   interrupt the active Gemini turn (`press Esc`).
+3. **Non-throwing durable rejection log and fatal warnings:** every rejected
+   dispatch (and `pickerPage` failure) is appended as one sanitized JSON line
+   (`{ at, method, threadId, code, message }`, never logging `params`) to
+   `stateDir/bridge.log` (mode `0600`, rotated to `bridge.log.old` above 1 MB)
+   in interactive mode, or to `stderr` in `--serve` mode. For fatal TUI-exiting
+   rejections (`thread/compact/start`, `review/start`), the reason is also
+   written to `CODEX_PI_WARNINGS_FILE` so `launch.mjs` prints it directly under
+   Codex's exit message.
+4. **Q10 failed turns:** Gemini `turn/start` keeps sync recovery inside
+   `runGeminiTurn` and converts post-`already active` pre-flight failures into
+   failed turns (`turn/completed { status: 'failed' }`) so rejected prompts do
+   not wedge in the TUI follow-up queue.
 
 | Error | Behavior |
 | --- | --- |
@@ -926,16 +953,16 @@ is built (Q7).
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
-| `thread/settings/update` | 3.2. `model: null` keeps the held selection. The router orders settings changes and history writes per thread. Interrupts and permission answers can arrive while a request is waiting. |
-| `turn/start` | Route (3.2). Always return a turn. |
+| `thread/settings/update`, `turn/settings/update` | 3.2. `model: null` keeps the held selection. Selecting a Gemini model skips history recovery; switching away from Gemini recovers pending sync and reconciles stale goal runs before forwarding. The router orders settings changes and history writes per thread, blocks both during an active Gemini turn or goal activation, and awaits pass-through updates while `shared.writers` holds the thread. Interrupts and permission answers can arrive while a request is waiting. |
+| `turn/start` | Route (3.2). Always return a turn; keep Gemini recovery inside `runGeminiTurn` and report post-`already active` pre-flight failures as failed turns. |
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |
-| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, validate and enqueue `turn/steer` (replying `{ turnId }`, cancelling at the next safe tool/permission boundary, and re-prompting in-process on the same `agy acp` session; see 3.6), and reject `thread/queue/*`. |
-| `thread/compact/start` | Wait for any active Gemini turn to finish syncing, then forward. |
-| `review/start` | Forward. Reject while the selection is `gemini/*`. |
-| `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. |
-| `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments, the shim first lists the native turns from the newest turn back to the cut turn. Segments anchored after a removed turn are removed, and their display turn IDs go into the `revert` record. A fork through `lastTurnId` keeps that turn and removes the segment after it, because Codex drops the items injected after `lastTurnId`. A fork copies every kept agy conversation to a new ID so that the two threads do not share agy steps, even after a later rewind in the fork. If a copy fails, the fork imports the Codex history again on its next Gemini turn. A helper fork (`/side`) never runs Gemini, so it gets no agy copies and no Gemini state. |
-| `thread/unsubscribe` | Forward. Close the `agy` session of the thread. |
+| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, validate and enqueue `turn/steer` (replying `{ turnId }`, cancelling at the next safe tool/permission boundary, and re-prompting in-process on the same `agy acp` session; see 3.6), reject mutating `thread/queue/*` methods via the shared `isMutatingMethod` set, and let read-only `thread/queue/list` pass through. |
+| `thread/compact/start` | In direct mode, wait for an ordinary active Gemini turn to finish syncing, then forward. Reject during an active Gemini `/goal` turn or in `--serve` mode (writing the reason to `CODEX_PI_WARNINGS_FILE` and `bridge.log`). |
+| `review/start` | Forward. Reject while the selection is `gemini/*` (writing the reason to `CODEX_PI_WARNINGS_FILE` and `bridge.log`). |
+| `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. Failed direct-mode resumes release detached writer locks in `finally`; non-user helper resumes do not consume a CLI `-m` override. |
+| `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. Unattached idle `thread/fork` (`codex fork <id>`) works without a prior `thread/resume` when clean, rejects with a resume hint when unrecovered sync exists, and releases direct-mode source locks when detached. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments, the shim first lists the native turns from the newest turn back to the cut turn. Segments anchored after a removed turn are removed, and their display turn IDs go into the `revert` record. A fork through `lastTurnId` keeps that turn and removes the segment after it, because Codex drops the items injected after `lastTurnId`. A fork copies every kept agy conversation to a new ID so that the two threads do not share agy steps, even after a later rewind in the fork. If a copy fails, the fork imports the Codex history again on its next Gemini turn. A helper fork (`/side`) never runs Gemini, so it gets no agy copies and no Gemini state. |
+| `thread/unsubscribe` | Attached-gated for both active and idle threads: abort active Gemini work if any, forward, and clean up `attached`, `shared.detach`, direct writer locks, and `threads`. |
 | Server requests from Backend A | Forward both ways with the ID mapping in 3.7. |
 
 ## 4. agy import, export and version guard

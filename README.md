@@ -112,7 +112,9 @@ activity and permission requests. With `--yolo` (approval policy `never` and ful
 filesystem access), Antigravity runs with `--dangerously-skip-permissions` and
 asks no permission questions. With `never` and a restricted sandbox, the bridge
 denies Gemini tool requests that require approval and shows a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
-directory. The launcher removes that directory on exit. You can steer an active Gemini turn (including `/goal` runs) by sending a message mid-turn; the bridge waits for any running tools or open permission prompts to finish before redirecting Gemini in the same turn. Press Esc to interrupt immediately. Finish the active
+directory (removed on exit). Rejected bridge RPCs are logged as JSON lines (without prompt parameters) to
+`${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/bridge.log` (mode `0600`, rotated to `bridge.log.old` above 1 MB) in interactive mode,
+or to stderr in `--serve` mode. You can steer an active Gemini turn (including `/goal` runs) by sending a message mid-turn; the bridge waits for any running tools or open permission prompts to finish before redirecting Gemini in the same turn. Press Esc to interrupt immediately. Finish the active
 turn before changing providers. Fork, `/side` and revert keep the Gemini turns
 before the cut point. A fork continues the Gemini conversation in its own copy.
 While Gemini is selected, `/compact` waits for an active Gemini turn to
@@ -221,7 +223,12 @@ another path. The socket folder must be private (`0700`) and owned by you. If
 the service restarts, open TUIs reconnect by themselves when the socket folder
 stays in place. In shared-service mode, Gemini MCP forwarding resolves
 `mcp_servers` config and environment variables from the shared service process
-rather than per-client `-c` flags.
+rather than per-client `-c` flags. Known `--serve` limitations: if the launcher
+is killed with `SIGKILL`, `codex app-server --listen` ignores stdin EOF and can
+remain running as an orphan until stopped; and if a `thread/inject_items` sync
+times out after 30 s, the persistent `app-server` process stays alive across
+client reconnects, so recovering that thread requires restarting the shared
+service.
 
 On Linux, run it as a systemd user unit, for example
 `~/.config/systemd/user/codex-bridge.service`:
