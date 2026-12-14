@@ -53,11 +53,12 @@ Consistent with `docs/architecture.md` section 2.1:
 
 - **Core (`session/gemini-goal.mjs`):** Pure functions over plain data. No I/O, no `Date.now()`, no `randomUUID()`, no classes, no hidden mutable state.
   - `buildGoalPrompt(objective, { resume }) -> { acpText, displayText }`
+  - `buildGoalPauseNote(goal, usageOffset) -> string`
   - `projectGoal(codexGoal, goalRun, usageOffset, now) -> ThreadGoal | null`
   - `createGoalMonitor(baseTokensUsed, tokenBudget) -> monitor`
   - `resetGoalStepOnSteer(monitor) -> monitor`
   - `trackGoalUpdate(monitor, update) -> { monitor, cancelReason, checkpoint }`
-  - `classifyGoalEnd(turn, { stopReason, usage, liveTokens, baseTokensUsed, tokenBudget, cancelReason, error }) -> { status, dirtySegment, tokensDelta, durationSeconds, warning }`
+  - `classifyGoalEnd(turn, { stopReason, usage, liveTokens, baseTokensUsed, baseTimeUsedSeconds, tokenBudget, cancelReason, error }) -> { status, dirtySegment, tokensDelta, durationSeconds, warning }`
   - `accountUsageOffset(offset, codexCreatedAt, turnId, tokensDelta, durationSeconds) -> offset`
   - `planInjectBatches(entries, projectBatch, { maxItems, maxBytes }) -> batches`
 - **Shell (`session/gemini-router.mjs`, `session/gemini-turn.mjs`, `session/sync.mjs`, `session/control.mjs`, `session/ledger-events.mjs`, `adapters/codex/index.mjs`, `adapters/agy/acp-check.mjs`, `adapters/agy/guard.mjs`, `adapters/agy/import.mjs`, `adapters/agy/export.mjs`):**
@@ -90,6 +91,9 @@ goalUsageOffset?: {
   timeUsedSeconds: number,
   lastAccountedTurnId: string | null,   // idempotency guard across crashes
 } | null
+
+// 4. Last paused Gemini goal turn for which a cross-provider goal-state developer note was injected:
+goalNoteFor?: string | null
 ```
 
 ### Ownership and recovery rules
@@ -197,6 +201,7 @@ In `geminiRouting.notification(message)`:
 - **Gemini -> Non-Gemini (`thread/settings/update` when `thread.choice && !isGemini(model)`):**
   - Rejected while `running.has(threadId)`.
   - When idle: run `recover(threadId)` then `reconcileGoalRun` (if stale `goalRun` exists), forward `thread/settings/update` to Backend A, and clear only `selection` (never wiping an unreconciled `goalRun` if `pendingSync` existed). Retain `goalUsageOffset` (bound to `createdAt`) so cumulative usage remains accurate.
+  - After the Codex `thread/settings/update` call succeeds, if the Codex goal is `paused`, `state.goalUsageOffset?.createdAt === goal.createdAt`, and persisted `goalNoteFor` differs from `goalUsageOffset.lastAccountedTurnId`, inject one `developer` message via `thread/inject_items` summarizing the paused goal objective (first 200 characters) and Gemini usage (`tokensUsed`, `timeUsedSeconds`), then persist `goalNoteFor = goalUsageOffset.lastAccountedTurnId`. Because Codex does not store Gemini usage, this lets Claude and OpenAI see the paused goal state even though `get_goal` reports 0 usage. The note fires once per paused Gemini goal run (and again after a later `/goal resume` and pause), and `importableConversation` strips `developer` messages on re-import back into Gemini.
 
 ### 5.7 `/compact`, `thread/fork`, `thread/revert`, `thread/unsubscribe`, and shared detach
 - **`thread/compact/start`:** Reject with `'Finish or interrupt the active Gemini turn first'` when `running.get(threadId)?.isGoal` is true in **both** direct mode and shared mode (prevents direct-mode `/compact` from hanging indefinitely and blocking the per-thread queue ahead of `/goal pause`).
@@ -259,7 +264,8 @@ On every `session/update` during a Gemini `/goal` turn, run pure `trackGoalUpdat
 | --- | --- | --- |
 | `cancelReason === 'budgetLimited'` or (`tokenBudget != null && baseTokensUsed + turnTokens >= tokenBudget`) | `budgetLimited` | `false` (stays dirty) |
 | ACP error matching `STOP_REASON_QUOTA_EXHAUSTED` / quota exhaustion | `usageLimited` | `false` (stays dirty) |
-| User Esc (`turn/interrupt`), `/goal pause`, detach timeout, or `cancelReason` (`verificationRequired` / `noProgress` / `idleTimeout`) | `paused` (+ warning on guardrail/idle stop) | `false` (stays dirty) |
+| `cancelReason === 'userInterrupt'` (user Esc via `turn/interrupt`, no error) | `paused` (+ warning with cumulative usage and `/goal resume` hint) | `false` (stays dirty) |
+| `/goal pause`, `thread/unsubscribe`, detach timeout, or `cancelReason` (`verificationRequired` / `noProgress` / `idleTimeout`) | `paused` (+ warning on guardrail/idle stop; none on `/goal pause` or `unsubscribe`) | `false` (stays dirty) |
 | Any other turn error (`agy` exit, import cancelled/failed) | `paused` | `false` (stays dirty) |
 | `stopReason === 'end_turn'` and final turn item is `agentMessage` containing `<!-- GOAL_COMPLETE -->` (outside fenced/inline code) | `complete` | `true` (clean) |
 | `stopReason === 'end_turn'` and final turn item is `agentMessage` containing `<!-- GOAL_CANCELLED -->` (outside fenced/inline code) | `paused` | `true` (clean) |

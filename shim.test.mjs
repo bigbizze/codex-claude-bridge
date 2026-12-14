@@ -13,6 +13,9 @@ import { listenShim } from './session/shim.mjs';
 import { sharedGeminiRuntime } from './session/control.mjs';
 import { askQuestion } from './session/questions.mjs';
 import { geminiRouting } from './session/gemini-router.mjs';
+import { buildGoalPauseNote } from './session/gemini-goal.mjs';
+import { importableConversation } from './session/gemini-turn.mjs';
+import { fromResponses } from './history.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
 import { acquireWriter } from './session/writer.mjs';
 import { refreshGemini, selectModel } from './adapters/agy/models.mjs';
@@ -1390,7 +1393,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
   await assert.rejects(racingSteer, error => error.code === -32600 && /ended/.test(error.message));
 });
 
-async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, script, onSend, onCall }) {
+async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, script, onSend, onCall, recover }) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -1437,6 +1440,7 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
       onSend?.(message);
     },
     call: async (method, params) => (await onCall?.(method, params)) ?? (method === 'skills/list' || method === 'thread/turns/list' ? { data: [] } : {}),
+    recover,
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
   router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
@@ -1940,5 +1944,177 @@ test('Esc during check-in prompt yields interrupted with no second idle warning'
   await h.completed;
 
   assert.equal(readState(h.dir, h.id).terminal.turn.status, 'interrupted');
-  assert.equal(h.events.some(e => e.method === 'warning' && /still idle/.test(e.params.message)), false);
+  assert.equal(h.events.some(e => e.method === 'warning' && /still idle|Gemini goal paused/.test(e.params.message)), false);
+});
+
+test('/goal pause and thread/unsubscribe on a goal turn emit no goal pause warning', async t => {
+  const makeGoalCase = async (prefix, stopAction) => {
+    const sawOutput = Promise.withResolvers();
+    let codexGoal = null;
+    const h = await createSteerHarness(t, {
+      prefix,
+      supportsGoal: true,
+      script: {
+        cancelTokens: 50,
+        onPrompt: `emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'running' } });`,
+      },
+      onSend: message => {
+        if (message.method === 'item/agentMessage/delta' && message.params.delta === 'running') sawOutput.resolve();
+      },
+      onCall: async (method, params) => {
+        if (method === 'thread/goal/get') return { goal: codexGoal };
+        if (method === 'thread/goal/set') {
+          codexGoal = {
+            objective: params.objective ?? codexGoal?.objective,
+            tokenBudget: null,
+            status: params.status ?? 'paused',
+            tokensUsed: 0,
+            timeUsedSeconds: 0,
+            createdAt: 1700003100,
+            updatedAt: 1700003100,
+          };
+          return { goal: codexGoal };
+        }
+      },
+    });
+    await h.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: h.id, objective: 'Work', status: 'active' } });
+    await sawOutput.promise;
+    await stopAction(h);
+    await h.completed;
+    return h.events.filter(e => e.method === 'warning' && e.params.message.startsWith('Gemini goal paused'));
+  };
+
+  assert.deepEqual(
+    await makeGoalCase('bridge-goal-pause-nowarn-', async h => {
+      const pausing = h.router.handle({ id: 2, method: 'thread/goal/set', params: { threadId: h.id, status: 'paused' } });
+      await h.router.handle({ id: 3, method: 'turn/interrupt', params: { threadId: h.id, turnId: h.turnId } });
+      await pausing;
+    }),
+    [],
+  );
+  assert.deepEqual(
+    await makeGoalCase('bridge-goal-unsub-nowarn-', h =>
+      h.router.handle({ id: 2, method: 'thread/unsubscribe', params: { threadId: h.id } })),
+    [],
+  );
+});
+
+test('switching to Claude after a paused Gemini goal injects a developer note once per paused run and re-injects after resume and Esc', async t => {
+  const longObjective = 'Ship feature: ' + 'x'.repeat(220);
+  let codexGoal = {
+    objective: longObjective,
+    tokenBudget: null,
+    status: 'paused',
+    tokensUsed: 100,
+    timeUsedSeconds: 5,
+    createdAt: 1700003200,
+    updatedAt: 1700003200,
+  };
+  const injected = [];
+  let failInjectOnce = true;
+  const sawResumed = Promise.withResolvers();
+  let h;
+  h = await createSteerHarness(t, {
+    prefix: 'bridge-goal-switch-note-',
+    supportsGoal: true,
+    script: {
+      cancelTokens: 180,
+      onPrompt: `
+        emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'resumed step' } });
+        emitUpdate({ sessionUpdate: 'usage_update', used: 180 });
+      `,
+    },
+    onSend: message => {
+      if (message.method === 'item/agentMessage/delta' && message.params.delta === 'resumed step') sawResumed.resolve();
+    },
+    onCall: async (method, params) => {
+      if (method === 'thread/goal/get') return { goal: codexGoal };
+      if (method === 'thread/goal/set') {
+        codexGoal = { ...codexGoal, status: params.status ?? codexGoal.status };
+        return { goal: codexGoal };
+      }
+      if (method === 'thread/inject_items') {
+        if (failInjectOnce) {
+          failInjectOnce = false;
+          throw new Error('inject unavailable');
+        }
+        injected.push(params);
+        return {};
+      }
+    },
+    recover: async threadId => {
+      const state = readState(h.dir, threadId);
+      if (!state.terminal) return;
+      const saved = state.terminal;
+      const segments = [...state.segments, {
+        agyConversationId: saved.agyConversationId,
+        afterCodexTurnId: null,
+        cwd: saved.cwd,
+        importedStepCount: 0,
+        syncedStepCount: 1,
+        goalDirty: true,
+        display: [{ turnId: saved.turnId, turn: saved.turn }],
+      }];
+      updateThreadState(h.dir, threadId, { terminal: undefined, segments });
+    },
+  });
+
+  updateThreadState(h.dir, h.id, {
+    goalUsageOffset: { createdAt: codexGoal.createdAt, tokensUsed: 420, timeUsedSeconds: 95, lastAccountedTurnId: 'run-1' },
+  });
+
+  // 1. A failed note injection keeps the model switch non-failing, warns once, and retries on the next switch.
+  await h.router.handle({ id: 10, method: 'thread/settings/update', params: { threadId: h.id, model: 'anthropic/claude' } });
+  assert.equal(injected.length, 0);
+  assert.equal(readState(h.dir, h.id).goalNoteFor, undefined);
+  assert.equal(
+    h.events.filter(e => e.method === 'warning' && e.params.threadId === h.id && /paused Gemini goal note/.test(e.params.message)).length,
+    1,
+  );
+
+  await h.router.handle({ id: 11, method: 'thread/settings/update', params: { threadId: h.id, model: 'gemini/gemini-4-neon' } });
+  await h.router.handle({ id: 1, method: 'thread/settings/update', params: { threadId: h.id, model: 'anthropic/claude' } });
+  assert.equal(injected.length, 1);
+  assert.equal(injected[0].items.length, 1);
+  assert.deepEqual(injected[0].items[0], {
+    type: 'message',
+    role: 'developer',
+    content: [{ type: 'input_text', text: buildGoalPauseNote(codexGoal, { tokensUsed: 420, timeUsedSeconds: 95 }) }],
+  });
+  assert.equal(readState(h.dir, h.id).goalNoteFor, 'run-1');
+
+  // Re-importing back into Gemini strips the injected developer note.
+  const reimport = importableConversation(fromResponses([
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Start work' }] },
+    injected[0].items[0],
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Continuing.' }] },
+  ]), []);
+  assert.deepEqual(reimport.entries.map(e => e.role), ['user', 'assistant']);
+
+  // 2. Switching back to Gemini and to Claude again without a new goal run does not inject again.
+  await h.router.handle({ id: 2, method: 'thread/settings/update', params: { threadId: h.id, model: 'gemini/gemini-4-neon' } });
+  await h.router.handle({ id: 3, method: 'thread/settings/update', params: { threadId: h.id, model: 'anthropic/claude' } });
+  assert.equal(injected.length, 1);
+
+  // 3. Switch back to Gemini, /goal resume, press Esc -> emits cumulative pause warning; switch to Claude -> injects again.
+  await h.router.handle({ id: 4, method: 'thread/settings/update', params: { threadId: h.id, model: 'gemini/gemini-4-neon' } });
+  await h.router.handle({ id: 5, method: 'thread/goal/set', params: { threadId: h.id, status: 'active' } });
+  await sawResumed.promise;
+  const resumedTurnId = h.turnId;
+  await h.router.handle({ id: 6, method: 'turn/interrupt', params: { threadId: h.id, turnId: resumedTurnId } });
+  await h.completed;
+
+  const pauseWarnings = h.events.filter(e => e.method === 'warning' && e.params.message.startsWith('Gemini goal paused'));
+  assert.equal(pauseWarnings.length, 1);
+  const warnMatch = /^Gemini goal paused \(700 tokens, (\d+)m(\d{2})s\)\. Use \/goal resume to continue\.$/.exec(pauseWarnings[0].params.message);
+  assert.ok(warnMatch, pauseWarnings[0].params.message);
+  assert.ok(Number(warnMatch[1]) * 60 + Number(warnMatch[2]) >= 100);
+
+  await h.router.handle({ id: 7, method: 'thread/settings/update', params: { threadId: h.id, model: 'anthropic/claude' } });
+  assert.equal(injected.length, 2);
+  assert.equal(injected[1].items[0].role, 'developer');
+  const noteMatch = /Gemini used 600 tokens over (\d+)m(\d{2})s\./.exec(injected[1].items[0].content[0].text);
+  assert.ok(noteMatch, injected[1].items[0].content[0].text);
+  assert.ok(Number(noteMatch[1]) * 60 + Number(noteMatch[2]) >= 95);
+  assert.equal(readState(h.dir, h.id).goalNoteFor, resumedTurnId);
 });
