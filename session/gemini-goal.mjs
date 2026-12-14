@@ -2,22 +2,16 @@ const verificationRequired = /^⚠\uFE0F?\s*Verification Required$/u;
 
 const goalForegroundNote = 'Run commands in the foreground and wait for them to finish. Background commands stop when this turn ends.';
 
-export function formatGoalDuration(seconds) {
+function formatGoalDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0));
   const minutes = Math.floor(total / 60);
   const secs = total % 60;
   return `${minutes}m${String(secs).padStart(2, '0')}s`;
 }
 
-function capObjective(text, max = 200) {
-  const value = String(text ?? '');
-  if (value.length <= max) return value;
-  const prefix = value.slice(0, max);
-  return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix;
-}
-
 export function buildGoalPauseNote(goal, usageOffset) {
-  const objective = capObjective(goal?.objective, 200);
+  const raw = String(goal?.objective ?? '');
+  const objective = raw.length <= 200 ? raw : raw.slice(0, 200).replace(/[\uD800-\uDBFF]$/, '');
   const tokens = Math.max(0, Math.round(Number(usageOffset?.tokensUsed) || 0));
   const duration = formatGoalDuration(usageOffset?.timeUsedSeconds ?? 0);
   return `Goal state: a Gemini goal on this thread is paused. Objective: ${objective}. Gemini used ${tokens} tokens over ${duration}. The get_goal tool shows 0 usage because Codex does not store Gemini usage. Use /goal resume to continue the goal.`;

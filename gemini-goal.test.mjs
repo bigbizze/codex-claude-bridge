@@ -6,7 +6,6 @@ import {
   buildGoalPrompt,
   classifyGoalEnd,
   createGoalMonitor,
-  formatGoalDuration,
   parseGoalMarkers,
   planInjectBatches,
   projectGoal,
@@ -270,8 +269,6 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
   assert.equal(userInt.dirtySegment, true);
   assert.equal(userInt.warning, 'Gemini goal paused (650 tokens, 1m15s). Use /goal resume to continue.');
 
-  assert.equal(formatGoalDuration(0), '0m00s');
-  assert.equal(formatGoalDuration(65), '1m05s');
   const longObjective = 'A'.repeat(230);
   assert.equal(
     buildGoalPauseNote({ objective: longObjective }, { tokensUsed: 900, timeUsedSeconds: 125 }),

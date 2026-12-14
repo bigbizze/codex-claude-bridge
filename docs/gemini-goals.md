@@ -53,7 +53,6 @@ Consistent with `docs/architecture.md` section 2.1:
 
 - **Core (`session/gemini-goal.mjs`):** Pure functions over plain data. No I/O, no `Date.now()`, no `randomUUID()`, no classes, no hidden mutable state.
   - `buildGoalPrompt(objective, { resume }) -> { acpText, displayText }`
-  - `formatGoalDuration(seconds) -> '<m>m<ss>s'`
   - `buildGoalPauseNote(goal, usageOffset) -> string`
   - `projectGoal(codexGoal, goalRun, usageOffset, now) -> ThreadGoal | null`
   - `createGoalMonitor(baseTokensUsed, tokenBudget) -> monitor`

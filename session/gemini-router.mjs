@@ -296,9 +296,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const projected = projectGoal(savedGoal, goalRun, keepOffset, now);
       const promptInfo = buildGoalPrompt(savedGoal.objective, { resume: params.objective == null });
       const turn = beginTurn(turnId, [{ type: 'text', text: promptInfo.displayText }], randomUUID(), now);
-      const baseGoal = projectGoal(savedGoal, null, keepOffset, now);
-      const baseTokensUsed = baseGoal?.tokensUsed ?? 0;
-      const baseTimeUsedSeconds = baseGoal?.timeUsedSeconds ?? 0;
+      const baseTokensUsed = projected?.tokensUsed ?? 0;
+      const baseTimeUsedSeconds = projected?.timeUsedSeconds ?? 0;
       const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
       const cwd = thread.settings.cwd;
       const controller = new AbortController();
@@ -346,8 +345,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             syncFailed: false,
           };
         }
-        const cancelReason = outcome.cancelReason ?? (active.userInterrupted && !outcome.error ? 'userInterrupt' : null);
-        const classified = classifyGoalEnd(outcome.acpTurn ?? outcome.turn, {
+        const acpTurn = outcome.acpTurn ?? outcome.turn;
+        const cancelReason = outcome.cancelReason ?? (active.userInterrupted && !outcome.error && acpTurn?.status === 'interrupted' ? 'userInterrupt' : null);
+        const classified = classifyGoalEnd(acpTurn, {
           stopReason: outcome.stopReason,
           usage: outcome.usage,
           liveTokens: outcome.liveTokens,
@@ -591,7 +591,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
     if (active || activating) {
       if (active && method === 'turn/interrupt' && params.turnId === active.id) {
-        active.userInterrupted = true;
+        if (!active.controller.signal.aborted) active.userInterrupted = true;
         active.controller.abort();
         reply(id, {});
         return true;
@@ -679,7 +679,12 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
               });
               updateThreadState(dir, params.threadId, { goalNoteFor: offset.lastAccountedTurnId });
             }
-          } catch {}
+          } catch (error) {
+            notify('warning', {
+              threadId: params.threadId,
+              message: 'Could not add the paused Gemini goal note for other models' + (error?.message ? ': ' + error.message : '.'),
+            });
+          }
         }
         reply(id, result); return true;
       }
