@@ -629,18 +629,23 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   and leaves `goalDirty: true` on the segment so the next turn rebuilds without
   `agy`'s persistent `GoalState`.
 - During a Gemini turn (normal or `/goal`), `turn/steer` is supported in-process
-  on the active `agy acp` session. The router checks `expectedTurnId`, validates
-  and prepares the input upfront using cached `active.cwd` and `active.skillNames`
+  on the active `agy acp` session. The router checks `expectedTurnId`, awaits
+  `active.steer.skillNames` (resolved once `skills/list` completes, or rejected
+  if the turn ends or is aborted first), validates and prepares the input
+  upfront using cached `active.cwd` and those resolved skill names
   (normalizing any rejection to JSON-RPC `-32600` so the TUI restores the message
   into the composer, and re-checking that the turn is still live after async
   validation), enqueues the steer, and replies `{ turnId }` without emitting
   `userMessage` items yet. `runGeminiTurn` holds steers during the startup window
-  (before the first prompt `session/update`), while any foreground tool calls
+  (before the first prompt `session/update`, up to `2x CODEX_GEMINI_IDLE_MS` if
+  no update arrives), while any foreground tool calls
   are in flight (a backgrounded `run_command` does not block a steer),
   and while a permission modal is open (`Allow once` waits for the approved tool
   to complete; `Deny once` flushes the permission reply before sending
-  `session/cancel`). At the next safe boundary (or if `session/prompt` returns
-  `end_turn` while steers are queued), the loop drains and coalesces all queued
+  `session/cancel`). At the next safe boundary (when `session/prompt` returns
+  `end_turn`, or `cancelled` after steer cancellation; non-steerable stop
+  reasons such as `refusal`, `content_filter`, or `max_tokens` end the turn and
+  preserve their `stopReason`), the loop drains and coalesces all queued
   steers, closes any open `agentMessage`, emits `userMessage` items with echoed
   `clientId`, accumulates `usage`, resets per-step goal monitor fields while
   preserving `sawOutput: true` and `liveTokens`, and sends a plain follow-up
@@ -649,7 +654,8 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   or goal guardrails) always preempts queued steers. Mutating `thread/queue/*`
   methods remain rejected during an active Gemini turn, while read-only
   `thread/queue/list` passes through.
-- Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`, default `180000`) reuse
+- Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`, default `180000`; `2x`
+  `CODEX_GEMINI_IDLE_MS` if a prompt receives no `session/update` at all) reuse
   this steer loop; see `docs/gemini-goals.md` (sections 6.2 and 6.4).
 
 ### 3.7 Permissions and approvals
@@ -963,14 +969,14 @@ is built (Q7).
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
-| `thread/settings/update`, `turn/settings/update` | 3.2. `model: null` keeps the held selection. Selecting a Gemini model skips history recovery; switching away from Gemini recovers pending sync and reconciles stale goal runs before forwarding. The router orders settings changes and history writes per thread, blocks both during an active Gemini turn or goal activation, and awaits pass-through updates while `shared.writers` holds the thread. Interrupts and permission answers can arrive while a request is waiting. |
+| `thread/settings/update`, `turn/settings/update` | 3.2. `model: null` keeps the held selection. Selecting a Gemini model skips history recovery; switching away from Gemini recovers pending sync, reconciles stale goal runs before forwarding, and injects a one-time paused-Gemini-goal developer note when unnoted paused Gemini goal usage exists (deduped via `goalNoteFor`, warning without failing on error). The router orders settings changes and history writes per thread, blocks both during an active Gemini turn or goal activation, and awaits pass-through updates while `shared.writers` holds the thread. Interrupts and permission answers can arrive while a request is waiting. |
 | `turn/start` | Route (3.2). Always return a turn; keep Gemini recovery inside `runGeminiTurn` and report post-`already active` pre-flight failures as failed turns. |
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |
 | `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, handle `turn/steer` in-process (3.6), reject mutating `thread/queue/*` methods via `isMutatingMethod`, and let `thread/queue/list` pass through. |
 | `thread/compact/start` | In direct mode, wait for an ordinary active Gemini turn to finish syncing, then forward. Reject during an active Gemini `/goal` turn or in `--serve` mode (3.8). |
 | `review/start` | Forward. Reject while the selection is `gemini/*` (3.8). |
-| `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. Failed direct-mode resumes release detached writer locks in `finally`; non-user helper resumes do not consume a CLI `-m` override. |
+| `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. Opening a thread on a non-Gemini model (including `thread/resume` or `thread/start` with a non-Gemini `-m` override that clears a saved Gemini selection) runs the same paused-Gemini-goal developer note injection, `goalNoteFor` deduplication, and warning-on-failure behavior as `thread/settings/update`. Failed direct-mode resumes release detached writer locks in `finally`; non-user helper resumes do not consume a CLI `-m` override. |
 | `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. Unattached idle `thread/fork` (`codex fork <id>`) works without a prior `thread/resume` when clean, rejects with a resume hint when unrecovered sync exists, and releases direct-mode source locks when detached. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments, the shim first lists the native turns from the newest turn back to the cut turn. Segments anchored after a removed turn are removed, and their display turn IDs go into the `revert` record. A fork through `lastTurnId` keeps that turn and removes the segment after it, because Codex drops the items injected after `lastTurnId`. A fork copies every kept agy conversation to a new ID so that the two threads do not share agy steps, even after a later rewind in the fork. If a copy fails, the fork imports the Codex history again on its next Gemini turn. A helper fork (`/side`) never runs Gemini, so it gets no agy copies and no Gemini state. |
 | `thread/unsubscribe` | Attached-gated for both active and idle threads: abort active Gemini work if any, forward, and clean up `attached`, `shared.detach`, direct writer locks, and `threads`. |
 | Server requests from Backend A | Forward both ways with the ID mapping in 3.7. |
