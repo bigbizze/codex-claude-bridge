@@ -8,7 +8,7 @@ Support Codex's stock `/goal` commands (`/goal <objective>`, `/goal resume`, `/g
 
 Non-goals:
 - No modifications to `codex`, `codex app-server`, or `agy`.
-- No tool relay from `agy` to Codex (per `docs/architecture.md` section 3.9, `agy` connects directly to translated Codex `mcp_servers` via ACP `mcpServers`; stateful MCP servers such as Playwright keep tab and DOM state across steers within one turn or `/goal` run and reset between separate turns).
+- No tool relay from `agy` to Codex (per `docs/architecture.md` section 3.9, `agy` connects directly to translated Codex `mcp_servers` via ACP `mcpServers`).
 - No `gemini/*` model ever sent to `codex app-server` (section 3.2).
 - No shim-owned inter-turn continuation timer or unattended headless loop with zero UI clients attached (stays inside section 3.9's third-party ACP UI boundary and avoids `on-request` permission hangs).
 - No mid-turn steering without Esc while a Gemini `/goal` turn is running. To redirect mid-goal, press Esc (pauses and syncs), send a normal turn, then run `/goal resume`.

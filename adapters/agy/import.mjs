@@ -15,17 +15,7 @@ function textOf(parts) {
 
 function toolResultText(parts) {
   if (!parts.some(part => part.kind === 'image')) return textOf(parts);
-  const chunks = [];
-  for (const part of parts) {
-    if (part.kind === 'text' && typeof part.text === 'string') {
-      if (part.text) chunks.push(part.text);
-    } else if (part.kind === 'image') {
-      chunks.push('[image omitted]');
-    } else {
-      throw new Error('Antigravity import requires text content');
-    }
-  }
-  return chunks.join('\n');
+  return parts.map(part => (part.kind === 'image' ? '[image omitted]' : textOf([part]))).filter(Boolean).join('\n');
 }
 
 function mediaOf(part) {

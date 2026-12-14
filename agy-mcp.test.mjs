@@ -61,42 +61,21 @@ test('acpMcpServers gates HTTP servers on capability, resolves headers, and dedu
     url: 'https://example.com/mcp',
     headers: [
       { name: 'X-Static', value: '1' },
-      { name: 'X-Env', value: 'v' },
       { name: 'X-Custom', value: 'new' },
       { name: 'Authorization', value: 'Bearer tok' },
+      { name: 'X-Env', value: 'v' },
     ],
   }]);
 });
 
 test('acpMcpServers skips explicit unsupported transports such as sse instead of mislabeling them as http', () => {
-  const config = {
-    legacy_sse: {
-      type: 'sse',
-      url: 'https://example.com/sse',
-      enabled: true,
-    },
-    custom_ws: {
-      type: 'websocket',
-      url: 'wss://example.com/mcp',
-      enabled: true,
-    },
-  };
+  const { servers, warnings } = acpMcpServers({
+    legacy_sse: { type: 'sse', url: 'https://example.com/sse', enabled: true },
+  }, { http: true });
 
-  const withoutSse = acpMcpServers(config, { http: true, sse: false });
-  assert.deepEqual(withoutSse.servers, []);
-  assert.equal(withoutSse.warnings.length, 2);
-  assert.match(withoutSse.warnings[0], /SSE/);
-  assert.match(withoutSse.warnings[1], /websocket/);
-
-  const withSse = acpMcpServers(config, { http: true, sse: true });
-  assert.deepEqual(withSse.servers, [{
-    type: 'sse',
-    name: 'legacy_sse',
-    url: 'https://example.com/sse',
-    headers: [],
-  }]);
-  assert.equal(withSse.warnings.length, 1);
-  assert.match(withSse.warnings[0], /websocket/);
+  assert.deepEqual(servers, []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /unsupported transport type "sse"/);
 });
 
 test('acpMcpServers warns on unsupported Codex fields without dropping the server', () => {
@@ -118,8 +97,8 @@ test('acpMcpServers warns on unsupported Codex fields without dropping the serve
 
   assert.equal(servers.length, 2);
   assert.equal(warnings.length, 4);
-  assert.match(warnings[0], /enabled_tools\/disabled_tools/);
-  assert.match(warnings[1], /cwd="\/tmp"/);
-  assert.match(warnings[2], /enabled_tools\/disabled_tools/);
-  assert.match(warnings[3], /UNSET_TOKEN/);
+  assert.match(warnings[0], /cwd="\/tmp"/);
+  assert.match(warnings[1], /enabled_tools\/disabled_tools/);
+  assert.match(warnings[2], /UNSET_TOKEN/);
+  assert.match(warnings[3], /enabled_tools\/disabled_tools/);
 });

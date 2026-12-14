@@ -145,7 +145,6 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       }
       const mcp = acpMcpServers(configuredMcp, {
         http: Boolean(capabilities.mcpCapabilities?.http),
-        sse: Boolean(capabilities.mcpCapabilities?.sse),
       });
       for (const message of mcp.warnings) {
         warnings.push(message);

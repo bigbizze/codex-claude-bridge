@@ -104,9 +104,7 @@ those MCP servers directly per turn, so stateful servers such as Playwright keep
 tab and DOM state across steers within one turn or `/goal` run and reset between
 separate turns. Image outputs from Gemini MCP tools sync to Claude and OpenAI as
 text references, and image outputs from Claude or OpenAI MCP tools import into
-Gemini as `[image omitted]` placeholders. Under `--serve`, MCP config and
-environment variables come from the shared service process rather than
-per-client `-c` flags.
+Gemini as `[image omitted]` placeholders.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool

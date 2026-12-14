@@ -692,14 +692,7 @@ which process sees a tool call.
   not ship" decision in `gemini-subscription-spike.md` is about that prototype.)
 - The shim translates enabled local Codex `mcp_servers` from `config/read` into
   ACP `mcpServers` (`adapters/agy/mcp.mjs`) so `agy` spawns or connects to those
-  MCP servers directly over ACP (stdio and, when advertised, HTTP/SSE). Because
-  `agy` owns the MCP server lifecycle per ACP session, stateful servers such as
-  Playwright keep tab and DOM state across steers within one turn or `/goal` run
-  and reset between separate turns. Offloaded MCP image outputs from `agy` sync
-  to Claude and OpenAI as text references, and image parts from Claude or OpenAI
-  tool outputs import into `agy` as `[image omitted]` placeholders. Under
-  `--serve`, MCP config and environment variables come from the shared service
-  process rather than per-client `-c` flags.
+  MCP servers directly over ACP (stdio and, when advertised, HTTP).
 - Codex receives Gemini tool calls only in two inert forms: display events for
   the TUI, and completed history items in the rollout (3.3). A test confirms
   that injection, load, cancel and resume cause zero tool runs in Codex.
