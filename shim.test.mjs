@@ -2124,3 +2124,122 @@ test('switching to Claude after a paused Gemini goal injects a developer note on
   assert.ok(Number(noteMatch[1]) * 60 + Number(noteMatch[2]) >= 95);
   assert.equal(readState(h.dir, h.id).goalNoteFor, resumedTurnId);
 });
+
+test('fully silent prompt allows idle check-in and queued steer cancel after 2x idleMs', async t => {
+  withIdleMs(t, 120);
+  let prompt1At = 0, firstWarnAt = 0;
+  let prompt1Ready;
+  const h1 = await createSteerHarness(t, {
+    prefix: 'bridge-silent-checkin-',
+    script: root => {
+      prompt1Ready = join(root, 'p1-ready');
+      return {
+        onPrompt: `
+          if (promptNum === 1) {
+            fs.writeFileSync(${JSON.stringify(prompt1Ready)}, String(Date.now()));
+          } else if (promptNum === 2) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } });
+            activePromptId = null;
+            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+          }
+        `,
+      };
+    },
+    onSend: message => {
+      if (message.method === 'warning' && !firstWarnAt && /Gemini produced no output for \d+s\./.test(message.params.message)) {
+        firstWarnAt = Date.now();
+      }
+    },
+  });
+
+  await h1.router.handle({ id: 1, method: 'turn/start', params: { threadId: h1.id, input: [{ type: 'text', text: 'silent' }] } });
+  for (;;) {
+    try { prompt1At = Number(await readFile(prompt1Ready, 'utf8')); if (prompt1At) break; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await h1.completed;
+  assert.ok(firstWarnAt - prompt1At >= 220, `expected check-in after ~2x idleMs (240ms), got ${firstWarnAt - prompt1At}ms`);
+  const prompts1 = (await h1.readLog()).filter(m => m.method === 'session/prompt');
+  assert.equal(prompts1.length, 2);
+  assert.match(prompts1[1].params.prompt[0].text, /^\[bridge\] No output for \d+s\./);
+  assert.equal(readState(h1.dir, h1.id).terminal.turn.status, 'completed');
+
+  // A user steer queued during a fully silent prompt waits for the 2x idleMs window then cancels and delivers.
+  let p1Ready2, cancelAt = 0;
+  let p1Start2 = 0;
+  const h2 = await createSteerHarness(t, {
+    prefix: 'bridge-silent-steer-',
+    script: root => {
+      p1Ready2 = join(root, 'p1-ready-2');
+      return {
+        onPrompt: `
+          if (promptNum === 1) {
+            fs.writeFileSync(${JSON.stringify(p1Ready2)}, String(Date.now()));
+          } else if (promptNum === 2) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered ok' } });
+            activePromptId = null;
+            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+          }
+        `,
+        onCancel: `
+          log({ cancelledAt: Date.now() });
+          send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 5 } } });
+        `,
+      };
+    },
+  });
+
+  await h2.router.handle({ id: 10, method: 'turn/start', params: { threadId: h2.id, input: [{ type: 'text', text: 'silent-2' }] } });
+  for (;;) {
+    try { p1Start2 = Number(await readFile(p1Ready2, 'utf8')); if (p1Start2) break; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await h2.router.handle({
+    id: 11, method: 'turn/steer',
+    params: { threadId: h2.id, expectedTurnId: h2.turnId, clientUserMessageId: 'silent-steer', input: [{ type: 'text', text: 'wake up' }] },
+  });
+  await h2.completed;
+  const log2 = await h2.readLog();
+  cancelAt = log2.find(m => typeof m.cancelledAt === 'number')?.cancelledAt ?? 0;
+  assert.ok(cancelAt - p1Start2 >= 220, `expected steer cancel after ~2x idleMs (240ms), got ${cancelAt - p1Start2}ms`);
+  const prompts2 = log2.filter(m => m.method === 'session/prompt');
+  assert.equal(prompts2.length, 2);
+  assert.deepEqual(prompts2[1].params.prompt, [{ type: 'text', text: 'wake up' }]);
+  assert.equal(h2.events.some(e => e.method === 'warning' && /no output|still idle/.test(e.params.message)), false);
+});
+
+test('steer cancel racing with a refusal stopReason breaks out and preserves refused: true', async t => {
+  const sawChunk = Promise.withResolvers();
+  const h = await createSteerHarness(t, {
+    prefix: 'bridge-steer-refusal-race-',
+    script: {
+      onPrompt: `
+        if (promptNum === 1) {
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Cannot comply.' } });
+        }
+      `,
+      onCancel: `
+        send({ id: replyId, result: { stopReason: 'refusal', usage: { totalTokens: 15 } } });
+      `,
+    },
+    onSend: message => {
+      if (message.method === 'item/agentMessage/delta' && message.params.delta === 'Cannot comply.') sawChunk.resolve();
+    },
+  });
+
+  await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'restricted' }] } });
+  await sawChunk.promise;
+  await h.router.handle({
+    id: 2, method: 'turn/steer',
+    params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 'should-not-run', input: [{ type: 'text', text: 'follow up' }] },
+  });
+  await h.completed;
+
+  const prompts = (await h.readLog()).filter(m => m.method === 'session/prompt');
+  assert.equal(prompts.length, 1);
+  const terminal = readState(h.dir, h.id).terminal;
+  assert.equal(terminal.stopReason, 'refusal');
+  assert.equal(terminal.refused, true);
+  assert.equal(terminal.turn.status, 'completed');
+  assert.equal(h.events.some(e => e.params?.item?.clientId === 'should-not-run'), false);
+});
