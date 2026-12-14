@@ -98,6 +98,13 @@ Your Codex user and repository skills are available to Gemini under their Gemini
 names, for example `$pr:review:no-file` becomes `/pr-review-no-file`. When a skill
 with the same Gemini name already exists in `~/.gemini/config/skills` or the
 workspace, Gemini uses that skill.
+Enabled local MCP servers from your Codex config are forwarded to Antigravity
+over ACP (stdio, and HTTP when advertised). Antigravity spawns and connects to
+those MCP servers directly per turn, so stateful servers such as Playwright keep
+tab and DOM state across steers within one turn or `/goal` run and reset between
+separate turns. Image outputs from Gemini MCP tools sync to Claude and OpenAI as
+text references, and image outputs from Claude or OpenAI MCP tools import into
+Gemini as `[image omitted]` placeholders.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool
@@ -212,7 +219,9 @@ it is used on both systems. On Linux without it, the folder is under
 `$TMPDIR/codex-<uid>`. Set `CODEX_BRIDGE_SOCKET` to use
 another path. The socket folder must be private (`0700`) and owned by you. If
 the service restarts, open TUIs reconnect by themselves when the socket folder
-stays in place.
+stays in place. In shared-service mode, Gemini MCP forwarding resolves
+`mcp_servers` config and environment variables from the shared service process
+rather than per-client `-c` flags.
 
 On Linux, run it as a systemd user unit, for example
 `~/.config/systemd/user/codex-bridge.service`:

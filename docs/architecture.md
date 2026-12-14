@@ -687,10 +687,12 @@ The rule is about who runs tools and who uses credentials. It is not about
 which process sees a tool call.
 
 - `agy` runs its own agent loop and its own tools. No live Gemini tool call is
-  ever sent to Codex to run. The shim passes `mcpServers: []` to `agy` and
-  starts no relay from `agy` to Codex tools. (The prototype in `spike/gemini/`
-  did relay tools through MCP. The "do not ship" decision in
-  `gemini-subscription-spike.md` is about that prototype.)
+  ever sent to Codex to run, and the shim starts no relay from `agy` to Codex
+  tools. (The prototype in `spike/gemini/` did relay tools through MCP. The "do
+  not ship" decision in `gemini-subscription-spike.md` is about that prototype.)
+- The shim translates enabled local Codex `mcp_servers` from `config/read` into
+  ACP `mcpServers` (`adapters/agy/mcp.mjs`) so `agy` spawns or connects to those
+  MCP servers directly over ACP (stdio and, when advertised, HTTP).
 - Codex receives Gemini tool calls only in two inert forms: display events for
   the TUI, and completed history items in the rollout (3.3). A test confirms
   that injection, load, cancel and resume cause zero tool runs in Codex.
