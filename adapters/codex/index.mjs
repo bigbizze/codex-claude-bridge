@@ -216,7 +216,7 @@ export function routeCodex(socket, options, transport) {
           const result = gemini ? gemini.opened(method, openSelection, base) : base;
           if (method === 'thread/resume') resumeModel = undefined;
           if (merged) {
-            result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            result.thread = { ...merged.thread, model: result.thread.model };
             Object.assign(result, { turnsBackwardsCursor: merged.turnsBackwardsCursor, itemsBackwardsCursor: merged.itemsBackwardsCursor });
             if (merged.initialTurnsPage) result.initialTurnsPage = merged.initialTurnsPage;
           }
@@ -248,8 +248,7 @@ export function routeCodex(socket, options, transport) {
             }
             // Codex cannot open a Gemini model. Keep an explicit non-Gemini model.
             const geminiModel = params.model?.startsWith('gemini/');
-            const forwarded = gemini && (geminiModel || params.modelProvider === 'antigravity')
-              ? { ...params, model: geminiModel ? null : params.model, modelProvider: null } : params;
+            const forwarded = gemini && geminiModel ? { ...params, model: null } : params;
             const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call, targetId => {
               openedId = targetId;
               holdThreadId = targetId;
@@ -271,7 +270,7 @@ export function routeCodex(socket, options, transport) {
                 await call('thread/goal/set', { threadId: openedId, status: 'paused', origin: 'automatic' });
               }
             }
-            if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            if (merged) result.thread = { ...merged.thread, model: result.thread.model };
             send({ id, result });
             if (holdThreadId) {
               const held = heldGoalUpdates.get(holdThreadId)?.latest;

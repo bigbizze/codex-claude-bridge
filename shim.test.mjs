@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { connectCodex } from './adapters/codex/index.mjs';
+import { pickerPage } from './adapters/codex/timeline.mjs';
 import { listenShim } from './session/shim.mjs';
 import { sharedGeminiRuntime } from './session/control.mjs';
 import { askQuestion } from './session/questions.mjs';
@@ -157,59 +158,31 @@ for (const unsubscribe of [false, true]) test(
   assert.deepEqual(events.slice(-2), ['turn/completed', 'compact']);
 });
 
-test('Gemini model listing retains pagination and other provider filters pass through', async () => {
-  const calls = [];
-  const router = geminiRouting({ dir: '/unused', send: () => {}, call: async (method, params) => calls.push(params) });
-  for (const provider of ['antigravity', 'openai']) {
-    const handled = await router.handle({ id: 1, method: 'model/list', params: { modelProvider: provider, cursor: 'page2', limit: 2 } });
-    assert.equal(handled, provider === 'antigravity');
-  }
-  assert.deepEqual(calls, [{ modelProvider: null, cursor: 'page2', limit: 2 }]);
-});
-
-test('the default config read matches the provider of the last opened thread', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'bridge-config-'));
+test('pickerPage preserves native modelProvider on threads with Gemini display segments', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-picker-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const dir = join(root, 'threads');
   await mkdir(dir);
-  const model = 'gemini/gemini-4-neon';
-  const replies = [];
-  const shared = sharedGeminiRuntime();
-  const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'low' } }] }, dir, shared,
-    send: message => replies.push(message), async call() { return { config: { model_provider: 'pi_claude', model: 'x' } }; } });
-  const read = async params => {
-    const handled = await router.handle({ id: replies.length, method: 'config/read', params });
-    return handled ? replies.at(-1).result.config.model_provider : 'forwarded';
-  };
-  const helperOpen = (method, params, thread) => router.opened(method, params, { thread: { id: randomUUID(), ...thread }, model: 'openai/test' });
-  try {
-    const geminiThread = randomUUID();
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-    await router.handle({ id: 'save', method: 'config/batchWrite', params: { edits: [{ keyPath: 'model', value: model }] } });
-    router.opened('thread/start', {}, { thread: { id: geminiThread }, model: 'openai/test' });
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
-    assert.equal(await read({ includeLayers: false, cwd: '/project' }), 'forwarded');
-    helperOpen('thread/start', { ephemeral: true, threadSource: 'feature:thread_title' }, { ephemeral: true });
-    helperOpen('thread/fork', { experimentalPredictionMode: true }, { ephemeral: true });
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
-    helperOpen('thread/resume', {}, { threadSource: 'subagent' });
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-    router.opened('thread/resume', {}, { thread: { id: geminiThread }, model: 'openai/test' });
-    helperOpen('thread/fork', { ephemeral: true, threadSource: 'side' }, { ephemeral: true, threadSource: 'side' });
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-    router.opened('thread/resume', {}, { thread: { id: geminiThread }, model: 'openai/test' });
-    await router.handle({ id: 'switch', method: 'thread/settings/update', params: { threadId: geminiThread, model: 'openai/test' } });
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-    await router.handle({ id: 'switch', method: 'thread/settings/update', params: { threadId: geminiThread, model } });
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'antigravity');
-    const other = () => {};
-    shared.subscribe(geminiThread, other);
-    await router.handle({ id: 'leave', method: 'thread/unsubscribe', params: { threadId: geminiThread } });
-    assert.equal(await read({ cwd: null }), 'forwarded');
-    shared.detach(geminiThread, other);
-    router.opened('thread/start', { model: 'openai/test' }, { thread: { id: randomUUID() }, model: 'openai/test' });
-    assert.equal(await read({ includeLayers: false, cwd: null }), 'forwarded');
-  } finally { await router.close(); await shared.close(); }
+  const id = randomUUID();
+  updateThreadState(dir, id, {
+    segments: [{
+      afterCodexTurnId: null,
+      display: [{
+        model: 'gemini/gemini-4-neon',
+        turn: {
+          id: 'g-turn-1',
+          completedAt: 200,
+          items: [{ type: 'userMessage', content: [{ type: 'text', text: 'hello gemini' }] }],
+        },
+      }],
+    }],
+  });
+  const page = await pickerPage(dir, {
+    data: [{ id, model: 'anthropic/claude', modelProvider: 'pi_claude', preview: 'old', updatedAt: 100 }],
+  }, async () => ({ data: [] }));
+  assert.equal(page.data[0].model, 'gemini/gemini-4-neon');
+  assert.equal(page.data[0].modelProvider, 'pi_claude');
+  assert.equal(page.data[0].preview, 'hello gemini');
 });
 
 test('the direct path resolves permission config and flags like the shared service', () => {
