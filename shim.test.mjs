@@ -14,6 +14,7 @@ import { geminiRouting } from './session/gemini-router.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
 import { refreshGemini, selectModel } from './adapters/agy/models.mjs';
 import { launchPolicy } from './session/launch-policy.mjs';
+import { stopProcessGroup } from './session/process-group.mjs';
 import { shimLaunch } from './session/router.mjs';
 
 test('launcher preserves backend approval policy and never attaches a noninteractive command', () => {
@@ -359,6 +360,36 @@ test('stdio shutdown waits for the socket and for a helper left behind by the ba
   socket.emit('close');
   await closed;
   assert.throws(() => process.kill(-group, 0), { code: 'ESRCH' });
+});
+
+test('stopProcessGroup waits through transient EPERM until ESRCH and rethrows persistent EPERM', async () => {
+  const err = code => Object.assign(new Error('kill ' + code), { code });
+  const calls = [];
+  let probes = 0;
+  await stopProcessGroup(4242, {
+    timeoutMs: 100,
+    intervalMs: 1,
+    wait: async () => {},
+    kill(target, sig) {
+      calls.push([target, sig]);
+      if (sig === 0) {
+        probes++;
+        if (probes === 1) throw err('EPERM');
+        throw err('ESRCH');
+      }
+    },
+  });
+  assert.deepEqual(calls, [[-4242, 'SIGTERM'], [-4242, 0], [-4242, 0]]);
+
+  await assert.rejects(
+    stopProcessGroup(4242, {
+      timeoutMs: 5,
+      intervalMs: 1,
+      wait: async () => new Promise(resolve => setTimeout(resolve, 2)),
+      kill() { throw err('EPERM'); },
+    }),
+    { code: 'EPERM' },
+  );
 });
 
 test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with edits, direct /compact reject, and /goal clear', async t => {
