@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseClaudeUsage, parseOpenAIUsage, parseGeminiUsage, nextReset, codexRateLimit, createUsage } from './proxy/usage.mjs';
+import { parseClaudeUsage, parseOpenAIUsage, parseGeminiUsage, nextReset, codexRateLimit, readAgyUsage, createUsage } from './proxy/usage.mjs';
 
 // Shapes recorded from the live endpoints on 2026-11-02, with unused fields removed.
 const claude = {
@@ -226,6 +226,9 @@ test('Gemini usage parses from agy JSON and becomes a Codex additional_rate_limi
   // Untouched bucket with omitted reset_time becomes null so Codex does not reject the payload.
   assert.equal(limitedEntry.rate_limit.secondary_window, null);
 
+  assert.equal(codexRateLimit({ provider: 'openai', windows: [] }, now), undefined);
+  assert.equal(codexRateLimit(undefined, now), undefined);
+
   // Empty groups are inactive limits, not a format change.
   assert.deepEqual(parseGeminiUsage({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } }), { provider: 'gemini', windows: [] });
   // Non-SUCCESS, missing Gemini group, or renamed fields fail closed.
@@ -273,6 +276,7 @@ test('Gemini usage is shared across sessions, backs off after failures, and warn
   assert.deepEqual(plain(await one.gemini({ fresh: true })), good);
   assert.equal(calls, 3);
   assert.deepEqual(two.geminiState(), { at: now, backoffUntil: clock + 120000, failure: 'status ERROR' });
+  assert.equal(createUsage({ geminiCacheFile, now: () => clock }).geminiState(), null);
   assert.deepEqual(warnings, []);
 
   // Recovery clears backoff.
@@ -292,4 +296,20 @@ test('Gemini usage is shared across sessions, backs off after failures, and warn
   assert.equal(await aborted.gemini(), undefined);
   assert.equal(aborted.geminiState().backoffUntil, null);
   assert.deepEqual(warnings.map(line => line.split('.')[0]), ['Gemini usage format changed']);
+
+  const fakeAgy = join(dir, 'agy');
+  writeFileSync(fakeAgy, '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.env));\n');
+  chmodSync(fakeAgy, 0o755);
+  const prevSecret = process.env.CODEX_PI_BRIDGE_TOKEN;
+  const prevKeep = process.env.BRIDGE_TEST_KEEP_ENV;
+  process.env.CODEX_PI_BRIDGE_TOKEN = 'secret-token';
+  process.env.BRIDGE_TEST_KEEP_ENV = 'kept-value';
+  try {
+    const childEnv = JSON.parse(await readAgyUsage({ binary: fakeAgy }));
+    assert.equal(childEnv.CODEX_PI_BRIDGE_TOKEN, undefined);
+    assert.equal(childEnv.BRIDGE_TEST_KEEP_ENV, 'kept-value');
+  } finally {
+    if (prevSecret === undefined) delete process.env.CODEX_PI_BRIDGE_TOKEN; else process.env.CODEX_PI_BRIDGE_TOKEN = prevSecret;
+    if (prevKeep === undefined) delete process.env.BRIDGE_TEST_KEEP_ENV; else process.env.BRIDGE_TEST_KEEP_ENV = prevKeep;
+  }
 });

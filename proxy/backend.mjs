@@ -13,7 +13,8 @@ const hopByHop = new Set(['host', 'connection', 'keep-alive', 'proxy-connection'
 export function mergeUsage(body, extras, now = Date.now()) {
   const list = (Array.isArray(extras) ? extras : [extras]).filter(Boolean);
   if (!list.length || !body || typeof body !== 'object' || !('rate_limit' in body)) return body;
-  const entries = list.map(usage => codexRateLimit(usage, now));
+  const entries = list.map(usage => codexRateLimit(usage, now)).filter(Boolean);
+  if (!entries.length) return body;
   const features = new Set(entries.map(entry => entry.metered_feature));
   const others = (Array.isArray(body.additional_rate_limits) ? body.additional_rate_limits : [])
     .filter(entry => !features.has(entry?.metered_feature));

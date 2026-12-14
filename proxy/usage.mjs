@@ -1,7 +1,7 @@
 // One usage shape for all providers. Usage endpoints are undocumented, so every
 // reader fails closed: a missing or unknown response gives undefined, never an error.
 import { execFile } from 'node:child_process';
-import { accessSync, constants, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 
@@ -82,7 +82,8 @@ const codexLabels = {
 
 // Codex `additional_rate_limits` entry for `/wham/usage`.
 export function codexRateLimit(usage, now = Date.now()) {
-  const labels = codexLabels[usage?.provider] ?? codexLabels.anthropic;
+  const labels = Object.hasOwn(codexLabels, usage?.provider) ? codexLabels[usage.provider] : undefined;
+  if (!labels || !Array.isArray(usage?.windows)) return undefined;
   const codexWindow = id => {
     const item = usage.windows.find(entry => entry.id === id);
     // Codex requires reset fields in each window. An invalid window would make
@@ -99,14 +100,16 @@ export function codexRateLimit(usage, now = Date.now()) {
 
 export function findAgy(command = 'agy', pathValue = process.env.PATH ?? '') {
   for (const candidate of command.includes('/') ? [command] : pathValue.split(delimiter).filter(Boolean).map(dir => join(dir, command))) {
-    try { accessSync(candidate, constants.X_OK); return candidate; } catch {}
+    try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); } catch {}
   }
   return undefined;
 }
 
-export function readAgyUsage({ binary = 'agy', timeoutMs = 10000, signal } = {}) {
+const agyChildEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('CODEX_PI_')));
+
+export function readAgyUsage({ binary = 'agy', timeoutMs = 5000, signal, env = agyChildEnv() } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(binary, ['usage', '--json'], { timeout: timeoutMs, maxBuffer: 1024 * 1024, encoding: 'utf8', signal }, (error, stdout, stderr) => {
+    execFile(binary, ['usage', '--json'], { env, timeout: timeoutMs, maxBuffer: 1024 * 1024, encoding: 'utf8', signal }, (error, stdout, stderr) => {
       if (error) { reject(Object.assign(error, { stderr: stderr?.trim() || undefined })); return; }
       resolve(stdout);
     });
@@ -131,7 +134,6 @@ const retryAfterMs = (value, now) => {
 function createStore(cacheFile, log) {
   let memory = {};
   return {
-    get account() { return memory.account; },
     // A reading belongs to the login that made it, so a new token starts clean.
     read(account) {
       let state = memory;
@@ -220,13 +222,14 @@ export function createUsage({ claudeToken, cacheFile, geminiUsage, geminiCacheFi
     },
     // For `--check`: when the last good reading is from, and whether reads are
     // paused after a rate limit.
-    claudeState() { return claudeStore.summary(now); },
+    claudeState() { return claudeToken ? claudeStore.summary(now) : null; },
     // Reads Gemini quota via `agy usage --json`, sharing the cache across
     // sessions because each invocation spawns the CLI and queries Google.
     gemini({ fresh = false } = {}) {
       if (!geminiUsage) return Promise.resolve(undefined);
       if (geminiInFlight) return geminiInFlight;
       geminiInFlight = (async () => {
+        const staleOf = entry => entry.usage && now() - entry.at < staleMs ? entry.usage : undefined;
         const state = geminiStore.read();
         const time = now();
         const stale = state.usage && time - state.at < staleMs ? state.usage : undefined;
@@ -234,41 +237,39 @@ export function createUsage({ claudeToken, cacheFile, geminiUsage, geminiCacheFi
         if (time < (state.backoffUntil ?? 0)) { log(`usage request skipped: backing off after agy ${state.failure}`); return stale; }
         if (time - (state.attemptAt ?? 0) < minIntervalMs) return stale;
         geminiStore.write({ ...state, attemptAt: time });
+        const backOff = reason => {
+          const latest = geminiStore.read();
+          const failures = (latest.failures ?? 0) + 1;
+          const wait = Math.min(maxBackoffMs, backoffMs * 2 ** (failures - 1));
+          geminiStore.write({ ...latest, attemptAt: time, failures, failure: reason, backoffUntil: now() + wait });
+          return staleOf(latest);
+        };
         let raw;
         try { raw = await geminiUsage(); } catch (error) {
           if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return stale;
           if (error?.code === 'ENOENT') { log('usage request skipped: agy executable not found'); return undefined; }
           const reason = error?.killed ? 'timeout' : typeof error?.code === 'number' ? `exit ${error.code}` : (error?.code || error?.message || 'error');
           log(`usage request failed: agy ${error?.stderr || error?.message || reason}`);
-          const latest = geminiStore.read();
-          const failures = (latest.failures ?? 0) + 1;
-          const wait = Math.min(maxBackoffMs, backoffMs * 2 ** (failures - 1));
-          geminiStore.write({ ...latest, attemptAt: time, failures, failure: reason, backoffUntil: now() + wait });
-          return latest.usage && now() - latest.at < staleMs ? latest.usage : undefined;
+          return backOff(reason);
         }
         let data;
         try { data = typeof raw === 'string' ? JSON.parse(raw.trim()) : raw; } catch {}
         if (data && typeof data === 'object' && data.status !== undefined && data.status !== 'SUCCESS') {
           const reason = `status ${data.status}`;
           log(`usage request failed: agy ${reason}`);
-          const latest = geminiStore.read();
-          const failures = (latest.failures ?? 0) + 1;
-          const wait = Math.min(maxBackoffMs, backoffMs * 2 ** (failures - 1));
-          geminiStore.write({ ...latest, attemptAt: time, failures, failure: reason, backoffUntil: now() + wait });
-          return latest.usage && now() - latest.at < staleMs ? latest.usage : undefined;
+          return backOff(reason);
         }
         const usage = parseGeminiUsage(data);
         if (!usage) {
           warn(`Gemini usage format changed. ${geminiUpdateHint}`);
-          const latest = geminiStore.read();
-          return latest.usage && now() - latest.at < staleMs ? latest.usage : undefined;
+          return staleOf(geminiStore.read());
         }
         geminiStore.write({ at: now(), usage, attemptAt: time });
         return usage;
       })().finally(() => { geminiInFlight = undefined; });
       return geminiInFlight;
     },
-    geminiState() { return geminiStore.summary(now); },
+    geminiState() { return geminiUsage ? geminiStore.summary(now) : null; },
     // Uses the ChatGPT credentials of the request that hit the limit. API-key
     // accounts have no ChatGPT usage endpoint.
     openai(requestHeaders, { baseUrl = 'https://chatgpt.com/backend-api' } = {}) {

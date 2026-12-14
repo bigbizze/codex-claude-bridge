@@ -32,6 +32,7 @@ test('Claude and Gemini are added to the ChatGPT usage response without changing
   assert.deepEqual(replaced.additional_rate_limits.map(entry => entry.metered_feature), ['other', 'claude', 'gemini']);
   assert.equal(mergeUsage(chatgpt, undefined), chatgpt);
   assert.equal(mergeUsage(chatgpt, [undefined, undefined]), chatgpt);
+  assert.equal(mergeUsage(chatgpt, [{ provider: 'openai', windows: [] }]), chatgpt);
   assert.deepEqual(mergeUsage({ error: 'x' }, [claude, gemini]), { error: 'x' });
 });
 
