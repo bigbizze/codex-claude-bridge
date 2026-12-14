@@ -50,7 +50,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   const notify = (method, params) => publish({ method, params });
   function rejectGoal(threadId, message) {
     notify('warning', { threadId, message });
-    throw Object.assign(new Error(message), { warned: true });
+    throw new Error(message);
   }
   async function ensureRecovered(threadId, callFn = call) {
     if (syncInProgress(dir, threadId)) throw new Error('Gemini sync in progress for this thread');
@@ -73,7 +73,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         ? error.message
         : `Gemini history recovery failed: ${error.message}`;
       notify('warning', { threadId, message });
-      throw Object.assign(new Error(message, { cause: error }), { code: error.code, data: error.data, warned: true });
+      throw Object.assign(new Error(message, { cause: error }), { code: error.code, data: error.data });
     }
   }
   async function reconcileGoalRun(threadId, callFn = call) {
@@ -482,17 +482,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     return result(choice, threadSettings);
   }
   // Return true only when this connection owns the reply.
-  // The TUI reports a failed goal request without its reason, so show the reason as a warning.
   async function handle(message) {
-    if (!['thread/goal/set', 'thread/goal/clear'].includes(message.method)) return route(message);
-    try { return await route(message); }
-    catch (error) {
-      const threadId = message.params?.threadId;
-      if (!error.warned && validId(threadId)) notify('warning', { threadId, message: 'Goal update failed: ' + error.message });
-      throw error;
-    }
-  }
-  async function route(message) {
     const { id, method } = message;
     const params = message.params ?? {};
     if (shared?.requests.has(id) && !attached.has(shared.requests.get(id).params.threadId)) return true;
