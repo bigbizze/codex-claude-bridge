@@ -107,9 +107,14 @@ for (const unsubscribe of [false, true]) test(
   const naming = Promise.withResolvers();
   const started = Promise.withResolvers();
   const events = [];
+  const userClientIds = [];
   let turnId;
   const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'neon-low' } }] }, dir,
-    send: message => { events.push(message.method); if (message.method === 'turn/started') turnId = message.params.turn.id; },
+    send: message => {
+      events.push(message.method);
+      if (message.method === 'turn/started') turnId = message.params.turn.id;
+      if (message.params?.item?.type === 'userMessage') userClientIds.push([message.method, message.params.item.clientId]);
+    },
     call: async method => {
       if (method === 'thread/unsubscribe') return {};
       if (method === 'skills/list') return { data: [] };
@@ -119,8 +124,9 @@ for (const unsubscribe of [false, true]) test(
     } });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
   router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
-  await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'hello' }] } });
+  await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, clientUserMessageId: 'client-msg-1', input: [{ type: 'text', text: 'hello' }] } });
   await started.promise;
+  assert.deepEqual(userClientIds, [['item/started', 'client-msg-1'], ['item/completed', 'client-msg-1']]);
   const count = events.length;
   await assert.rejects(router.handle({ id: 5, method: 'turn/start',
     params: { threadId: id, model, input: [{ type: 'text', text: 'busy' }] } }), /already active/);
