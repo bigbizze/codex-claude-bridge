@@ -147,11 +147,6 @@ async function main() {
     '-c', 'model_providers.pi_claude.requires_openai_auth=true',
     '-c', 'model_providers.pi_claude.env_http_headers={"x-codex-bridge-token"="CODEX_PI_BRIDGE_TOKEN"}',
     '-c', 'model_providers.pi_claude.supports_websockets=false',
-    // Gemini threads report modelProvider "antigravity", so Codex looks up requires_openai_auth on it for /status limits.
-    '-c', 'model_providers.antigravity.name="Antigravity"',
-    '-c', `model_providers.antigravity.base_url="http://127.0.0.1:${ready.port}/v1"`,
-    '-c', 'model_providers.antigravity.wire_api="responses"',
-    '-c', 'model_providers.antigravity.requires_openai_auth=true',
     '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`,
     '-c', 'model_reasoning_effort="medium"',
     '-c', 'web_search="disabled"',

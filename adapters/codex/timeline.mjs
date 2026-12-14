@@ -20,7 +20,7 @@ function latest(thread, turns, records) {
   if (!record) return thread;
   const prompt = record.turn.items.find(item => item.type === 'userMessage');
   const preview = prompt?.content.filter(part => part.type === 'text').map(part => part.text).join('');
-  return { ...thread, preview: preview || thread.preview, model: record.model, modelProvider: 'antigravity',
+  return { ...thread, preview: preview || thread.preview, model: record.model,
     updatedAt: Math.max(thread.updatedAt, record.turn.completedAt ?? 0) };
 }
 

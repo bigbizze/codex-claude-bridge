@@ -908,11 +908,10 @@ is built (Q7).
 
 | Methods | Handling |
 | --- | --- |
-| `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
+| `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `model/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
 | `thread/goal/get`, `thread/goal/set`, `thread/goal/clear` | Codex `goals_1.sqlite` remains the durable owner. `thread/goal/get` forwards and projects live `goalRun` / `goalUsageOffset` totals. When `gemini/*` is selected, activating `thread/goal/set` persists `paused` (`origin: 'automatic'`) to Codex and delegates execution to `agy` native `/goal` inside a single turn; non-activating updates forward with `origin: 'automatic'`; `paused` during a Gemini goal aborts, syncs, and applies edits. `thread/goal/clear` rejects during an active Gemini turn, forwards first, then clears local goal state. See `docs/gemini-goals.md`. |
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
-| `model/list` | Clear the Antigravity provider filter so Codex can return the combined catalog. Forward other filters and pagination unchanged. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
 | `thread/settings/update` | 3.2. `model: null` keeps the held selection. The router orders settings changes and history writes per thread. Interrupts and permission answers can arrive while a request is waiting. |
 | `turn/start` | Route (3.2). Always return a turn. |

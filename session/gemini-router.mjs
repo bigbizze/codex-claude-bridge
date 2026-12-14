@@ -24,7 +24,7 @@ function notSteerable() {
 }
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
-  return { ...base, model: choice.model, modelProvider: 'antigravity', effort: choice.effort,
+  return { ...base, model: choice.model, effort: choice.effort,
     collaborationMode: { ...(base.collaborationMode ?? { mode: 'default' }), settings: { ...(base.collaborationMode?.settings ?? {}),
       model: choice.model, reasoning_effort: choice.effort } } };
 }
@@ -35,8 +35,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   const activatingGoals = shared?.activatingGoals ?? new Set();
   const publish = shared?.publish ?? send;
   const helpers = new Map();
-  // The last user thread this connection opened; config/read reports its current provider.
-  let openedThread;
   const writers = shared?.writers ?? new Map();
   function own(threadId) {
     if (!writers.has(threadId)) writers.set(threadId, acquireWriter(dir, threadId));
@@ -440,8 +438,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
 
   function opened(method, params, base) {
     if (helper(params) || helper(base.thread)) {
-      // Title generation and prediction forks open alongside the user thread; other helpers replace it.
-      if (!(method === 'thread/start' && params.ephemeral) && !params.experimentalPredictionMode) openedThread = undefined;
       helpers.set(base.thread.id, base.model);
       return base;
     }
@@ -451,11 +447,10 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       shared?.subscribe(threadId, send);
     }
     function result(choice, threadSettings) {
-      openedThread = threadId;
       if (!choice) return base;
-      return { ...base, model: choice.model, modelProvider: 'antigravity', reasoningEffort: choice.effort,
+      return { ...base, model: choice.model, reasoningEffort: choice.effort,
         collaborationMode: settings(threadSettings, choice).collaborationMode,
-        thread: { ...base.thread, model: choice.model, modelProvider: 'antigravity' } };
+        thread: { ...base.thread, model: choice.model } };
     }
     if (running.has(threadId)) {
       const current = threads.get(threadId);
@@ -487,16 +482,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const params = message.params ?? {};
     if (shared?.requests.has(id) && !attached.has(shared.requests.get(id).params.threadId)) return true;
     if (answerQuestion(questions, message)) return true;
-    if (method === 'model/list' && params.modelProvider === 'antigravity') {
-      reply(id, await call(method, { ...params, modelProvider: null })); return true;
-    }
-    // Codex 0.174 compares the server default provider (config/read without a cwd) with the
-    // provider of a new or resumed thread, and drops the account details when they differ.
-    if (method === 'config/read' && !params.cwd && attached.has(openedThread) && threads.get(openedThread)?.choice) {
-      const result = await call(method, params);
-      reply(id, result?.config ? { ...result, config: { ...result.config, model_provider: 'antigravity' } } : result);
-      return true;
-    }
     if (method === 'config/batchWrite') {
       const edit = params.edits?.find(edit => edit.keyPath === 'model');
       if (isGemini(edit?.value)) {
