@@ -4,7 +4,7 @@ import { appendFileSync, closeSync, openSync, renameSync, statSync } from 'node:
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { changeHistory } from '../../session/ledger-events.mjs';
-import { displaySegments, pendingSegment, readState, syncInProgress } from '../../session/sync.mjs';
+import { displaySegments, readState, syncInProgress } from '../../session/sync.mjs';
 import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
 import { pickerPage, revertedTimeline, timelineRequest } from './timeline.mjs';
@@ -79,10 +79,9 @@ export function connectCodex(socket, command, args, options) {
 export function routeCodex(socket, options, transport) {
   const { lines, exited } = transport;
   const keyFile = options.env?.CODEX_PI_STATE_KEY_FILE;
-  const ledgerDir = keyFile && join(dirname(keyFile), 'threads');
-  const stateDir = options.stateDir ?? (ledgerDir ? dirname(ledgerDir) : null);
-  const warningsFile = options.env !== undefined ? options.env?.CODEX_PI_WARNINGS_FILE : process.env.CODEX_PI_WARNINGS_FILE;
-  const recordFatalWarning = createWarnings(warningsFile);
+  const stateDir = keyFile ? dirname(keyFile) : null;
+  const ledgerDir = stateDir && join(stateDir, 'threads');
+  const recordFatalWarning = createWarnings(options.env?.CODEX_PI_WARNINGS_FILE);
   let warningSeq = 0;
   const pending = options.shared?.pending ?? new Map();
   let resumeModel = options.explicitModel;
@@ -111,10 +110,9 @@ export function routeCodex(socket, options, transport) {
     });
   }
   async function recover(threadId) {
-    if (gemini?.isBusy(threadId)) throw new Error('Finish the active Gemini turn before recovering it');
     if (syncInProgress(ledgerDir, threadId)) throw new Error('Gemini sync in progress for this thread');
     const state = readState(ledgerDir, threadId);
-    if (!pendingSegment(ledgerDir, threadId) && !state.terminal) return;
+    if (!state.segments.some(segment => segment.pendingSync) && !state.terminal) return;
     const path = paths.get(threadId);
     if (!path) throw new Error('Resume this Codex thread before recovering Gemini sync');
     gemini?.own(threadId);
@@ -143,7 +141,7 @@ export function routeCodex(socket, options, transport) {
       }
     } catch {}
     if (fatalOnError.has(method)) {
-      try { recordFatalWarning(`${method}: ${message}`); } catch {}
+      recordFatalWarning(`${method}: ${message}`);
     }
   }
   const disconnect = () => socket.terminate();

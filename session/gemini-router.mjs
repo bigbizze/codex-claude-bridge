@@ -159,21 +159,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       throw new Error('Gemini requires full filesystem access and a supported approval policy.');
     }
   }
-  async function preflightGemini(model, effort, { requireGoal = false, sandbox, approvalPolicy, reviewer, permissions } = {}) {
-    await refreshGemini(backend);
-    if (requireGoal && !backend?.facts?.supportsGoal) {
-      throw new Error('Installed Antigravity does not advertise /goal support');
-    }
-    const choice = selectModel(backend.families, model, effort);
-    // A later refresh must not change the facts of a turn that already started.
-    const turnBackend = { facts: backend.facts };
-    if (requireGoal && approvalPolicy === 'never' && sandbox?.type !== 'dangerFullAccess') {
-      throw new Error('Gemini /goal requires --yolo or on-request approvals');
-    }
-    assertSharedPolicy({ sandbox, approvalPolicy, reviewer, permissions });
-    if (requireGoal && shared?.closing) throw new Error('Shared service is shutting down');
-    return { choice, turnBackend };
-  }
   async function openSharedWriter(threadId, prepare) {
     if (!shared) return undefined;
     shared.starting.add(threadId);
@@ -205,15 +190,16 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   }
   async function start(id, params, thread, model) {
     const threadId = params.threadId;
-    if (running.has(threadId) || activatingGoals.has(threadId)) throw new Error('A Gemini turn is already active');
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
     const reviewer = params.approvalsReviewer ?? thread.settings.approvalsReviewer;
-    assertSharedPolicy({ sandbox, approvalPolicy, reviewer, permissions: params.permissions });
     let choice, turnBackend, turn, writer;
     try {
-      ({ choice, turnBackend } = await preflightGemini(model, effortOf(params) ?? thread.choice?.effort,
-        { sandbox, approvalPolicy, reviewer, permissions: params.permissions }));
+      assertSharedPolicy({ sandbox, approvalPolicy, reviewer, permissions: params.permissions });
+      await refreshGemini(backend);
+      choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+      // A later refresh must not change the facts of a turn that already started.
+      turnBackend = { facts: backend.facts };
       if (!thread.choice) await guardActiveCodexGoal(threadId, call);
       turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now(), params.clientUserMessageId ?? null);
       writer = await openSharedWriter(threadId, () =>
@@ -252,8 +238,17 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const sandbox = thread.settings.sandboxPolicy;
     const approvalPolicy = thread.settings.approvalPolicy;
     const reviewer = thread.settings.approvalsReviewer;
-    const { choice, turnBackend } = await preflightGemini(thread.choice.model, thread.choice.effort,
-      { requireGoal: true, sandbox, approvalPolicy, reviewer });
+    await refreshGemini(backend);
+    if (!backend?.facts?.supportsGoal) {
+      throw new Error('Installed Antigravity does not advertise /goal support');
+    }
+    const choice = selectModel(backend.families, thread.choice.model, thread.choice.effort);
+    const turnBackend = { facts: backend.facts };
+    if (approvalPolicy === 'never' && sandbox?.type !== 'dangerFullAccess') {
+      throw new Error('Gemini /goal requires --yolo or on-request approvals');
+    }
+    assertSharedPolicy({ sandbox, approvalPolicy, reviewer });
+    if (shared?.closing) throw new Error('Shared service is shutting down');
     if ((await lastCodexTurn(threadId, call))?.status === 'inProgress') {
       throw new Error('Wait for the Codex turn to finish.');
     }
@@ -590,19 +585,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       reply(id, result?.goal ? { ...result, goal: projectGoal(result.goal, null, latest.goalUsageOffset, Date.now()) } : result);
       return true;
     }
-    if (method === 'thread/goal/clear') {
-      if (active || activating) throw new Error(activeTurnMessage);
-      await recover?.(params.threadId);
-      await reconcileGoalRun(params.threadId, call);
-      const result = await call(method, params);
-      const current = readState(dir, params.threadId);
-      if (current.goalRun || current.goalUsageOffset) {
-        own(params.threadId);
-        updateThreadState(dir, params.threadId, { goalRun: null, goalUsageOffset: null });
-      }
-      reply(id, result);
-      return true;
-    }
     if (active || activating) {
       if (active && method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
       if (active && method === 'turn/steer') {
@@ -639,6 +621,18 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       if (isMutatingMethod(method) || (method === 'thread/resume' && !shared)) {
         throw new Error(activeTurnMessage);
       }
+    }
+    if (method === 'thread/goal/clear') {
+      await recover?.(params.threadId);
+      await reconcileGoalRun(params.threadId, call);
+      const result = await call(method, params);
+      const current = readState(dir, params.threadId);
+      if (current.goalRun || current.goalUsageOffset) {
+        own(params.threadId);
+        updateThreadState(dir, params.threadId, { goalRun: null, goalUsageOffset: null });
+      }
+      reply(id, result);
+      return true;
     }
     if (thread.choice && method === 'review/start') throw new Error('Select a Codex or Claude model for this command');
     if (method === 'thread/settings/update') {
@@ -698,7 +692,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
   }
   return { handle, opened, notification, own, releaseIfDetached, reconcileGoalRun, beginUnsubscribe,
-    isRunning: id => running.has(id),
     isBusy: id => running.has(id) || activatingGoals.has(id),
     isHelper: id => helpers.has(id),
     async close() {

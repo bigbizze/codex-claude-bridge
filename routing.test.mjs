@@ -4,7 +4,6 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createBridge, createCodec, translate } from './proxy/bridge.mjs';
 import { openaiRequest } from './proxy/routing.mjs';
-import { launchPolicy } from './session/launch-policy.mjs';
 
 const model = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages' };
 const modelId = 'anthropic/claude-test';
@@ -111,9 +110,4 @@ test('OpenAI upstream errors preserve authentication and retry status', async t 
   assert.equal(response.status, 429);
   assert.equal(response.headers.get('retry-after'), '30');
   assert.equal((await response.json()).error.message, 'Retry later');
-});
-
-test('launchPolicy routes codex app to stock Codex', () => {
-  assert.deepEqual(launchPolicy(['app']), { stock: true });
-  assert.deepEqual(launchPolicy(['--yolo', 'app']), { stock: true });
 });

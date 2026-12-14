@@ -37,6 +37,7 @@ test('launcher preserves backend approval policy and never attaches a noninterac
   assert.deepEqual(launchPolicy(['resume', 'abc-123']).client, ['resume', 'abc-123']);
   assert.deepEqual(launchPolicy(['resume', '--all']).client, ['resume', '--all']);
   assert.deepEqual(launchPolicy(['fork']).client, ['fork']);
+  assert.deepEqual(launchPolicy(['--yolo', 'app']), { stock: true });
   assert.equal(shimLaunch([...args, 'exec', 'prompt'], true, true), undefined);
   assert.equal(shimLaunch([], true, false), undefined);
   assert.equal(shimLaunch([], false, true), undefined);
@@ -543,7 +544,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
     method: 'thread/goal/set',
     params: { threadId: id, objective: 'Edited while paused', origin: 'user' },
   }), true);
-  assert.equal(router.isRunning(id), false);
+  assert.equal(router.isBusy(id), false);
   const editCall = calls.find(c => c.method === 'thread/goal/set');
   assert.equal(editCall.params.origin, 'automatic');
   assert.equal(codexGoal.objective, 'Edited while paused');
@@ -1012,7 +1013,7 @@ test('refreshGemini shares one concurrent discovery, updates backend in place, a
   assert.equal(backend.facts.binaryHash, 'new');
 });
 
-function createRouteHarness({ stateDir, env, gemini, explicitModel, shared, onWrite }) {
+function createRouteHarness({ env, gemini, explicitModel, onWrite }) {
   const socket = new EventEmitter();
   const sent = [];
   socket.readyState = WebSocket.OPEN;
@@ -1040,7 +1041,7 @@ function createRouteHarness({ stateDir, env, gemini, explicitModel, shared, onWr
     if (pull) { const resolve = pull; pull = null; resolve({ value: line, done: false }); }
     else lineQueue.push(line);
   };
-  const done = routeCodex(socket, { stateDir, env, gemini, explicitModel, shared }, {
+  const done = routeCodex(socket, { env, gemini, explicitModel }, {
     lines,
     exited: Promise.resolve(),
     available: () => !closed,
@@ -1056,7 +1057,7 @@ function createRouteHarness({ stateDir, env, gemini, explicitModel, shared, onWr
       await new Promise(resolve => setTimeout(resolve, 5));
     }
   };
-  return { socket, sent, rpc, pushBackend, close: async () => { socket.close(); await done; } };
+  return { socket, sent, rpc, close: async () => { socket.close(); await done; } };
 }
 
 test('routeCodex warns with monotonic sequence numbers on goal and settings rejections, skips helper threads, logs JSONL without params, and writes fatal rejections to CODEX_PI_WARNINGS_FILE', async t => {
@@ -1203,22 +1204,46 @@ test('routeCodex rotates bridge.log above 1 MB and stays non-throwing when bridg
   assert.equal(rotatedLines.length, 1);
   assert.equal(JSON.parse(rotatedLines[0]).method, 'review/start');
 
-  // Unwritable stateDir (a regular file) must not throw or drop JSON-RPC error replies.
-  const blockerFile = join(root, 'not-a-dir');
-  await writeFile(blockerFile, 'file');
-  const h2 = createRouteHarness({
-    stateDir: blockerFile,
-    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key') },
-    gemini: { families: [{ model, ids: { low: 'neon-low' } }] },
-    onWrite(msg, reply) {
-      if (msg.method === 'thread/start') reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, thread: { id: randomUUID() } } });
-      else reply({ id: msg.id, result: {} });
-    },
-  });
-  t.after(() => h2.close());
-  const started = await h2.rpc(1, 'thread/start', { model });
-  const err2 = await h2.rpc(2, 'review/start', { threadId: started.result.thread.id });
+  // Unwritable bridge.log (replaced with a directory) must not throw or drop JSON-RPC error replies.
+  await rm(logPath);
+  await mkdir(logPath);
+  const err2 = await h1.rpc(3, 'review/start', { threadId: id });
   assert.match(err2.error.message, /Select a Codex or Claude model/);
+});
+
+test('shared-service policy rejection on turn/start returns a clean failed turn', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-shared-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const events = [];
+  const shared = {
+    threads: new Map(), running: new Map(), questions: new Map(), activatingGoals: new Set(),
+    writers: new Map(), requests: new Map(),
+    subscribe() {}, detach() {}, publish: msg => events.push(msg),
+  };
+  const router = geminiRouting({
+    shared, dir,
+    backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+    send: msg => events.push(msg),
+    call: async () => ({}),
+  });
+  t.after(() => router.close());
+  router.opened('thread/start', { model }, {
+    thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root,
+    sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request',
+  });
+  assert.equal(await router.handle({
+    id: 1, method: 'turn/start',
+    params: { threadId: id, approvalsReviewer: 'auto_review', approvalPolicy: 'on-request', input: [{ type: 'text', text: 'hi' }] },
+  }), true);
+  const reply = events.find(e => e.id === 1);
+  assert.ok(reply?.result?.turn?.id);
+  const completed = events.find(e => e.method === 'turn/completed' && e.params.turn.id === reply.result.turn.id);
+  assert.equal(completed?.params.turn.status, 'failed');
+  assert.match(completed?.params.turn.error?.message ?? '', /cannot use automatic approval review/);
 });
 
 test('routeCodex cleans up idle thread/unsubscribe, releases direct locks after failed unattached fork and resume, and preserves resumeModel across helper resumes', async t => {

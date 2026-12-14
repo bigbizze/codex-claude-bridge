@@ -86,10 +86,21 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   if (shared) {
     const fork = await client.call('thread/fork', { threadId });
     await client.call('thread/settings/update', { threadId: fork.thread.id, model, effort: 'low' });
-    await assert.rejects(client.call('turn/start', {
-      threadId: fork.thread.id, approvalsReviewer: 'auto_review', approvalPolicy: 'on-request',
-      input: [{ type: 'text', text: 'Must stop before dispatch' }],
-    }), /cannot use automatic approval review/);
+    const policyUpdates = on(client.lines, 'line', { signal: AbortSignal.timeout(10000) });
+    try {
+      const { turn: rejectedTurn } = await client.call('turn/start', {
+        threadId: fork.thread.id, approvalsReviewer: 'auto_review', approvalPolicy: 'on-request',
+        input: [{ type: 'text', text: 'Must stop before dispatch' }],
+      });
+      for await (const [line] of policyUpdates) {
+        const message = JSON.parse(line);
+        if (message.method === 'turn/completed' && message.params.turn.id === rejectedTurn.id) {
+          assert.equal(message.params.turn.status, 'failed');
+          assert.match(message.params.turn.error?.message ?? '', /cannot use automatic approval review/);
+          break;
+        }
+      }
+    } finally { await policyUpdates.return(); }
     const service = client;
     t.after(() => service.close());
     const socket = join(cwd, 'shared.sock');
