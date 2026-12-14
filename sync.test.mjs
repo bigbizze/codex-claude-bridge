@@ -330,4 +330,27 @@ test('a question Gemini prints after agy cancels ask_question reaches Codex hist
   assert.equal(last.role, 'assistant');
   assert.deepEqual(last.content, [{ type: 'output_text', text: question }]);
   assert.equal(rows.filter(row => row.payload.role === 'assistant').length, 1);
+
+  // If agy already stored the question as an assistant step, sync must not append a duplicate.
+  const runCase = async (label, exportedCase, overrides = {}) => {
+    const id = randomUUID();
+    const rolloutPath = join(dir, 'rollout-' + label);
+    appendFileSync(rolloutPath, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+    const caseCtx = { ...ctx, path: rolloutPath, threadId: id, call: async (_method, { items }) => {
+      for (const item of items) appendFileSync(rolloutPath, JSON.stringify({ type: 'response_item', payload: item }) + '\n');
+      return {};
+    } };
+    const caseTurn = { ...record.turn, id: randomUUID() };
+    await syncGeminiTurn(caseCtx, { ...turn(), ...overrides, turnId: caseTurn.id, turn: caseTurn }, () => exportedCase);
+    return readFileSync(rolloutPath, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(row => row.type === 'response_item');
+  };
+  const alreadySaved = {
+    ...exported,
+    source: { format: 'agy-steps', value: [...exported.source.value, { idx: 3 }] },
+    entries: [...exported.entries, { kind: 'message', role: 'assistant', stepIndex: 3, content: text(question) }],
+  };
+  const savedRows = await runCase('saved', alreadySaved);
+  assert.equal(savedRows.filter(row => row.payload.role === 'assistant').length, 1);
+  const refusedRows = await runCase('refused', exported, { refused: true, stopReason: 'refusal' });
+  assert.equal(refusedRows.filter(row => row.payload.role === 'assistant').length, 0);
 });

@@ -8,7 +8,7 @@ import { exportConversation, importConversation } from '../adapters/agy/guard.mj
 import { copyConversation } from '../adapters/agy/store.mjs';
 import { syncKey, toInjectItems } from '../adapters/codex/project.mjs';
 import { appendRecord, itemKey, ledgerRevision, nextRecord, readLedger, validId } from './ledger.mjs';
-import { planInjectBatches } from './gemini-goal.mjs';
+import { endedOnQuestion, planInjectBatches } from './gemini-goal.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function statePath(dir, id) {
@@ -244,11 +244,7 @@ export function recoverSync(ctx) {
 
 // agy cancels ask_question over ACP and streams the question as text that it never stores.
 export function unsavedQuestion(turn, entries) {
-  const items = turn?.items ?? [];
-  const last = items.at(-1);
-  const call = items.at(-2);
-  if (last?.type !== 'agentMessage' || call?.type !== 'dynamicToolCall' || call.tool !== 'ask_question') return null;
-  const text = last.text.trim();
+  const text = endedOnQuestion(turn);
   if (!text) return null;
   const saved = entries.some(entry => entry.kind === 'message' && entry.role === 'assistant' &&
     entry.content.some(part => part.kind === 'text' && part.text.trim() === text));
@@ -282,7 +278,7 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
     if (refused && lastReply) excluded.add(lastReply.stepIndex);
     const entries = history.entries.map(entry => entry.role === 'assistant' && excluded.has(entry.stepIndex)
       ? { ...entry, refusal: { provider: 'google' } } : entry);
-    const question = rows.length ? unsavedQuestion(turn, history.entries) : null;
+    const question = rows.length && !refused ? unsavedQuestion(turn, history.entries) : null;
     if (question) entries.push({ id: 'bridge:question:' + turnId, origin: [], stepIndex: rows.at(-1).idx,
       kind: 'message', role: 'assistant', content: [{ kind: 'text', text: question }] });
     const batches = planInjectBatches(fromStep, rows.length, entries,

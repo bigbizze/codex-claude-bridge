@@ -337,4 +337,7 @@ test('classifyGoalEnd explains a goal that stopped to ask a question', () => {
   const out = classifyGoalEnd(turn, { stopReason: 'end_turn' });
   assert.equal(out.status, 'paused');
   assert.match(out.warning, /asked a question/);
+  assert.equal(classifyGoalEnd(turn, { stopReason: 'max_tokens' }).warning, null);
+  const completedAsk = { ...turn, items: [{ type: 'dynamicToolCall', tool: 'ask_question', status: 'completed' }, turn.items[1]] };
+  assert.equal(classifyGoalEnd(completedAsk, { stopReason: 'end_turn' }).warning, null);
 });
