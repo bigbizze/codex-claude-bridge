@@ -111,8 +111,10 @@ for (const unsubscribe of [false, true]) test(
   const events = [];
   const userClientIds = [];
   let turnId;
+  const replies = [];
   const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'neon-low' } }] }, dir,
     send: message => {
+      if (message.id !== undefined) replies.push(message);
       events.push(message.method);
       if (message.method === 'turn/started') turnId = message.params.turn.id;
       if (message.params?.item?.type === 'userMessage') userClientIds.push([message.method, message.params.item.clientId]);
@@ -133,11 +135,12 @@ for (const unsubscribe of [false, true]) test(
   await assert.rejects(router.handle({ id: 5, method: 'turn/start',
     params: { threadId: id, model, input: [{ type: 'text', text: 'busy' }] } }), /already active/);
   assert.equal(events.length, count);
-  // The TUI queues input only for activeTurnNotSteerable. A steer for another turn must fail without it.
-  await assert.rejects(router.handle({ id: 6, method: 'turn/steer', params: { threadId: id, expectedTurnId: 'ended' } }),
+  await assert.rejects(router.handle({ id: 6, method: 'turn/steer', params: { threadId: id, expectedTurnId: 'ended', input: [{ type: 'text', text: 'nope' }] } }),
     error => error.code === -32600 && error.data === undefined);
-  await assert.rejects(router.handle({ id: 7, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId } }),
-    error => error.code === -32600 && error.data.codexErrorInfo.activeTurnNotSteerable.turnKind === 'review');
+  assert.equal(await router.handle({ id: 7, method: 'turn/steer',
+    params: { threadId: id, expectedTurnId: turnId, clientUserMessageId: 'client-steer-1', input: [{ type: 'text', text: 'adjust' }] } }), true);
+  assert.deepEqual(replies.find(m => m.id === 7), { id: 7, result: { turnId } });
+  assert.equal(userClientIds.length, 2);
   for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert']) {
     await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn/);
   }
@@ -1030,4 +1033,395 @@ test('goal commands report Gemini history recovery failures as warnings without 
     error => error.message === 'inject rejected' && error.code === -32602,
   );
   assert.deepEqual(warnings, []);
+});
+
+test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT and turn-ended races, and reuses cached skills', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-steer-validate-'));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const imgPath = join(root, 'ok.png');
+  await writeFile(imgPath, png);
+  const skillDir = join(root, 'my-skill');
+  await mkdir(skillDir);
+  const skillPath = join(skillDir, 'SKILL.md');
+  await writeFile(skillPath, '---\nname: my:skill\ndescription: test\n---\nbody\n');
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const naming = Promise.withResolvers();
+  const skillsLoaded = Promise.withResolvers();
+  let skillsCalls = 0;
+  let turnId;
+  const backend = { families: [{ model, ids: { low: 'neon-low' } }], images: false };
+  const router = geminiRouting({
+    backend,
+    dir,
+    send: message => { if (message.method === 'turn/started') turnId = message.params.turn.id; },
+    call: async method => {
+      if (method === 'skills/list') {
+        skillsCalls++;
+        return { data: [{ cwd: root, skills: [{ name: 'my:skill', path: skillPath, enabled: true, scope: 'user' }] }] };
+      }
+      if (method === 'thread/name/set') {
+        skillsLoaded.resolve();
+        return naming.promise;
+      }
+      return {};
+    },
+  });
+  t.after(async () => { naming.reject(new Error('done')); await router.close(); await rm(root, { recursive: true, force: true }); });
+  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: root });
+  await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'start' }] } });
+  await skillsLoaded.promise;
+  assert.equal(skillsCalls, 1);
+
+  await assert.rejects(
+    router.handle({ id: 2, method: 'turn/steer', params: { threadId: id, input: [{ type: 'text', text: 'hi' }] } }),
+    error => error.code === -32600 && /expectedTurnId/.test(error.message),
+  );
+  await assert.rejects(
+    router.handle({ id: 3, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'localImage', path: 'missing.png' }] } }),
+    error => error.code === -32600 && /ENOENT/.test(error.message),
+  );
+  await assert.rejects(
+    router.handle({ id: 4, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'localImage', path: 'ok.png' }] } }),
+    error => error.code === -32600 && /does not accept images/.test(error.message),
+  );
+  // Cached active.skillNames maps $my:skill without re-querying skills/list.
+  assert.equal(await router.handle({ id: 5, method: 'turn/steer',
+    params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'skill', name: 'my:skill', path: skillPath }] } }), true);
+  assert.equal(skillsCalls, 1);
+
+  // Turn aborted while async localImage validation is awaiting disk read fails with -32600.
+  backend.images = true;
+  const racingSteer = router.handle({ id: 6, method: 'turn/steer',
+    params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'localImage', path: imgPath }] } });
+  await router.handle({ id: 7, method: 'turn/interrupt', params: { threadId: id, turnId } });
+  await assert.rejects(racingSteer, error => error.code === -32600 && /ended/.test(error.message));
+});
+
+async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, script, onSend, onCall }) {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const id = randomUUID();
+  const rolloutPath = join(root, 'rollout.jsonl');
+  await writeFile(rolloutPath, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+  const logFile = join(root, 'agy.jsonl');
+  const fakeAgy = join(root, 'fake-agy');
+  const { onPrompt = '', onLine = '', cancelTokens = 10, onCancel } = typeof script === 'function' ? script(root) : script;
+  const cancelBody = onCancel ?? `send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: ${cancelTokens} } } });`;
+  const agyScript = `#!/usr/bin/env node
+    const fs = require('node:fs');
+    const log = entry => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
+    const waitFile = file => new Promise(resolve => { const timer = setInterval(() => { if (fs.existsSync(file)) { clearInterval(timer); resolve(); } }, 5); });
+    const send = msg => console.log(JSON.stringify(msg));
+    const emitUpdate = update => send({ method: 'session/update', params: { sessionId, update } });
+    const sessionId = '${randomUUID()}', state = {};
+    let promptNum = 0, activePromptId = null;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const msg = JSON.parse(line);
+      log(msg);
+      const { id, method, params } = msg;
+      if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      else if (method === 'session/new') send({ id, result: { sessionId } });
+      else if (method === 'session/set_model') send({ id, result: {} });
+      else if (method === 'session/prompt') { promptNum++; activePromptId = id; const myId = id; ${onPrompt} }
+      ${onLine}
+      else if (method === 'session/cancel' && activePromptId !== null) { const replyId = activePromptId; activePromptId = null; ${cancelBody} }
+    });
+  `;
+  await writeFile(fakeAgy, agyScript, { mode: 0o700 });
+  const binaryHash = createHash('sha256').update(agyScript).digest('hex');
+  const model = 'gemini/gemini-4-neon';
+  const events = [];
+  const completed = Promise.withResolvers();
+  let turnId;
+  const router = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, ...(supportsGoal && { supportsGoal: true }) } },
+    dir, ownerId: randomUUID(),
+    send: message => {
+      events.push(message);
+      if (message.method === 'turn/started') turnId = message.params.turn.id;
+      if (message.method === 'turn/completed') completed.resolve(message.params.turn);
+      onSend?.(message);
+    },
+    call: async (method, params) => (await onCall?.(method, params)) ?? (method === 'skills/list' || method === 'thread/turns/list' ? { data: [] } : {}),
+  });
+  t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
+  router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
+  const readLog = async () => (await readFile(logFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  return { root, dir, id, router, events, completed: completed.promise, readLog, get turnId() { return turnId; } };
+}
+
+test('turn/steer waits for parallel tools, coalesces steers, echoes clientIds, and cancels mid-stream closing agentMessage', async t => {
+  const bothToolsStarted = Promise.withResolvers();
+  const c1Done = Promise.withResolvers();
+  const prompt2Chunk = Promise.withResolvers();
+  let startedTools = 0;
+  let gate1, gate2;
+  const h = await createSteerHarness(t, {
+    prefix: 'bridge-steer-tools-',
+    script: root => {
+      gate1 = join(root, 'gate-c1');
+      gate2 = join(root, 'gate-c2');
+      return {
+        cancelTokens: 40,
+        onPrompt: `
+          if (promptNum === 1) {
+            emitUpdate({ sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'step1' } });
+            emitUpdate({ sessionUpdate: 'tool_call', toolCallId: 'c2', name: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'step2' } });
+            waitFile(${JSON.stringify(gate1)}).then(() => {
+              emitUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', rawOutput: { output: 'ok1', exit_code: 0 } });
+              return waitFile(${JSON.stringify(gate2)});
+            }).then(() => {
+              emitUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'c2', status: 'completed', rawOutput: { output: 'ok2', exit_code: 0 } });
+            });
+          } else if (promptNum === 2) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'streaming partial' } });
+          } else if (promptNum === 3) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'final steered reply' } });
+            activePromptId = null;
+            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 60 } } });
+          }
+        `,
+      };
+    },
+    onSend: message => {
+      if (message.method === 'item/started' && message.params.item.type === 'commandExecution' && ++startedTools === 2) bothToolsStarted.resolve();
+      if (message.method === 'item/completed' && message.params.item.id === 'c1') c1Done.resolve();
+      if (message.method === 'item/agentMessage/delta' && message.params.delta === 'streaming partial') prompt2Chunk.resolve();
+    },
+  });
+
+  await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, clientUserMessageId: 'u0', input: [{ type: 'text', text: 'initial' }] } });
+  await bothToolsStarted.promise;
+
+  // Two steers while parallel tools c1 & c2 are in flight reply immediately and do NOT cancel or emit userMessage yet.
+  await h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 's1', input: [{ type: 'text', text: 'steer one' }] } });
+  await h.router.handle({ id: 3, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 's2', input: [{ type: 'text', text: 'steer two' }] } });
+  assert.deepEqual(h.events.find(e => e.id === 2), { id: 2, result: { turnId: h.turnId } });
+  assert.deepEqual(h.events.find(e => e.id === 3), { id: 3, result: { turnId: h.turnId } });
+
+  // Complete c1 only -> still waiting for c2, zero session/cancel sent.
+  await writeFile(gate1, '');
+  await c1Done.promise;
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await h.readLog()).some(entry => entry.method === 'session/cancel'), false);
+  assert.equal(h.events.filter(e => e.method === 'item/started' && e.params.item.type === 'userMessage').length, 1);
+
+  // Complete c2 -> cancels Prompt 1, emits s1 & s2 userMessages, and runs coalesced Prompt 2.
+  await writeFile(gate2, '');
+  await prompt2Chunk.promise;
+
+  // Third steer mid-stream (no tools in flight) cancels Prompt 2 immediately, closes open agentMessage, and runs Prompt 3.
+  await h.router.handle({ id: 4, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 's3', input: [{ type: 'text', text: 'steer three' }] } });
+  await h.completed;
+
+  const prompts = (await h.readLog()).filter(entry => entry.method === 'session/prompt');
+  assert.equal(prompts.length, 3);
+  assert.equal(new Set(prompts.map(p => p.params.sessionId)).size, 1);
+  assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'steer one' }, { type: 'text', text: 'steer two' }]);
+  assert.deepEqual(prompts[2].params.prompt, [{ type: 'text', text: 'steer three' }]);
+
+  const seq = h.events
+    .filter(e => e.method === 'item/started' || e.method === 'item/completed')
+    .map(e => [e.method, e.params.item.type, e.params.item.clientId ?? e.params.item.id]);
+  const c2Idx = seq.findIndex(([m, type, key]) => m === 'item/completed' && type === 'commandExecution' && key === 'c2');
+  const s1Idx = seq.findIndex(([m, type, key]) => m === 'item/started' && type === 'userMessage' && key === 's1');
+  const s2Idx = seq.findIndex(([m, type, key]) => m === 'item/started' && type === 'userMessage' && key === 's2');
+  const partialCloseIdx = seq.findIndex(([m, type]) => m === 'item/completed' && type === 'agentMessage');
+  const s3Idx = seq.findIndex(([m, type, key]) => m === 'item/started' && type === 'userMessage' && key === 's3');
+  assert.ok(c2Idx > 0 && s1Idx > c2Idx && s2Idx > s1Idx);
+  assert.ok(partialCloseIdx > s2Idx && s3Idx > partialCloseIdx);
+});
+
+test('turn/steer guards startup window and enforces permission reply ordering for Allow once and Deny once', async t => {
+  const waitExists = async file => {
+    for (;;) {
+      try { await readFile(file); return; } catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+  };
+  const skillsGate = Promise.withResolvers();
+  const inSkills = Promise.withResolvers();
+  const permAllowReq = Promise.withResolvers();
+  const permDenyReq = Promise.withResolvers();
+  const userInputItemIds = [];
+  let prompt1Ready, allowReplied, gateStartup, gateAllowedTool;
+  const h = await createSteerHarness(t, {
+    prefix: 'bridge-steer-perm-',
+    approvalPolicy: 'on-request',
+    script: root => {
+      prompt1Ready = join(root, 'prompt1-ready');
+      allowReplied = join(root, 'allow-replied');
+      gateStartup = join(root, 'gate-startup');
+      gateAllowedTool = join(root, 'gate-allowed');
+      return {
+        onPrompt: `
+          if (promptNum === 1) {
+            emitUpdate({ sessionUpdate: 'available_commands_update', availableCommands: [] });
+            fs.writeFileSync(${JSON.stringify(prompt1Ready)}, '');
+            waitFile(${JSON.stringify(gateStartup)}).then(() => {
+              if (activePromptId !== myId) return;
+              activePromptId = null;
+              send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+            });
+          } else if (promptNum === 2) {
+            send({ id: 'perm-allow', method: 'session/request_permission', params: {
+              sessionId, toolCall: { toolCallId: 'approved-tool', title: 'Run approved tool', rawInput: {} },
+              options: [{ optionId: 'opt-allow', kind: 'allow_once' }, { optionId: 'opt-deny', kind: 'reject_once' }],
+            } });
+          } else if (promptNum === 3) {
+            send({ id: 'perm-deny', method: 'session/request_permission', params: {
+              sessionId, toolCall: { toolCallId: 'denied-tool', title: 'Run denied tool', rawInput: {} },
+              options: [{ optionId: 'opt-allow', kind: 'allow_once' }, { optionId: 'opt-deny', kind: 'reject_once' }],
+            } });
+          } else if (promptNum === 4) {
+            activePromptId = null;
+            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+          }
+        `,
+        onLine: `
+          else if (!method && id === 'perm-allow') {
+            fs.writeFileSync(${JSON.stringify(allowReplied)}, '');
+            waitFile(${JSON.stringify(gateAllowedTool)}).then(() => {
+              emitUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'approved-tool', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'done' } }] });
+            });
+          } else if (!method && id === 'perm-crossing') {
+            send({ id: state.crossingReplyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
+          }
+        `,
+        onCancel: `
+          if (promptNum === 3) {
+            state.crossingReplyId = replyId;
+            send({ id: 'perm-crossing', method: 'session/request_permission', params: {
+              sessionId, toolCall: { toolCallId: 'crossing-tool', title: 'Crossing tool', rawInput: {} },
+              options: [{ optionId: 'opt-allow', kind: 'allow_once' }, { optionId: 'opt-deny', kind: 'reject_once' }],
+            } });
+          } else {
+            send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
+          }
+        `,
+      };
+    },
+    onSend: message => {
+      if (message.method === 'item/tool/requestUserInput') {
+        userInputItemIds.push(message.params.itemId);
+        if (message.params.itemId === 'approved-tool') permAllowReq.resolve(message.id);
+        if (message.params.itemId === 'denied-tool') permDenyReq.resolve(message.id);
+      }
+    },
+    onCall: async method => {
+      if (method === 'skills/list') { inSkills.resolve(); await skillsGate.promise; return { data: [] }; }
+    },
+  });
+
+  // 1. Queue steer during startup window (before session/prompt starts).
+  await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'p1' }] } });
+  await inSkills.promise;
+  await h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'p2-from-startup' }] } });
+  skillsGate.resolve();
+  await waitExists(prompt1Ready);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  // Prompt 1 must NOT have been cancelled during startup window (even after available_commands_update).
+  assert.equal((await h.readLog()).some(m => m.method === 'session/cancel'), false);
+  await writeFile(gateStartup, '');
+
+  // 2. Prompt 2 asks for permission; steer arrives while modal is open; Allow once waits for approved-tool to complete.
+  const allowReqId = await permAllowReq.promise;
+  await h.router.handle({ id: 3, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'p3-after-allow' }] } });
+  await h.router.handle({ id: allowReqId, result: { answers: { choice: { answers: ['Allow once'] } } } });
+  await waitExists(allowReplied);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await h.readLog()).some(m => m.method === 'session/cancel'), false);
+  await writeFile(gateAllowedTool, '');
+
+  // 3. Prompt 3 asks for permission; steer arrives while modal is open; Deny once flushes reply BEFORE session/cancel.
+  //    A crossing session/request_permission after session/cancel must return cancelled without prompting the user.
+  const denyReqId = await permDenyReq.promise;
+  await h.router.handle({ id: 4, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'p4-after-deny' }] } });
+  await h.router.handle({ id: denyReqId, result: { answers: { choice: { answers: ['Deny once'] } } } });
+  await h.completed;
+
+  const fullLog = await h.readLog();
+  assert.equal(fullLog.filter(m => m.method === 'session/prompt').length, 4);
+  assert.deepEqual(userInputItemIds, ['approved-tool', 'denied-tool']);
+  assert.equal(fullLog.some(m => !m.method && m.id === 'perm-crossing' && m.result?.outcome?.outcome === 'cancelled'), true);
+  const terminal = readState(h.dir, h.id).terminal;
+  assert.equal(terminal.turn.status, 'completed');
+  assert.equal(terminal.stopReason, 'end_turn');
+  const denyReplyIdx = fullLog.findIndex(m => !m.method && m.id === 'perm-deny');
+  const cancelAfterDenyIdx = fullLog.findIndex((m, i) => i > denyReplyIdx && m.method === 'session/cancel');
+  assert.ok(denyReplyIdx > 0 && cancelAfterDenyIdx > denyReplyIdx);
+  // Ensure no session/cancel was written between perm-deny request and its reply.
+  assert.equal(fullLog.slice(0, denyReplyIdx).filter(m => m.method === 'session/cancel').length, 1);
+});
+
+test('Gemini /goal steer sends plain follow-up, resets stopReason and preserves liveTokens on Prompt 2 error, and Esc preempts queued steers', async t => {
+  // Case 1: /goal Prompt 1 steer-cancelled (usage 100), Prompt 2 plain steer emits usage_update(150) then quota error.
+  const sawStep1 = Promise.withResolvers();
+  let codexGoal = null;
+  const h1 = await createSteerHarness(t, {
+    prefix: 'bridge-steer-goal1-',
+    supportsGoal: true,
+    script: {
+      cancelTokens: 100,
+      onPrompt: `
+        if (promptNum === 1) {
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'step 1' } });
+          emitUpdate({ sessionUpdate: 'usage_update', used: 100 });
+        } else if (promptNum === 2) {
+          emitUpdate({ sessionUpdate: 'usage_update', used: 150 });
+          activePromptId = null;
+          send({ id, error: { code: -32000, message: 'STOP_REASON_QUOTA_EXHAUSTED' } });
+        }
+      `,
+    },
+    onSend: message => { if (message.method === 'item/agentMessage/delta' && message.params.delta === 'step 1') sawStep1.resolve(); },
+    onCall: async (method, params) => {
+      if (method === 'thread/goal/get') return { goal: codexGoal };
+      if (method === 'thread/goal/set') {
+        codexGoal = { objective: params.objective ?? codexGoal?.objective, tokenBudget: null, status: params.status ?? 'paused', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700001000, updatedAt: 1700001000 };
+        return { goal: codexGoal };
+      }
+    },
+  });
+
+  await h1.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: h1.id, objective: 'Run goal', status: 'active' } });
+  await sawStep1.promise;
+  await h1.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h1.id, expectedTurnId: h1.turnId, input: [{ type: 'text', text: 'change direction' }] } });
+  const finished1 = await h1.completed;
+
+  // Prompt 2 received plain steer text (no /goal prefix).
+  const prompts1 = (await h1.readLog()).filter(m => m.method === 'session/prompt');
+  assert.equal(prompts1.length, 2);
+  assert.match(prompts1[0].params.prompt[0].text, /^\/goal /);
+  assert.deepEqual(prompts1[1].params.prompt, [{ type: 'text', text: 'change direction' }]);
+  // Prompt 2 error is classified as failed/usageLimited (not interrupted from stale Prompt 1 stopReason) with 250 tokens (not 100).
+  assert.equal(finished1.status, 'failed');
+  const state1 = readState(h1.dir, h1.id);
+  assert.equal(state1.terminal.turn.status, 'failed');
+  assert.equal(state1.terminal.stopReason, undefined);
+  assert.equal(state1.goalRun.pendingStatus, 'usageLimited');
+  assert.equal(state1.goalRun.liveTokens, 250);
+
+  // Case 2: Outer Esc (turn/interrupt) preempts a queued steer while a tool is running.
+  const toolStarted = Promise.withResolvers();
+  const h2 = await createSteerHarness(t, {
+    prefix: 'bridge-steer-esc-',
+    script: {
+      cancelTokens: 20,
+      onPrompt: `emitUpdate({ sessionUpdate: 'tool_call', toolCallId: 'slow', name: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'sleep 99' } });`,
+    },
+    onSend: message => { if (message.method === 'item/started' && message.params.item.id === 'slow') toolStarted.resolve(); },
+  });
+
+  await h2.router.handle({ id: 10, method: 'turn/start', params: { threadId: h2.id, input: [{ type: 'text', text: 'run slow' }] } });
+  await toolStarted.promise;
+  await h2.router.handle({ id: 11, method: 'turn/steer', params: { threadId: h2.id, expectedTurnId: h2.turnId, clientUserMessageId: 'dropped-steer', input: [{ type: 'text', text: 'must not run' }] } });
+  await h2.router.handle({ id: 12, method: 'turn/interrupt', params: { threadId: h2.id, turnId: h2.turnId } });
+  await h2.completed;
+
+  assert.equal((await h2.readLog()).filter(m => m.method === 'session/prompt').length, 1);
+  assert.equal(h2.events.some(e => e.params?.item?.clientId === 'dropped-steer'), false);
 });

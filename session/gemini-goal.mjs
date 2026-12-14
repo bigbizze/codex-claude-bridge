@@ -115,6 +115,10 @@ export function createGoalMonitor(baseTokensUsed = 0, tokenBudget = null) {
   };
 }
 
+export function resetGoalStepOnSteer(monitor) {
+  return { ...createGoalMonitor(monitor.baseTokensUsed, monitor.tokenBudget), sawOutput: true, liveTokens: monitor.liveTokens };
+}
+
 export function trackGoalUpdate(monitor, update) {
   if (!update) return { monitor, cancelReason: null, checkpoint: false };
   if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
@@ -236,7 +240,7 @@ export function endedOnQuestion(turn) {
 }
 
 export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseTokensUsed = 0, tokenBudget = null, cancelReason = null, error = null } = {}) {
-  const tokensDelta = usage?.totalTokens ?? liveTokens ?? 0;
+  const tokensDelta = Math.max(0, usage?.totalTokens ?? 0, liveTokens ?? 0);
   const durationSeconds = Math.round((turn?.durationMs ?? 0) / 1000);
   if (cancelReason === 'budgetLimited' || (tokenBudget != null && (baseTokensUsed + tokensDelta) >= tokenBudget)) {
     return { status: 'budgetLimited', dirtySegment: true, tokensDelta, durationSeconds, warning: 'Gemini goal reached its token budget.' };

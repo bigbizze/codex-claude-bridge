@@ -8,6 +8,7 @@ import {
   parseGoalMarkers,
   planInjectBatches,
   projectGoal,
+  resetGoalStepOnSteer,
   stripCodeForMarkers,
   trackGoalUpdate,
 } from './session/gemini-goal.mjs';
@@ -340,4 +341,43 @@ test('classifyGoalEnd explains a goal that stopped to ask a question', () => {
   assert.equal(classifyGoalEnd(turn, { stopReason: 'max_tokens' }).warning, null);
   const completedAsk = { ...turn, items: [{ type: 'dynamicToolCall', tool: 'ask_question', status: 'completed' }, turn.items[1]] };
   assert.equal(classifyGoalEnd(completedAsk, { stopReason: 'end_turn' }).warning, null);
+});
+
+test('resetGoalStepOnSteer and classifyGoalEnd preserve liveTokens across steered prompts', () => {
+  let m = createGoalMonitor(200, 1000);
+  m = trackGoalUpdate(m, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'idle step' } }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 100 }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'tool_call', toolCallId: 't1', status: 'in_progress' }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 50 }).monitor;
+  assert.equal(m.idleSteps, 1);
+  assert.equal(m.deferredIdleCheck, true);
+  assert.equal(m.liveTokens, 150);
+
+  const reset = resetGoalStepOnSteer(m);
+  assert.deepEqual(reset, {
+    baseTokensUsed: 200,
+    tokenBudget: 1000,
+    sawOutput: true,
+    stepText: '',
+    lastChunk: '',
+    identicalZeroUsageChunks: 0,
+    pendingToolIds: [],
+    deferredToolIds: [],
+    sawCompletedTool: false,
+    deferredIdleCheck: false,
+    idleSteps: 0,
+    liveTokens: 150,
+  });
+
+  // Subsequent prompt's first usage_update before any chunk is counted because sawOutput stays true.
+  const next = trackGoalUpdate(reset, { sessionUpdate: 'usage_update', used: 75 });
+  assert.equal(next.monitor.liveTokens, 225);
+
+  // Prompt 1's partial usage must not mask higher Prompt 2 liveTokens when Prompt 2 fails.
+  const failed = classifyGoalEnd(
+    { id: 't1', status: 'failed', durationMs: 2000, items: [] },
+    { usage: { totalTokens: 100 }, liveTokens: 250, baseTokensUsed: 800, tokenBudget: 1000, error: new Error('acp failed') },
+  );
+  assert.equal(failed.tokensDelta, 250);
+  assert.equal(failed.status, 'budgetLimited');
 });
