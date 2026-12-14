@@ -5,7 +5,6 @@ import {
   buildGoalPrompt,
   classifyGoalEnd,
   createGoalMonitor,
-  mergeUsage,
   parseGoalMarkers,
   planInjectBatches,
   projectGoal,
@@ -344,7 +343,7 @@ test('classifyGoalEnd explains a goal that stopped to ask a question', () => {
   assert.equal(classifyGoalEnd(completedAsk, { stopReason: 'end_turn' }).warning, null);
 });
 
-test('resetGoalStepOnSteer, mergeUsage, and classifyGoalEnd preserve liveTokens across steered prompts', () => {
+test('resetGoalStepOnSteer and classifyGoalEnd preserve liveTokens across steered prompts', () => {
   let m = createGoalMonitor(200, 1000);
   m = trackGoalUpdate(m, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'idle step' } }).monitor;
   m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 100 }).monitor;
@@ -373,16 +372,6 @@ test('resetGoalStepOnSteer, mergeUsage, and classifyGoalEnd preserve liveTokens 
   // Subsequent prompt's first usage_update before any chunk is counted because sawOutput stays true.
   const next = trackGoalUpdate(reset, { sessionUpdate: 'usage_update', used: 75 });
   assert.equal(next.monitor.liveTokens, 225);
-
-  assert.equal(mergeUsage(null, null), null);
-  assert.deepEqual(mergeUsage(null, { inputTokens: 10, totalTokens: 10 }), { inputTokens: 10, totalTokens: 10 });
-  assert.deepEqual(
-    mergeUsage(
-      { inputTokens: 80, outputTokens: 20, cachedReadTokens: 10, totalTokens: 100 },
-      { inputTokens: 150, outputTokens: 50, cachedWriteTokens: 5, thoughtTokens: 30, totalTokens: 200 },
-    ),
-    { inputTokens: 230, outputTokens: 70, cachedReadTokens: 10, cachedWriteTokens: 5, thoughtTokens: 30, totalTokens: 300 },
-  );
 
   // Prompt 1's partial usage must not mask higher Prompt 2 liveTokens when Prompt 2 fails.
   const failed = classifyGoalEnd(

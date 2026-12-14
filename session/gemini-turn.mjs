@@ -11,7 +11,7 @@ import { prepareSyncThread, readState, recoverSync, syncGeminiTurn, threadName, 
 import { ledgerRevision } from './ledger.mjs';
 import { syncKey } from '../adapters/codex/project.mjs';
 import { displayRecord } from './timeline.mjs';
-import { createGoalMonitor, mergeUsage, resetGoalStepOnSteer, trackGoalUpdate } from './gemini-goal.mjs';
+import { createGoalMonitor, resetGoalStepOnSteer, trackGoalUpdate } from './gemini-goal.mjs';
 
 export async function recoverTerminal(ctx) {
   await recoverSync(ctx);
@@ -116,7 +116,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd], forceReload: true })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
     // ctx.dir is the threads folder in the bridge state folder.
     const skills = geminiSkills(catalog, ctx.cwd, { stateDir: dirname(ctx.dir) });
-    steer?.setSkillNames?.(skills.names);
+    if (steer) steer.skillNames = skills.names;
     for (const message of skills.warnings) {
       warnings.push(message);
       emit('warning', { message });
@@ -154,29 +154,23 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       let currentPrompt = prompt;
       try {
         for (;;) {
-          const promptController = new AbortController();
+          const steerController = new AbortController();
           let promptActive = true;
           let sawUpdate = false;
           let openPermissions = 0;
-          let steerCancelled = false;
           const inFlightToolIds = new Set();
-          const onOuterAbort = () => promptController.abort(signal.reason);
-          if (signal.aborted) promptController.abort(signal.reason);
-          else signal.addEventListener('abort', onOuterAbort, { once: true });
           const triggerSteerCancel = () => {
-            if (!promptActive || signal.aborted || promptController.signal.aborted ||
-                !steer?.hasPending() || !sawUpdate || inFlightToolIds.size > 0 || openPermissions > 0) {
+            if (!promptActive || signal.aborted || steerController.signal.aborted ||
+                !steer?.queue.length || !sawUpdate || inFlightToolIds.size > 0 || openPermissions > 0) {
               return;
             }
-            steerCancelled = true;
-            promptController.abort(new Error('Gemini turn steered'));
+            steerController.abort(new Error('Gemini turn steered'));
           };
-          stopReason = undefined;
-          steer?.onSteer(triggerSteerCancel);
+          if (steer) steer.notify = triggerSteerCancel;
           let reply;
           try {
             reply = await call('session/prompt', { sessionId, prompt: currentPrompt }, {
-              signal: promptController.signal,
+              signal: AbortSignal.any([signal, steerController.signal]),
               update: update => {
                 if (update?.sessionUpdate && update.sessionUpdate !== 'available_commands_update') {
                   sawUpdate = true;
@@ -208,7 +202,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
               },
               permission: async request => {
                 const cancelled = { outcome: { outcome: 'cancelled' } };
-                if (signal.aborted) return cancelled;
+                if (signal.aborted || steerController.signal.aborted) return cancelled;
                 sawUpdate = true;
                 openPermissions++;
                 try {
@@ -242,19 +236,23 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
             });
           } finally {
             promptActive = false;
-            steer?.onSteer(null);
-            signal.removeEventListener('abort', onOuterAbort);
+            if (steer) steer.notify = null;
           }
           stopReason = reply.result.stopReason;
-          usage = mergeUsage(usage, reply.result.usage);
+          if (typeof reply.result.usage?.totalTokens === 'number') {
+            usage = { totalTokens: (usage?.totalTokens ?? 0) + reply.result.usage.totalTokens };
+          }
           if (goal && usage?.totalTokens > monitor.liveTokens) {
             monitor = { ...monitor, liveTokens: usage.totalTokens };
           }
-          const shouldSteer = !signal.aborted && Boolean(steer?.hasPending()) &&
-            (steerCancelled || stopReason === 'end_turn');
+          if (goal && !cancelReason && monitor.tokenBudget != null && (monitor.baseTokensUsed + monitor.liveTokens) >= monitor.tokenBudget) {
+            cancelReason = 'budgetLimited';
+            goal.abort(new Error('Gemini goal reached its token budget.'));
+          }
+          const shouldSteer = !signal.aborted && Boolean(steer?.queue.length) &&
+            (steerController.signal.aborted || stopReason === 'end_turn');
           if (!shouldSteer) break;
-          const pending = steer.drain();
-          if (!pending.length) break;
+          const pending = steer.queue.splice(0);
           stopReason = undefined;
           const nextPrompt = pending.flatMap(entry => entry.acpBlocks);
           if (nextPrompt.some(block => block.type === 'image') && !capabilities.promptCapabilities?.image) {
@@ -267,11 +265,11 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
           currentPrompt = nextPrompt;
         }
       } finally {
-        steer?.close?.();
+        if (steer) steer.closed = true;
       }
     }, false, signal, [...(ctx.bypass ? ['--dangerously-skip-permissions'] : []), '--add-dir', skills.dir]);
   } catch (cause) { error = cause; }
-  finally { steer?.close?.(); }
+  finally { if (steer) steer.closed = true; }
   apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
   const acpTurn = turn;
   if (prompted) {

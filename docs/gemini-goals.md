@@ -56,7 +56,6 @@ Consistent with `docs/architecture.md` section 2.1:
   - `projectGoal(codexGoal, goalRun, usageOffset, now) -> ThreadGoal | null`
   - `createGoalMonitor(baseTokensUsed, tokenBudget) -> monitor`
   - `resetGoalStepOnSteer(monitor) -> monitor`
-  - `mergeUsage(total, next) -> usage | null`
   - `trackGoalUpdate(monitor, update) -> { monitor, cancelReason, checkpoint }`
   - `classifyGoalEnd(turn, { stopReason, usage, liveTokens, baseTokensUsed, tokenBudget, cancelReason, error }) -> { status, dirtySegment, tokensDelta, durationSeconds, warning }`
   - `accountUsageOffset(offset, codexCreatedAt, turnId, tokensDelta, durationSeconds) -> offset`

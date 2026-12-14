@@ -15,23 +15,7 @@ import { acquireWriter } from './writer.mjs';
 const selected = params => params.collaborationMode?.settings?.model ?? params.model;
 const isGemini = model => model?.startsWith('gemini/');
 const effortOf = params => params.collaborationMode?.settings?.reasoning_effort ?? params.effort;
-function createSteerChannel(onSkills) {
-  const queue = [];
-  let listener = null;
-  let closed = false;
-  return {
-    enqueue(entry) {
-      queue.push(entry);
-      listener?.();
-    },
-    hasPending() { return queue.length > 0; },
-    drain() { return queue.splice(0); },
-    onSteer(fn) { listener = fn; },
-    setSkillNames(names) { onSkills?.(names); },
-    close() { closed = true; listener = null; },
-    isClosed() { return closed; },
-  };
-}
+const createSteer = () => ({ queue: [], closed: false, notify: null, skillNames: null });
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
   return { ...base, model: choice.model, effort: choice.effort,
@@ -222,8 +206,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     emit('item/completed', { item, completedAtMs: item.completedAtMs });
     const cwd = params.cwd ?? thread.settings.cwd;
     const controller = new AbortController();
-    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, cwd, skillNames: null };
-    active.steer = createSteerChannel(names => { active.skillNames = names; });
+    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, cwd, steer: createSteer() };
     running.set(threadId, active);
     active.done = (async () => {
       let finished;
@@ -235,7 +218,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         ({ turn: finished } = await runGeminiTurn(ctx, turnBackend, choice, turn, controller.signal, emit,
           (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args), null, active.steer));
       } catch (error) { finished = endTurn(turn, 'failed', error, Date.now()).turn; }
-      finally { active.steer.close(); running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
+      finally { running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
       emit('turn/completed', { turn: finished });
     })();
   }
@@ -328,8 +311,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
       const cwd = thread.settings.cwd;
       const controller = new AbortController();
-      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true, cwd, skillNames: null };
-      active.steer = createSteerChannel(names => { active.skillNames = names; });
+      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true, cwd, steer: createSteer() };
       running.set(threadId, active);
       started = true;
       activatingGoals.delete(threadId);
@@ -432,7 +414,6 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             notify('thread/goal/updated', { threadId, turnId: null, goal: fallbackGoal });
           }
         } finally {
-          active.steer.close();
           running.delete(threadId);
           controller.abort();
           writer?.close();
@@ -633,19 +614,20 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
           if (params.expectedTurnId !== active.id) {
             throw new Error('expected active turn id `' + params.expectedTurnId + '` but found `' + active.id + '`');
           }
-          if (active.controller.signal.aborted || active.steer.isClosed()) {
+          if (active.controller.signal.aborted || active.steer.closed) {
             throw new Error('Active Gemini turn ended before steer could be queued');
           }
           if (!Array.isArray(params.input)) throw new Error('Gemini needs a prompt');
           const stored = storeInlineImages(dir, params.input);
-          const acpBlocks = await acpPrompt(stored, active.cwd, active.skillNames ?? new Map());
+          const acpBlocks = await acpPrompt(stored, active.cwd, active.steer.skillNames ?? new Map());
           if (backend.images === false && acpBlocks.some(block => block.type === 'image')) {
             throw new Error('This Antigravity version does not accept images');
           }
-          if (running.get(params.threadId) !== active || active.controller.signal.aborted || active.steer.isClosed()) {
+          if (running.get(params.threadId) !== active || active.controller.signal.aborted || active.steer.closed) {
             throw new Error('Active Gemini turn ended before steer could be queued');
           }
-          active.steer.enqueue({ input: stored, clientId: params.clientUserMessageId ?? null, acpBlocks });
+          active.steer.queue.push({ input: stored, clientId: params.clientUserMessageId ?? null, acpBlocks });
+          active.steer.notify?.();
           reply(id, { turnId: active.id });
           return true;
         } catch (error) {

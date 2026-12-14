@@ -116,32 +116,7 @@ export function createGoalMonitor(baseTokensUsed = 0, tokenBudget = null) {
 }
 
 export function resetGoalStepOnSteer(monitor) {
-  return {
-    ...monitor,
-    sawOutput: true,
-    stepText: '',
-    lastChunk: '',
-    identicalZeroUsageChunks: 0,
-    pendingToolIds: [],
-    deferredToolIds: [],
-    sawCompletedTool: false,
-    deferredIdleCheck: false,
-    idleSteps: 0,
-  };
-}
-
-const usageFields = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens', 'totalTokens'];
-
-export function mergeUsage(total, next) {
-  if (!next) return total ?? null;
-  if (!total) return { ...next };
-  const merged = { ...total };
-  for (const field of usageFields) {
-    if (typeof total[field] === 'number' || typeof next[field] === 'number') {
-      merged[field] = (total[field] ?? 0) + (next[field] ?? 0);
-    }
-  }
-  return merged;
+  return { ...createGoalMonitor(monitor.baseTokensUsed, monitor.tokenBudget), sawOutput: true, liveTokens: monitor.liveTokens };
 }
 
 export function trackGoalUpdate(monitor, update) {
