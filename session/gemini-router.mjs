@@ -443,7 +443,28 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
   }
 
-  function opened(method, params, base) {
+  async function injectPausedGoalNote(threadId) {
+    const state = readState(dir, threadId);
+    const offset = state.goalUsageOffset;
+    if (!offset?.createdAt || !offset.lastAccountedTurnId || state.goalNoteFor === offset.lastAccountedTurnId) return;
+    try {
+      const goal = await readOptionalGoal(call, threadId);
+      if (goal?.status === 'paused' && offset.createdAt === goal.createdAt) {
+        await call('thread/inject_items', {
+          threadId,
+          items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: buildGoalPauseNote(goal, offset) }] }],
+        });
+        updateThreadState(dir, threadId, { goalNoteFor: offset.lastAccountedTurnId });
+      }
+    } catch (error) {
+      notify('warning', {
+        threadId,
+        message: 'Could not add the paused Gemini goal note for other models' + (error?.message ? ': ' + error.message : '.'),
+      });
+    }
+  }
+
+  async function opened(method, params, base) {
     if (helper(params) || helper(base.thread)) {
       helpers.set(base.thread.id, base.model);
       return base;
@@ -477,9 +498,10 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const threadSettings = { ...base, thread: undefined, sandboxPolicy: base.sandbox, effort: base.reasoningEffort,
       environments: null, summary: null, collaborationMode: base.collaborationMode ?? { mode: 'default', settings: { model: base.model, reasoning_effort: base.reasoningEffort, developer_instructions: null } },
       personality: null };
-    if (choice || saved || state.segments.length || state.terminal || state.goalRun) own(threadId);
+    if (choice || saved || state.segments.length || state.terminal || state.goalRun || state.goalUsageOffset) own(threadId);
     if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
     threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
+    if (!choice) await injectPausedGoalNote(threadId);
     subscribe();
     return result(choice, threadSettings);
   }
@@ -685,25 +707,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         try { result = await call(method, params); }
         catch (error) { thread.choice = previous; throw error; }
         updateThreadState(dir, params.threadId, { selection: null });
-        const state = readState(dir, params.threadId);
-        const offset = state.goalUsageOffset;
-        if (offset?.createdAt && offset.lastAccountedTurnId && state.goalNoteFor !== offset.lastAccountedTurnId) {
-          try {
-            const goal = await readOptionalGoal(call, params.threadId);
-            if (goal?.status === 'paused' && offset.createdAt === goal.createdAt) {
-              await call('thread/inject_items', {
-                threadId: params.threadId,
-                items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: buildGoalPauseNote(goal, offset) }] }],
-              });
-              updateThreadState(dir, params.threadId, { goalNoteFor: offset.lastAccountedTurnId });
-            }
-          } catch (error) {
-            notify('warning', {
-              threadId: params.threadId,
-              message: 'Could not add the paused Gemini goal note for other models' + (error?.message ? ': ' + error.message : '.'),
-            });
-          }
-        }
+        await injectPausedGoalNote(params.threadId);
         reply(id, result); return true;
       }
     }

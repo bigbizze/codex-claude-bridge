@@ -272,7 +272,7 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
   const longObjective = 'A'.repeat(230);
   assert.equal(
     buildGoalPauseNote({ objective: longObjective }, { tokensUsed: 900, timeUsedSeconds: 125 }),
-    `Goal state: a Gemini goal on this thread is paused. Objective: ${'A'.repeat(200)}. Gemini used 900 tokens over 2m05s. The get_goal tool shows 0 usage because Codex does not store Gemini usage. Use /goal resume to continue the goal.`,
+    `Goal state: a Gemini goal on this thread is paused. Objective: ${'A'.repeat(200)}. Gemini used 900 tokens over 2m05s. The get_goal tool does not include Gemini usage because Codex does not store it. Use /goal resume to continue the goal.`,
   );
 });
 

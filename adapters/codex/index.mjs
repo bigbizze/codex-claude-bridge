@@ -242,7 +242,8 @@ export function routeCodex(socket, options, transport) {
           const merged = method === 'thread/resume' && await timelineRequest(ledgerDir, method, { ...params, threadId: thread.id },
             (name, args) => name === method ? base : call(name, args), () => {});
           if (socket.readyState !== socket.OPEN) return;
-          const result = gemini ? gemini.opened(method, openSelection, base) : base;
+          const result = gemini ? await gemini.opened(method, openSelection, base) : base;
+          if (socket.readyState !== socket.OPEN) return;
           if (method === 'thread/resume' && userThread(base.thread)) resumeModel = undefined;
           if (merged) {
             result.thread = { ...merged.thread, model: result.thread.model };
@@ -291,7 +292,8 @@ export function routeCodex(socket, options, transport) {
             const merged = await timelineRequest(ledgerDir, 'thread/read', { threadId: openedId, includeTurns: !params.excludeTurns },
               (name, args) => name === 'thread/read' ? { thread: base.thread } : call(name, args));
             if (socket.readyState !== socket.OPEN) return;
-            const result = gemini ? gemini.opened(method, params, base) : base;
+            const result = gemini ? await gemini.opened(method, params, base) : base;
+            if (socket.readyState !== socket.OPEN) return;
             if (gemini && params.deferGoalContinuation && result.model?.startsWith('gemini/')) {
               const goal = await readOptionalGoal(call, openedId);
               if (goal?.status === 'active') {

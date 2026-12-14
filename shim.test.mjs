@@ -134,7 +134,7 @@ for (const unsubscribe of [false, true]) test(
       return naming.promise;
     } });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
+  await router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
   await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, clientUserMessageId: 'client-msg-1', input: [{ type: 'text', text: 'hello' }] } });
   await started.promise;
   assert.deepEqual(userClientIds, [['item/started', 'client-msg-1'], ['item/completed', 'client-msg-1']]);
@@ -225,17 +225,17 @@ test('resume validates saved models and honors an explicit native selection unde
   const first = geminiRouting(setup);
   const second = geminiRouting(setup);
   try {
-    first.opened('thread/start', { model, effort: 'max' }, base);
+    await first.opened('thread/start', { model, effort: 'max' }, base);
     assert.equal(selectModel(families, model, 'max').effort, 'high');
-    assert.throws(() => second.opened('thread/resume', { model: base.model }, base), /Cannot own/);
+    await assert.rejects(() => second.opened('thread/resume', { model: base.model }, base), /Cannot own/);
     assert.equal(await second.handle({ id: 1, method: 'thread/settings/update', params: { threadId, model: base.model } }), false);
     assert.equal(readState(dir, threadId).selection.model, model);
     await first.close();
-    assert.equal(second.opened('thread/resume', { model: base.model }, base).model, base.model);
+    assert.equal((await second.opened('thread/resume', { model: base.model }, base)).model, base.model);
     assert.equal(readState(dir, threadId).selection, null);
     await second.close();
     updateThreadState(dir, threadId, { selection: { model: 'gemini/removed' } });
-    const resumed = first.opened('thread/resume', {}, base);
+    const resumed = await first.opened('thread/resume', {}, base);
     assert.equal(resumed.model, 'gemini/removed');
     assert.equal(resumed.collaborationMode.settings.model, resumed.model);
     assert.equal(readState(dir, threadId).selection.model, 'gemini/removed');
@@ -298,7 +298,7 @@ test('a failed resume cannot receive or answer a Gemini approval; a successful r
   t.after(async () => { await router.close(); await shared.close(); await rm(dir, { recursive: true, force: true }); });
 
   const failed = shared.stageAttach(threadId, send);
-  assert.throws(() => router.opened('thread/resume', { model: 'gemini/missing' }, base), /unavailable/);
+  await assert.rejects(() => router.opened('thread/resume', { model: 'gemini/missing' }, base), /unavailable/);
   failed(false);
   const controller = new AbortController();
   t.after(() => controller.abort());
@@ -310,7 +310,7 @@ test('a failed resume cannot receive or answer a Gemini approval; a successful r
   assert.deepEqual(events, []);
 
   const retry = shared.stageAttach(threadId, send);
-  router.opened('thread/resume', {}, base);
+  await router.opened('thread/resume', {}, base);
   retry(true);
   assert.deepEqual(events.map(m => m.id), [requestId]);
   await router.handle(response);
@@ -389,7 +389,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   const blockTurn = Promise.withResolvers();
   const inRun = Promise.withResolvers();
 
-  const makeRouter = (supportsGoal, sandbox = { type: 'dangerFullAccess' }, approvalPolicy = 'on-request') => {
+  const makeRouter = async (supportsGoal, sandbox = { type: 'dangerFullAccess' }, approvalPolicy = 'on-request') => {
     const router = geminiRouting({
       backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal } },
       dir,
@@ -439,7 +439,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
         return {};
       },
     });
-    router.opened('thread/start', { model }, {
+    await router.opened('thread/start', { model }, {
       thread: { id },
       cwd: dir,
       sandbox,
@@ -449,7 +449,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   };
 
   // Pre-flight 1: unsupported agy rejects before Codex write.
-  const noGoal = makeRouter(false);
+  const noGoal = await makeRouter(false);
   t.after(async () => { await noGoal.close(); });
   await assert.rejects(
     noGoal.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Do work' } }),
@@ -459,7 +459,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   await noGoal.close();
 
   // Pre-flight 2: approvalPolicy 'never' without dangerFullAccess rejects before Codex write.
-  const badPolicy = makeRouter(true, { type: 'workspaceWrite' }, 'never');
+  const badPolicy = await makeRouter(true, { type: 'workspaceWrite' }, 'never');
   t.after(async () => { await badPolicy.close(); });
   await assert.rejects(
     badPolicy.handle({ id: 2, method: 'thread/goal/set', params: { threadId: id, objective: 'Do work' } }),
@@ -469,7 +469,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   await badPolicy.close();
 
   // Pre-flight 3: active native Codex turn rejects before Codex write.
-  const router = makeRouter(true);
+  const router = await makeRouter(true);
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
   turnsList = [{ id: 'codex-1', status: 'inProgress' }];
   await assert.rejects(
@@ -611,7 +611,7 @@ test('model switching guards active Codex goals and reconciles stale Gemini goal
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
 
-  router.opened('thread/start', {}, { thread: { id }, model: 'anthropic/claude', cwd: dir });
+  await router.opened('thread/start', {}, { thread: { id }, model: 'anthropic/claude', cwd: dir });
 
   await router.handle({ id: 'disabled', method: 'thread/settings/update', params: { threadId: id, model } });
   assert.equal(readState(dir, id).selection.model, model);
@@ -918,7 +918,7 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     },
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+  await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
 
   // session/new returns a random conversationId with no DB file -> exportConversation inside syncGeminiTurn fails (syncFailed = true).
   await router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Complete then fail sync', status: 'active' } });
@@ -975,7 +975,7 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     },
   });
   t.after(async () => { await router2.close(); });
-  router2.opened('thread/start', { model }, { thread: { id: id2, path: rollout2 }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+  await router2.opened('thread/start', { model }, { thread: { id: id2, path: rollout2 }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
   await router2.handle({ id: 2, method: 'thread/goal/set', params: { threadId: id2, objective: 'orig', status: 'active' } });
   await sawOutput.promise;
   await assert.rejects(
@@ -1229,7 +1229,7 @@ test('shared-service policy rejection on turn/start returns a clean failed turn'
     call: async () => ({}),
   });
   t.after(() => router.close());
-  router.opened('thread/start', { model }, {
+  await router.opened('thread/start', { model }, {
     thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root,
     sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request',
   });
@@ -1358,7 +1358,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
     },
   });
   t.after(async () => { naming.reject(new Error('done')); await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: root });
+  await router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: root });
   await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'start' }] } });
   await skillsLoaded.promise;
   assert.equal(skillsCalls, 1);
@@ -1470,7 +1470,7 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
     recover,
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
+  await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
   const readLog = async () => (await readFile(logFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
   return { root, dir, id, router, events, completed: completed.promise, readLog, get turnId() { return turnId; }, get goal() { return codexGoal; } };
 }
@@ -2411,4 +2411,82 @@ test('runGeminiTurn passes translated config/read mcp_servers to session/new and
     { name: 'local_stdio', command: 'node', args: ['srv.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
   ]);
   assert.ok(hLoad.events.some(e => e.method === 'warning' && /Skipping HTTP MCP server "remote_http"/.test(e.params.message)));
+});
+
+test('thread/resume with a non-Gemini -m model clears Gemini selection and injects the paused goal note with dedupe and warning on failure', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-resume-goal-note-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const pausedGoal = {
+    objective: 'Finish migration',
+    status: 'paused',
+    tokensUsed: 120,
+    timeUsedSeconds: 10,
+    createdAt: 1700004400,
+    updatedAt: 1700004410,
+  };
+  const offset = { createdAt: pausedGoal.createdAt, tokensUsed: 350, timeUsedSeconds: 45, lastAccountedTurnId: 'goal-turn-1' };
+  updateThreadState(dir, id, {
+    selection: { model, effort: 'low' },
+    goalUsageOffset: offset,
+  });
+
+  const injected = [];
+  const events = [];
+  let failInject = true;
+  const makeRouter = () => geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+    dir,
+    send: message => events.push(message),
+    call: async (method, params) => {
+      if (method === 'thread/goal/get') return { goal: pausedGoal };
+      if (method === 'thread/inject_items') {
+        if (failInject) { failInject = false; throw new Error('inject busy'); }
+        injected.push(params);
+        return {};
+      }
+      return {};
+    },
+  });
+  const base = { thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root };
+
+  // 1. First resume with -m anthropic/claude clears selection, warns on inject failure, and leaves goalNoteFor unset.
+  const r1 = makeRouter();
+  t.after(() => r1.close());
+  const res1 = await r1.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  assert.equal(res1.model, 'anthropic/claude');
+  assert.equal(readState(dir, id).selection, null);
+  assert.equal(readState(dir, id).goalNoteFor, undefined);
+  assert.equal(injected.length, 0);
+  assert.equal(
+    events.filter(e => e.method === 'warning' && e.params.threadId === id && /paused Gemini goal note.*inject busy/.test(e.params.message)).length,
+    1,
+  );
+  await r1.close();
+
+  // 2. Subsequent resume with -m anthropic/claude injects once and records goalNoteFor.
+  updateThreadState(dir, id, { selection: { model, effort: 'low' } });
+  const r2 = makeRouter();
+  t.after(() => r2.close());
+  await r2.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  assert.equal(readState(dir, id).selection, null);
+  assert.equal(readState(dir, id).goalNoteFor, 'goal-turn-1');
+  assert.equal(injected.length, 1);
+  assert.deepEqual(injected[0].items, [{
+    type: 'message',
+    role: 'developer',
+    content: [{ type: 'input_text', text: buildGoalPauseNote(pausedGoal, offset) }],
+  }]);
+  await r2.close();
+
+  // 3. Re-resuming or switching away without a new goal run dedupes via goalNoteFor.
+  updateThreadState(dir, id, { selection: { model, effort: 'low' } });
+  const r3 = makeRouter();
+  t.after(() => r3.close());
+  await r3.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  assert.equal(injected.length, 1);
+  await r3.close();
 });
