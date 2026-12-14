@@ -635,7 +635,8 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   into the composer, and re-checking that the turn is still live after async
   validation), enqueues the steer, and replies `{ turnId }` without emitting
   `userMessage` items yet. `runGeminiTurn` holds steers during the startup window
-  (before the first prompt `session/update`), while any tool calls are in flight,
+  (before the first prompt `session/update`), while any foreground tool calls
+  are in flight (a backgrounded `run_command` does not block a steer),
   and while a permission modal is open (`Allow once` waits for the approved tool
   to complete; `Deny once` flushes the permission reply before sending
   `session/cancel`). At the next safe boundary (or if `session/prompt` returns
@@ -648,6 +649,8 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   or goal guardrails) always preempts queued steers. Mutating `thread/queue/*`
   methods remain rejected during an active Gemini turn, while read-only
   `thread/queue/list` passes through.
+- Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`, default `180000`) reuse
+  this steer loop; see `docs/gemini-goals.md` (sections 6.2 and 6.4).
 
 ### 3.7 Permissions and approvals
 

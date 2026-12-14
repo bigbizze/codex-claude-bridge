@@ -216,8 +216,9 @@ In `geminiRouting.notification(message)`:
 
 ### 6.1 Prompt construction (`buildGoalPrompt`)
 - Pass `acpPromptText` separately into `runGeminiTurn` (do not derive ACP text from `turn.items[0]` or run `mapMentions` over the objective, preserving `$var` and paths verbatim).
-- New goal (`params.objective != null`): `acpText = '/goal ' + objective`, `displayText = '/goal ' + objective`.
-- Resumed goal (`params.objective == null`): `acpText = '/goal Continue working toward the active thread goal:\n\n' + objective`, `displayText = '/goal resume'`.
+- Append the foreground note (`Run commands in the foreground and wait for them to finish. Background commands stop when this turn ends.`) after a blank line in `acpText` for both new and resumed goals, keeping `/goal ` as the first token and `displayText` unchanged:
+  - New goal (`params.objective != null`): `acpText = '/goal ' + objective + '\n\nRun commands in the foreground and wait for them to finish. Background commands stop when this turn ends.'`, `displayText = '/goal ' + objective`.
+  - Resumed goal (`params.objective == null`): `acpText = '/goal Continue working toward the active thread goal:\n\n' + objective + '\n\nRun commands in the foreground and wait for them to finish. Background commands stop when this turn ends.'`, `displayText = '/goal resume'`.
 
 ### 6.2 Live ACP guardrails inside `session/prompt`
 Update `adapters/agy/acp-check.mjs:56` to attach `code: message.error.code` and `data: message.error.data` to thrown ACP errors. (`acpCheck` already returns the full `session/prompt` result including `usage`.)
@@ -239,6 +240,9 @@ On every `session/update` during a Gemini `/goal` turn, run pure `trackGoalUpdat
      - Reset `monitor.sawCompletedTool = false`, `monitor.stepText = ''`, `monitor.identicalZeroUsageChunks = 0`.
 5. **Live `tokenBudget` enforcement:** On each post-output `usage_update` with `used > 0`, add `used` to `monitor.liveTokens`. If `monitor.tokenBudget != null && (monitor.baseTokensUsed + monitor.liveTokens) >= monitor.tokenBudget`, return `cancelReason: 'budgetLimited'`.
 6. On any non-null `cancelReason`, the shell records `cancelReason` and aborts `controller` (`session/cancel`).
+7. **Idle check-in and idle timeout (both ordinary and `/goal` turns):** During each `session/prompt` iteration, the bridge tracks `lastContentAt` on content updates only (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, and permission requests; metadata updates such as `usage_update`, `session_info_update`, `available_commands_update`, and `config_option_update` do not reset it). Every 5 s, when the iteration has received a `session/update`, no foreground tool is in flight (including when `agy` keeps a backgrounded `run_command` `in_progress` after a subsequent model chunk), no permission prompt is open, no steer is queued, outer `signal` is not aborted, and `now - lastContentAt >= CODEX_GEMINI_IDLE_MS` (default `180000`):
+   - **First idle in the turn:** emits `warning` (`Gemini produced no output for <n>s. It may be waiting on a background command. Sending it a check-in prompt.`) and queues one internal `[bridge]` steer through `steer.queue`, reusing the in-process steer loop.
+   - **Second idle in the same turn:** emits `warning` (`Gemini is still idle after a check-in. Ending the turn.`), aborts the prompt with `idleController` (`session/cancel`), completes an ordinary turn as `completed`, and passes `cancelReason: 'idleTimeout'` to `classifyGoalEnd` for a `/goal` turn (`paused`, `dirtySegment: true`, with the `/goal resume` warning). Outer `signal` (Esc) always wins and stays `interrupted`.
 
 ### 6.3 Long-turn checkpoint throttling and chunked sync
 - **Checkpoint throttling:** For `isGoal: true` turns, call `checkpoint()` (persisting both `terminal` with `goalDirty: true` and `goalRun.liveTokens`) on the first checkpoint, on every post-output `usage_update`, and on `item/completed` events throttled to at most once every 5 seconds -- never on every streamed `agent_message_chunk` delta.
@@ -255,7 +259,7 @@ On every `session/update` during a Gemini `/goal` turn, run pure `trackGoalUpdat
 | --- | --- | --- |
 | `cancelReason === 'budgetLimited'` or (`tokenBudget != null && baseTokensUsed + turnTokens >= tokenBudget`) | `budgetLimited` | `false` (stays dirty) |
 | ACP error matching `STOP_REASON_QUOTA_EXHAUSTED` / quota exhaustion | `usageLimited` | `false` (stays dirty) |
-| User Esc (`turn/interrupt`), `/goal pause`, detach timeout, or `cancelReason` (`verificationRequired` / `noProgress`) | `paused` (+ warning on guardrail stop) | `false` (stays dirty) |
+| User Esc (`turn/interrupt`), `/goal pause`, detach timeout, or `cancelReason` (`verificationRequired` / `noProgress` / `idleTimeout`) | `paused` (+ warning on guardrail/idle stop) | `false` (stays dirty) |
 | Any other turn error (`agy` exit, import cancelled/failed) | `paused` | `false` (stays dirty) |
 | `stopReason === 'end_turn'` and final turn item is `agentMessage` containing `<!-- GOAL_COMPLETE -->` (outside fenced/inline code) | `complete` | `true` (clean) |
 | `stopReason === 'end_turn'` and final turn item is `agentMessage` containing `<!-- GOAL_CANCELLED -->` (outside fenced/inline code) | `paused` | `true` (clean) |

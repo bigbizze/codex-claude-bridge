@@ -1,9 +1,12 @@
 const verificationRequired = /^⚠\uFE0F?\s*Verification Required$/u;
 
+const goalForegroundNote = 'Run commands in the foreground and wait for them to finish. Background commands stop when this turn ends.';
+
 export function buildGoalPrompt(objective, { resume = false } = {}) {
   const text = String(objective ?? '');
+  const base = resume ? '/goal Continue working toward the active thread goal:\n\n' + text : '/goal ' + text;
   return {
-    acpText: resume ? '/goal Continue working toward the active thread goal:\n\n' + text : '/goal ' + text,
+    acpText: base + '\n\n' + goalForegroundNote,
     displayText: resume ? '/goal resume' : '/goal ' + text,
   };
 }
@@ -253,6 +256,9 @@ export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseT
   }
   if (cancelReason === 'noProgress') {
     return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: 'Gemini goal paused after 3 steps with no tool progress.' };
+  }
+  if (cancelReason === 'idleTimeout') {
+    return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: 'Gemini goal paused: no output after a check-in prompt. Use /goal resume to continue.' };
   }
   if (cancelReason || error || turn?.status !== 'completed') {
     return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: null };

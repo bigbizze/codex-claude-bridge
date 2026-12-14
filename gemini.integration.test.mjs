@@ -303,3 +303,46 @@ test('stock app-server client steers an active Gemini turn mid-tool and replays 
   const items = await client.call('thread/items/list', { threadId, turnId: terminal.id });
   assert.ok(items.data.some(entry => entry.item.type === 'userMessage' && entry.item.clientId === 'live-steer-1'));
 });
+
+test('stock app-server client sends an idle check-in prompt and ends cleanly when Gemini waits on a background command', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const prevIdle = process.env.CODEX_GEMINI_IDLE_MS;
+  process.env.CODEX_GEMINI_IDLE_MS = '15000';
+  t.after(() => {
+    if (prevIdle === undefined) delete process.env.CODEX_GEMINI_IDLE_MS;
+    else process.env.CODEX_GEMINI_IDLE_MS = prevIdle;
+  });
+
+  const { client, threadId } = await startLiveGeminiThread(t, 'bridge-gemini-idle-live-');
+  const warnings = [];
+  let sawBridgeCheckIn = false;
+  let terminal;
+  const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(90000) });
+  try {
+    await client.call('turn/start', {
+      threadId,
+      input: [{
+        type: 'text',
+        text: 'Use run_command with WaitMsBeforeAsync=500 to run `sleep 600`. Once run_command moves it to the background, reply with "Waiting for sleep 600" and stop calling tools.',
+      }],
+    });
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      if (message.method === 'warning') warnings.push(message.params.message);
+      if (message.method === 'item/completed' && message.params.item.type === 'userMessage' &&
+          message.params.item.content?.[0]?.text?.startsWith('[bridge] ')) {
+        sawBridgeCheckIn = true;
+      }
+      if (message.method === 'turn/completed') {
+        terminal = message.params.turn;
+        break;
+      }
+    }
+  } finally { await updates.return(); }
+
+  assert.equal(terminal.status, 'completed', JSON.stringify(terminal.error));
+  assert.equal(sawBridgeCheckIn, true);
+  assert.ok(warnings.some(m => /^Gemini produced no output for \d+s\. It may be waiting on a background command\. Sending it a check-in prompt\.$/.test(m)),
+    'Expected idle check-in warning, got: ' + JSON.stringify(warnings));
+});
