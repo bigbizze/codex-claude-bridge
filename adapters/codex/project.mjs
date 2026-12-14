@@ -5,38 +5,39 @@ import { unknownOutcome } from '../agy/import.mjs';
 const DEFAULT_TOOL_RESULT_CAP = 2000;
 const TOOL_ARGUMENTS_CAP = 200;
 
-export function toolResultCap(env = process.env) {
-  const raw = env?.CODEX_GEMINI_TOOL_RESULT_CAP;
-  if (raw === undefined || raw === null) return DEFAULT_TOOL_RESULT_CAP;
-  const trimmed = String(raw).trim();
+function toolResultCap(env = process.env) {
+  const trimmed = String(env?.CODEX_GEMINI_TOOL_RESULT_CAP ?? '').trim();
   if (!/^\d+$/.test(trimmed)) return DEFAULT_TOOL_RESULT_CAP;
   const parsed = Number(trimmed);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_TOOL_RESULT_CAP;
 }
 
+function capPrefix(text, end) {
+  const prefix = text.slice(0, end);
+  return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix;
+}
+
 function capArguments(value) {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? {});
-  return text.length > TOOL_ARGUMENTS_CAP ? text.slice(0, TOOL_ARGUMENTS_CAP) + '...' : text;
+  return text.length > TOOL_ARGUMENTS_CAP ? capPrefix(text, TOOL_ARGUMENTS_CAP) + '...' : text;
 }
 
 function capResult(text, cap) {
   if (text.length <= cap) return text;
   const head = Math.floor(cap * 0.75);
   const tail = cap - head;
-  const omitted = text.length - cap;
-  const prefix = head > 0 ? text.slice(0, head) : '';
-  const suffix = tail > 0 ? text.slice(text.length - tail) : '';
+  const prefix = capPrefix(text, head);
+  const rawSuffix = text.slice(text.length - tail);
+  const suffix = /^[\uDC00-\uDFFF]/.test(rawSuffix) ? rawSuffix.slice(1) : rawSuffix;
+  const omitted = text.length - prefix.length - suffix.length;
   return `${prefix}[... ${omitted} characters omitted from Gemini tool output ...]${suffix}`;
 }
 
 function toolResultText(parts) {
-  if (!Array.isArray(parts)) return '';
-  if (parts.every(part => part.kind === 'text')) return parts.map(part => part.text ?? '').join('');
   return parts.map(part => {
-    if (part.kind === 'text') return part.text ?? '';
-    if (part.kind === 'image') return '[image omitted]';
-    throw new Error('Unsupported Gemini tool result content: ' + part.kind);
-  }).filter(Boolean).join('\n');
+    if (part.kind !== 'text') throw new Error('Unsupported Gemini tool result content: ' + part.kind);
+    return part.text ?? '';
+  }).join('');
 }
 
 function formatToolCallMessage(call, result, cap) {
@@ -47,11 +48,9 @@ function formatToolCallMessage(call, result, cap) {
   return `[Gemini tool call: ${call.name}]\nArguments: ${args}\nResult (${status}): ${body}`;
 }
 
-export function toInjectItems(history, { env = process.env, resultCap } = {}) {
+export function toInjectItems(history, { env = process.env } = {}) {
   if (history.source.format !== 'agy-steps') throw new Error('Expected agy steps');
-  const cap = resultCap === undefined
-    ? toolResultCap(env)
-    : (Number.isSafeInteger(resultCap) && resultCap > 0 ? resultCap : DEFAULT_TOOL_RESULT_CAP);
+  const cap = toolResultCap(env);
   const entries = [];
   const calls = new Map();
   const answered = new Set();

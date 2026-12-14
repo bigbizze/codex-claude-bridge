@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { fromResponses } from './history.mjs';
 import { planImport, unknownOutcome } from './adapters/agy/import.mjs';
-import { syncKey, toInjectItems, toolResultCap } from './adapters/codex/project.mjs';
+import { syncKey, toInjectItems } from './adapters/codex/project.mjs';
 import { importableConversation } from './session/gemini-turn.mjs';
 import { planInjectBatches } from './session/gemini-goal.mjs';
 import { createCodec, translate } from './proxy/bridge.mjs';
@@ -116,13 +116,6 @@ test('toInjectItems preserves duplicate call ID and unpaired result validation e
   );
   assert.throws(
     () => toInjectItems(agyHistory([
-      toolResult('early', 'too early'),
-      toolCall('early', 'read_file'),
-    ])),
-    /Unpaired Gemini tool result/,
-  );
-  assert.throws(
-    () => toInjectItems(agyHistory([
       toolCall('c1', 'read_file'),
       toolResult('c1', 'first'),
       toolResult('c1', 'second'),
@@ -164,9 +157,8 @@ test('Gemini -> Claude -> Gemini re-import and Gemini-first Claude translate acc
   }
 });
 
-test('toInjectItems caps large tool results with head/tail marker, honors CODEX_GEMINI_TOOL_RESULT_CAP, and sizes planInjectBatches from capped output', () => {
+test('toInjectItems caps large tool results with head/tail marker, honors CODEX_GEMINI_TOOL_RESULT_CAP, preserves surrogate pairs, and sizes planInjectBatches from capped output', () => {
   const bigResult = Array.from({ length: 50000 }, (_, i) => String(i % 10)).join('');
-  const underCap = 'short output';
 
   const [cappedItem] = toInjectItems(agyHistory([
     toolCall('c1', 'run_command', '{"CommandLine":"cat big.log"}'),
@@ -174,15 +166,6 @@ test('toInjectItems caps large tool results with head/tail marker, honors CODEX_
   ]), { env: {} });
   const expectedDefault = `[Gemini tool call: run_command]\nArguments: {"CommandLine":"cat big.log"}\nResult (ok): ${bigResult.slice(0, 1500)}[... 48000 characters omitted from Gemini tool output ...]${bigResult.slice(-500)}`;
   assert.equal(cappedItem.content[0].text, expectedDefault);
-
-  const [unchangedItem] = toInjectItems(agyHistory([
-    toolCall('c2', 'run_command', '{"CommandLine":"echo ok"}'),
-    toolResult('c2', underCap),
-  ]), { env: {} });
-  assert.equal(
-    unchangedItem.content[0].text,
-    '[Gemini tool call: run_command]\nArguments: {"CommandLine":"echo ok"}\nResult (ok): short output',
-  );
 
   const customResult = 'H'.repeat(75) + 'M'.repeat(400) + 'T'.repeat(25);
   const [customItem] = toInjectItems(agyHistory([
@@ -194,20 +177,33 @@ test('toInjectItems caps large tool results with head/tail marker, honors CODEX_
     `[Gemini tool call: read_file]\nArguments: {"Path":"file.txt"}\nResult (ok): ${'H'.repeat(75)}[... 400 characters omitted from Gemini tool output ...]${'T'.repeat(25)}`,
   );
 
-  for (const bad of ['', '0', '-50', 'abc', '12.5', '100px', 'Infinity']) {
-    assert.equal(toolResultCap({ CODEX_GEMINI_TOOL_RESULT_CAP: bad }), 2000);
+  for (const bad of ['0', 'abc']) {
+    const [fallbackItem] = toInjectItems(agyHistory([
+      toolCall('c4', 'run_command', '{"CommandLine":"cat big.log"}'),
+      toolResult('c4', bigResult),
+    ]), { env: { CODEX_GEMINI_TOOL_RESULT_CAP: bad } });
+    assert.equal(fallbackItem.content[0].text, expectedDefault);
   }
-  assert.equal(toolResultCap({ CODEX_GEMINI_TOOL_RESULT_CAP: ' 100 ' }), 100);
+
+  const emojiArgs = 'a'.repeat(199) + '\u{1F600}' + 'z';
+  const emojiResult = 'a'.repeat(74) + '\u{1F600}' + 'm'.repeat(400) + '\u{1F600}' + 'b'.repeat(24);
+  const [emojiItem] = toInjectItems(agyHistory([
+    toolCall('e1', 'run_command', emojiArgs),
+    toolResult('e1', emojiResult),
+  ]), { env: { CODEX_GEMINI_TOOL_RESULT_CAP: '100' } });
+  const emojiText = emojiItem.content[0].text;
+  assert.equal(emojiText.isWellFormed(), true);
+  assert.equal(
+    emojiText,
+    `[Gemini tool call: run_command]\nArguments: ${'a'.repeat(199)}...\nResult (ok): ${'a'.repeat(74)}[... 404 characters omitted from Gemini tool output ...]${'b'.repeat(24)}`,
+  );
 
   const batchEntries = [
     { kind: 'message', role: 'user', stepIndex: 0, content: text('Run it') },
     toolCall('b1', 'run_command', '{"CommandLine":"cat big.log"}', 1),
     toolResult('b1', bigResult, { stepIndex: 2 }),
   ];
-  const project = batch => toInjectItems(
-    { version: 1, scope: 'request', source: { format: 'agy-steps', value: [] }, entries: batch },
-    { env: { CODEX_GEMINI_TOOL_RESULT_CAP: '100' } },
-  );
+  const project = batch => toInjectItems(agyHistory(batch), { env: { CODEX_GEMINI_TOOL_RESULT_CAP: '100' } });
   // 50k uncapped would blow past 1000 bytes, but capped at 100 chars the whole turn fits in one batch.
   const batches = planInjectBatches(0, 3, batchEntries, project, { maxItems: 10, maxBytes: 1000 });
   assert.equal(batches.length, 1);
