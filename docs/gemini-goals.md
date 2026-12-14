@@ -11,7 +11,8 @@ Non-goals:
 - No MCP server or tool relay from `agy` to Codex (`mcpServers: []` stays empty per `docs/architecture.md` section 3.9).
 - No `gemini/*` model ever sent to `codex app-server` (section 3.2).
 - No shim-owned inter-turn continuation timer or unattended headless loop with zero UI clients attached (stays inside section 3.9's third-party ACP UI boundary and avoids `on-request` permission hangs).
-- No mid-turn steering without Esc while a Gemini `/goal` turn is running. To redirect mid-goal, press Esc (pauses and syncs), send a normal turn, then run `/goal resume`.
+
+Mid-turn steering during a Gemini `/goal` turn is supported via `turn/steer`: the bridge waits for any in-flight tools or open permission prompts to finish, cancels the active `session/prompt`, emits the steered `userMessage` items, resets per-step guardrail fields (preserving `sawOutput: true` and `liveTokens`), and sends the steer as a plain follow-up `session/prompt` (no `/goal` prefix) on the same `agy acp` process so `agy`'s `GoalState` continues seamlessly. Press Esc to pause and sync immediately.
 
 ## 2. Verified spike facts
 
@@ -54,6 +55,8 @@ Consistent with `docs/architecture.md` section 2.1:
   - `buildGoalPrompt(objective, { resume }) -> { acpText, displayText }`
   - `projectGoal(codexGoal, goalRun, usageOffset, now) -> ThreadGoal | null`
   - `createGoalMonitor(baseTokensUsed, tokenBudget) -> monitor`
+  - `resetGoalStepOnSteer(monitor) -> monitor`
+  - `mergeUsage(total, next) -> usage | null`
   - `trackGoalUpdate(monitor, update) -> { monitor, cancelReason, checkpoint }`
   - `classifyGoalEnd(turn, { stopReason, usage, liveTokens, baseTokensUsed, tokenBudget, cancelReason, error }) -> { status, dirtySegment, tokensDelta, durationSeconds, warning }`
   - `accountUsageOffset(offset, codexCreatedAt, turnId, tokensDelta, durationSeconds) -> offset`

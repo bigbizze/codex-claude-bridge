@@ -229,3 +229,87 @@ test('stock app-server client runs a Gemini-only /goal to completion through rea
   assert.equal(state.segments.at(-1).goalDirty, undefined);
   assert.ok(!readFileSync(thread.path, 'utf8').includes('User set the goal:'));
 });
+
+test('stock app-server client steers an active Gemini turn mid-tool and replays the steered userMessage on resume', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'bridge-gemini-steer-live-'));
+  const env = { ...process.env, CODEX_BRIDGE_GEMINI: '1', CODEX_HOME: cwd, OPENAI_API_KEY: 'local-fixture',
+    CODEX_PI_STATE_KEY_FILE: join(cwd, 'key'), CODEX_PI_BRIDGE_TOKEN: 'fixture' };
+  const gemini = await discoverGemini();
+  const claude = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages', input: ['text'], reasoning: true, contextWindow: 1000000 };
+  const claudeId = 'anthropic/claude-test';
+  const bridge = createBridge({ token: 'fixture', codec: createCodec(randomBytes(32)), ledgerDir: join(cwd, 'threads'),
+    registry: { getAvailable: () => [claude], async *streamSimple() { throw new Error('Backend A model must not run during Gemini steer test'); } } });
+  bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
+  t.after(() => bridge.close());
+  const captureUrl = 'http://127.0.0.1:' + bridge.server.address().port;
+  const models = join(cwd, 'models.json');
+  writeFileSync(models, JSON.stringify(withGeminiModels(catalog([claude]), gemini.families, gemini.images)));
+  writeFileSync(join(cwd, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }), { mode: 0o600 });
+  const args = ['--no-daemon', '-c', 'model_provider="pi_claude"', '-c', 'model_providers.pi_claude.name="Pi Claude"',
+    '-c', 'model_providers.pi_claude.base_url=' + JSON.stringify(captureUrl + '/v1'), '-c', 'model_providers.pi_claude.wire_api="responses"',
+    '-c', 'model_providers.pi_claude.env_http_headers={"x-codex-bridge-token"="CODEX_PI_BRIDGE_TOKEN"}',
+    '-c', 'model_providers.pi_claude.supports_websockets=false', '-c', 'model=' + JSON.stringify(claudeId),
+    '-c', 'web_search="disabled"', '-c', 'model_catalog_json=' + JSON.stringify(models)];
+  const options = { cwd, env, gemini, captureUrl };
+  let client = await testClient(args, options);
+  t.after(() => client.close());
+  await client.initialize();
+  const model = 'gemini/gemini-4-neon';
+  const { thread } = await client.call('thread/start', { cwd, model, effort: 'low', sandbox: 'danger-full-access', approvalPolicy: 'never' });
+  const threadId = thread.id;
+  t.after(() => {
+    for (const segment of readState(join(cwd, 'threads'), threadId).segments) {
+      if (!segment.agyConversationId) continue;
+      for (const suffix of ['', '-wal', '-shm']) rmSync(databasePath(homedir(), segment.agyConversationId) + suffix, { force: true });
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  const part1 = 'PART1_' + randomBytes(4).toString('hex');
+  const steerAck = 'STEER_ACK_' + randomBytes(4).toString('hex');
+  const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(120000) });
+  let terminal;
+  let steered = false;
+  let sawSteerUserItem = false;
+  try {
+    const { turn } = await client.call('turn/start', {
+      threadId,
+      input: [{ type: 'text', text: `Run two separate shell commands one at a time. First run: sleep 2 && echo ${part1}. Only after that finishes, run: echo ORIGINAL_SECOND_STEP.` }],
+    });
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      if (!steered && message.method === 'item/started' && ['commandExecution', 'dynamicToolCall'].includes(message.params.item.type)) {
+        steered = true;
+        const reply = await client.call('turn/steer', {
+          threadId,
+          expectedTurnId: turn.id,
+          clientUserMessageId: 'live-steer-1',
+          input: [{ type: 'text', text: `Skip the second command completely. Do not run ORIGINAL_SECOND_STEP. Reply with ${part1} and ${steerAck} only.` }],
+        });
+        assert.equal(reply.turnId, turn.id);
+      }
+      if (message.method === 'item/completed' && message.params.item.type === 'userMessage' && message.params.item.clientId === 'live-steer-1') {
+        sawSteerUserItem = true;
+      }
+      if (message.method === 'turn/completed') {
+        terminal = message.params.turn;
+        assert.equal(terminal.status, 'completed', JSON.stringify(terminal.error));
+        break;
+      }
+    }
+  } finally { await updates.return(); }
+
+  assert.equal(steered, true);
+  assert.equal(sawSteerUserItem, true);
+  assert.ok(terminal.items.some(item => item.type === 'agentMessage' && item.text.includes(steerAck)));
+  assert.ok(terminal.items.some(item => item.type === 'userMessage' && item.clientId === 'live-steer-1'));
+
+  await client.close();
+  client = await testClient(args, options);
+  await client.initialize();
+  await client.call('thread/resume', { threadId, excludeTurns: true, initialTurnsPage: { limit: 1 } });
+  const items = await client.call('thread/items/list', { threadId, turnId: terminal.id });
+  assert.ok(items.data.some(entry => entry.item.type === 'userMessage' && entry.item.clientId === 'live-steer-1'));
+});

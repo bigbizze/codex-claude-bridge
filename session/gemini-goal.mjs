@@ -115,6 +115,35 @@ export function createGoalMonitor(baseTokensUsed = 0, tokenBudget = null) {
   };
 }
 
+export function resetGoalStepOnSteer(monitor) {
+  return {
+    ...monitor,
+    sawOutput: true,
+    stepText: '',
+    lastChunk: '',
+    identicalZeroUsageChunks: 0,
+    pendingToolIds: [],
+    deferredToolIds: [],
+    sawCompletedTool: false,
+    deferredIdleCheck: false,
+    idleSteps: 0,
+  };
+}
+
+const usageFields = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens', 'totalTokens'];
+
+export function mergeUsage(total, next) {
+  if (!next) return total ?? null;
+  if (!total) return { ...next };
+  const merged = { ...total };
+  for (const field of usageFields) {
+    if (typeof total[field] === 'number' || typeof next[field] === 'number') {
+      merged[field] = (total[field] ?? 0) + (next[field] ?? 0);
+    }
+  }
+  return merged;
+}
+
 export function trackGoalUpdate(monitor, update) {
   if (!update) return { monitor, cancelReason: null, checkpoint: false };
   if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
@@ -236,7 +265,7 @@ export function endedOnQuestion(turn) {
 }
 
 export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseTokensUsed = 0, tokenBudget = null, cancelReason = null, error = null } = {}) {
-  const tokensDelta = usage?.totalTokens ?? liveTokens ?? 0;
+  const tokensDelta = Math.max(0, usage?.totalTokens ?? 0, liveTokens ?? 0);
   const durationSeconds = Math.round((turn?.durationMs ?? 0) / 1000);
   if (cancelReason === 'budgetLimited' || (tokenBudget != null && (baseTokensUsed + tokensDelta) >= tokenBudget)) {
     return { status: 'budgetLimited', dirtySegment: true, tokensDelta, durationSeconds, warning: 'Gemini goal reached its token budget.' };

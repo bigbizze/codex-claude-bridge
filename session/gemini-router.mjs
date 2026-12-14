@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { beginTurn, endTurn } from '../adapters/agy/events.mjs';
 import { refreshGemini, selectModel } from '../adapters/agy/models.mjs';
+import { acpPrompt } from '../adapters/agy/prompt.mjs';
 import { storeInlineImages } from '../image-data.mjs';
 import { validId } from './ledger.mjs';
 import { pendingSegment, prepareSyncThread, readState, syncInProgress, threadName, updateThreadState } from './sync.mjs';
@@ -14,13 +15,22 @@ import { acquireWriter } from './writer.mjs';
 const selected = params => params.collaborationMode?.settings?.model ?? params.model;
 const isGemini = model => model?.startsWith('gemini/');
 const effortOf = params => params.collaborationMode?.settings?.reasoning_effort ?? params.effort;
-// Gemini cannot take input during a turn. Codex queues a steer refused with this error and sends it
-// as a new turn when the active turn ends. Any other error holds the message as unconfirmed and blocks the queue.
-// Codex accepts only `review` and `compact` as the turn kind.
-function notSteerable() {
-  const message = 'Gemini cannot take input during a turn. The message will be sent when the turn ends.';
-  return Object.assign(new Error(message), { code: -32600, data: { message,
-    codexErrorInfo: { activeTurnNotSteerable: { turnKind: 'review' } }, additionalDetails: null, misalignment: null } });
+function createSteerChannel(onSkills) {
+  const queue = [];
+  let listener = null;
+  let closed = false;
+  return {
+    enqueue(entry) {
+      queue.push(entry);
+      listener?.();
+    },
+    hasPending() { return queue.length > 0; },
+    drain() { return queue.splice(0); },
+    onSteer(fn) { listener = fn; },
+    setSkillNames(names) { onSkills?.(names); },
+    close() { closed = true; listener = null; },
+    isClosed() { return closed; },
+  };
 }
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
@@ -210,20 +220,22 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const item = turn.items[0];
     emit('item/started', { item, startedAtMs: item.startedAtMs });
     emit('item/completed', { item, completedAtMs: item.completedAtMs });
+    const cwd = params.cwd ?? thread.settings.cwd;
     const controller = new AbortController();
-    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy };
+    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, cwd, skillNames: null };
+    active.steer = createSteerChannel(names => { active.skillNames = names; });
     running.set(threadId, active);
     active.done = (async () => {
       let finished;
       try {
         own(threadId);
-        const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd: params.cwd ?? thread.settings.cwd,
+        const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd,
           approvalPolicy, bypass: approvalPolicy === 'never' && sandbox?.type === 'dangerFullAccess', url, token,
           reconcileGoalRun: () => reconcileGoalRun(threadId, writer?.call ?? call) };
         ({ turn: finished } = await runGeminiTurn(ctx, turnBackend, choice, turn, controller.signal, emit,
-          (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args)));
+          (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args), null, active.steer));
       } catch (error) { finished = endTurn(turn, 'failed', error, Date.now()).turn; }
-      finally { running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
+      finally { active.steer.close(); running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
       emit('turn/completed', { turn: finished });
     })();
   }
@@ -314,8 +326,10 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const turn = beginTurn(turnId, [{ type: 'text', text: promptInfo.displayText }], randomUUID(), now);
       const baseTokensUsed = (savedGoal.tokensUsed ?? 0) + (keepOffset?.tokensUsed ?? 0);
       const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
+      const cwd = thread.settings.cwd;
       const controller = new AbortController();
-      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true };
+      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true, cwd, skillNames: null };
+      active.steer = createSteerChannel(names => { active.skillNames = names; });
       running.set(threadId, active);
       started = true;
       activatingGoals.delete(threadId);
@@ -331,7 +345,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         let outcome;
         const ctx = {
           threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup,
-          call: writer?.call ?? call, path: thread.path, cwd: thread.settings.cwd,
+          call: writer?.call ?? call, path: thread.path, cwd,
           approvalPolicy, bypass: approvalPolicy === 'never' && sandbox?.type === 'dangerFullAccess', url, token,
         };
         try {
@@ -346,6 +360,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
               tokenBudget: savedGoal.tokenBudget ?? null,
               abort: reason => controller.abort(reason),
             },
+            active.steer,
           );
         } catch (error) {
           outcome = {
@@ -417,6 +432,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             notify('thread/goal/updated', { threadId, turnId: null, goal: fallbackGoal });
           }
         } finally {
+          active.steer.close();
           running.delete(threadId);
           controller.abort();
           writer?.close();
@@ -612,12 +628,31 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     if (active) {
       if (method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
       if (method === 'turn/steer') {
-        // Check the precondition first, as Codex does, so a steer for an ended turn is not queued.
-        if (!params.expectedTurnId) throw Object.assign(new Error('expectedTurnId must not be empty'), { code: -32600 });
-        if (params.expectedTurnId !== active.id) {
-          throw Object.assign(new Error('expected active turn id `' + params.expectedTurnId + '` but found `' + active.id + '`'), { code: -32600 });
+        try {
+          if (!params.expectedTurnId) throw new Error('expectedTurnId must not be empty');
+          if (params.expectedTurnId !== active.id) {
+            throw new Error('expected active turn id `' + params.expectedTurnId + '` but found `' + active.id + '`');
+          }
+          if (active.controller.signal.aborted || active.steer.isClosed()) {
+            throw new Error('Active Gemini turn ended before steer could be queued');
+          }
+          if (!Array.isArray(params.input)) throw new Error('Gemini needs a prompt');
+          const stored = storeInlineImages(dir, params.input);
+          const acpBlocks = await acpPrompt(stored, active.cwd, active.skillNames ?? new Map());
+          if (backend.images === false && acpBlocks.some(block => block.type === 'image')) {
+            throw new Error('This Antigravity version does not accept images');
+          }
+          if (running.get(params.threadId) !== active || active.controller.signal.aborted || active.steer.isClosed()) {
+            throw new Error('Active Gemini turn ended before steer could be queued');
+          }
+          active.steer.enqueue({ input: stored, clientId: params.clientUserMessageId ?? null, acpBlocks });
+          reply(id, { turnId: active.id });
+          return true;
+        } catch (error) {
+          const err = error instanceof Error ? error : new Error(String(error));
+          err.code = -32600;
+          throw err;
         }
-        throw notSteerable();
       }
       if (['thread/settings/update', 'turn/settings/update', 'thread/shellCommand', 'thread/fork', 'thread/revert', 'thread/inject_items', 'review/start'].includes(method) || method === 'thread/resume' && !shared ||
           method?.startsWith('thread/queue/') || method === 'turn/start' && !isGemini(selected(params) ?? thread.choice?.model)) {

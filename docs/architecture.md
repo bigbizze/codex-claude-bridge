@@ -621,14 +621,25 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   active Gemini `/goal` turn, interrupting pauses the Codex goal (`origin: 'automatic'`)
   and leaves `goalDirty: true` on the segment so the next turn rebuilds without
   `agy`'s persistent `GoalState`.
-- During a Gemini turn, `agy` cannot take input. For `turn/steer`, the shim
-  first checks `expectedTurnId` as Codex does (error -32600 when it is empty or
-  does not match the active turn). Then it replies with error -32600 and the
-  `activeTurnNotSteerable` error data. That is the only error for which the TUI
-  queues the message and sends it as a new turn when the active turn ends. Codex
-  allows only the turn kinds `review` and `compact` in that data, so the shim
-  reports `review`. This depends on the TUI's queue behavior in Codex 0.174.0.
-  The `thread/queue/*` methods are still rejected during a Gemini turn.
+- During a Gemini turn (normal or `/goal`), `turn/steer` is supported in-process
+  on the active `agy acp` session. The router checks `expectedTurnId`, validates
+  and prepares the input upfront using cached `active.cwd` and `active.skillNames`
+  (normalizing any rejection to JSON-RPC `-32600` so the TUI restores the message
+  into the composer, and re-checking that the turn is still live after async
+  validation), enqueues the steer, and replies `{ turnId }` without emitting
+  `userMessage` items yet. `runGeminiTurn` holds steers during the startup window
+  (before the first prompt `session/update`), while any tool calls are in flight,
+  and while a permission modal is open (`Allow once` waits for the approved tool
+  to complete; `Deny once` flushes the permission reply before sending
+  `session/cancel`). At the next safe boundary (or if `session/prompt` returns
+  `end_turn` while steers are queued), the loop drains and coalesces all queued
+  steers, closes any open `agentMessage`, emits `userMessage` items with echoed
+  `clientId`, accumulates `usage`, resets per-step goal monitor fields while
+  preserving `sawOutput: true` and `liveTokens`, and sends a plain follow-up
+  `session/prompt` (no `/goal` prefix even in `/goal` mode) on the same `agy acp`
+  process and `sessionId`. Outer cancellation (Esc, `/goal pause`, unsubscribe,
+  or goal guardrails) always preempts queued steers. `thread/queue/*` remains
+  rejected during an active Gemini turn.
 
 ### 3.7 Permissions and approvals
 
@@ -917,7 +928,7 @@ is built (Q7).
 | `turn/start` | Route (3.2). Always return a turn. |
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |
-| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, refuse `turn/steer` with `activeTurnNotSteerable` so the TUI queues it (3.6), and reject `thread/queue/*`. |
+| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, validate and enqueue `turn/steer` (replying `{ turnId }`, cancelling at the next safe tool/permission boundary, and re-prompting in-process on the same `agy acp` session; see 3.6), and reject `thread/queue/*`. |
 | `thread/compact/start` | Wait for any active Gemini turn to finish syncing, then forward. |
 | `review/start` | Forward. Reject while the selection is `gemini/*`. |
 | `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. |

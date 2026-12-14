@@ -105,7 +105,7 @@ activity and permission requests. With `--yolo` (approval policy `never` and ful
 filesystem access), Antigravity runs with `--dangerously-skip-permissions` and
 asks no permission questions. With `never` and a restricted sandbox, the bridge
 denies Gemini tool requests that require approval and shows a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
-directory. The launcher removes that directory on exit. Press Esc to interrupt. Finish the active
+directory. The launcher removes that directory on exit. You can steer an active Gemini turn (including `/goal` runs) by sending a message mid-turn; the bridge waits for any running tools or open permission prompts to finish before redirecting Gemini in the same turn. Press Esc to interrupt immediately. Finish the active
 turn before changing providers. Fork, `/side` and revert keep the Gemini turns
 before the cut point. A fork continues the Gemini conversation in its own copy.
 While Gemini is selected, `/compact` waits for an active Gemini turn to
