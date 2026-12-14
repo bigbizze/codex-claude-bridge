@@ -225,6 +225,16 @@ export function trackGoalUpdate(monitor, update) {
   return { monitor, cancelReason: null, checkpoint: false };
 }
 
+export function endedOnQuestion(turn) {
+  const items = turn?.items ?? [];
+  const last = items.at(-1);
+  const prev = items.at(-2);
+  if (last?.type !== 'agentMessage' || prev?.type !== 'dynamicToolCall' || prev.tool !== 'ask_question' || prev.status !== 'failed') {
+    return null;
+  }
+  return last.text.trim() || null;
+}
+
 export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseTokensUsed = 0, tokenBudget = null, cancelReason = null, error = null } = {}) {
   const tokensDelta = usage?.totalTokens ?? liveTokens ?? 0;
   const durationSeconds = Math.round((turn?.durationMs ?? 0) / 1000);
@@ -252,6 +262,10 @@ export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseT
       const markers = parseGoalMarkers(last.text);
       if (markers.cancelled) return { status: 'paused', dirtySegment: false, tokensDelta, durationSeconds, warning: null };
       if (markers.complete) return { status: 'complete', dirtySegment: false, tokensDelta, durationSeconds, warning: null };
+      if (endedOnQuestion(turn)) {
+        return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds,
+          warning: 'Gemini goal paused: Gemini asked a question. Answer it, then run /goal resume.' };
+      }
     }
   }
   return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: null };

@@ -329,3 +329,15 @@ test('planInjectBatches keeps answered call/result pairs together, splits unansw
   assert.deepEqual([bigBatches[0].start, bigBatches[0].end, bigBatches[0].final], [0, 1, false]);
   assert.deepEqual([bigBatches[1].start, bigBatches[1].end, bigBatches[1].final], [1, 3, true]);
 });
+
+test('classifyGoalEnd explains a goal that stopped to ask a question', () => {
+  const turn = { id: 't1', status: 'completed', durationMs: 1000, items: [
+    { type: 'dynamicToolCall', tool: 'ask_question', status: 'failed' },
+    { type: 'agentMessage', text: 'Red or blue?' }] };
+  const out = classifyGoalEnd(turn, { stopReason: 'end_turn' });
+  assert.equal(out.status, 'paused');
+  assert.match(out.warning, /asked a question/);
+  assert.equal(classifyGoalEnd(turn, { stopReason: 'max_tokens' }).warning, null);
+  const completedAsk = { ...turn, items: [{ type: 'dynamicToolCall', tool: 'ask_question', status: 'completed' }, turn.items[1]] };
+  assert.equal(classifyGoalEnd(completedAsk, { stopReason: 'end_turn' }).warning, null);
+});

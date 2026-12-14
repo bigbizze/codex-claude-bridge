@@ -8,7 +8,7 @@ import { exportConversation, importConversation } from '../adapters/agy/guard.mj
 import { copyConversation } from '../adapters/agy/store.mjs';
 import { syncKey, toInjectItems } from '../adapters/codex/project.mjs';
 import { appendRecord, itemKey, ledgerRevision, nextRecord, readLedger, validId } from './ledger.mjs';
-import { planInjectBatches } from './gemini-goal.mjs';
+import { endedOnQuestion, planInjectBatches } from './gemini-goal.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function statePath(dir, id) {
@@ -242,6 +242,15 @@ export function recoverSync(ctx) {
   });
 }
 
+// agy cancels ask_question over ACP and streams the question as text that it never stores.
+export function unsavedQuestion(turn, entries) {
+  const text = endedOnQuestion(turn);
+  if (!text) return null;
+  const saved = entries.some(entry => entry.kind === 'message' && entry.role === 'assistant' &&
+    entry.content.some(part => part.kind === 'text' && part.text.trim() === text));
+  return saved ? null : text;
+}
+
 // Called after the terminal ACP result, including cancellation. fromStep is
 // inclusive. The export includes all committed rows through the end of the turn.
 export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turnId, model, refusedSteps = [], refused, stopReason, turn, warnings, afterCodexTurnId, cwd, startedEmpty, goalDirty, refusalAnchor, chunkLimits }, read = exportConversation) {
@@ -269,6 +278,9 @@ export function syncGeminiTurn(ctx, { agyConversationId, importedStepCount, turn
     if (refused && lastReply) excluded.add(lastReply.stepIndex);
     const entries = history.entries.map(entry => entry.role === 'assistant' && excluded.has(entry.stepIndex)
       ? { ...entry, refusal: { provider: 'google' } } : entry);
+    const question = rows.length && !refused ? unsavedQuestion(turn, history.entries) : null;
+    if (question) entries.push({ id: 'bridge:question:' + turnId, origin: [], stepIndex: rows.at(-1).idx,
+      kind: 'message', role: 'assistant', content: [{ kind: 'text', text: question }] });
     const batches = planInjectBatches(fromStep, rows.length, entries,
       batchEntries => toInjectItems({ ...history, entries: batchEntries }), chunkLimits);
     const priorAnchor = (state.terminal?.turnId === turnId ? state.terminal.refusalAnchor : undefined) ?? refusalAnchor ?? [];
