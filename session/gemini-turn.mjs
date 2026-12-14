@@ -93,7 +93,6 @@ function geminiIdleMs() {
 export async function runGeminiTurn(ctx, backend, selection, initial, signal, emit, ask, goal = null, steer) {
   const idleMs = geminiIdleMs();
   const idleCheckMs = Math.min(5000, Math.max(10, Math.floor(idleMs / 2)));
-  const idleController = new AbortController();
   let turn = initial, segment, lastTurn, error, stopReason, usage = null, cancelReason = null, syncFailed = false, prompted = false;
   let idleCheckIns = 0;
   let monitor = goal ? createGoalMonitor(goal.baseTokensUsed ?? 0, goal.tokenBudget ?? null) : null;
@@ -178,17 +177,16 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       let currentPrompt = prompt;
       try {
         for (;;) {
-          const steerController = new AbortController();
-          let promptActive = true;
+          const promptController = new AbortController();
           let sawUpdate = false;
           let lastContentAt = Date.now();
           let openPermissions = 0;
           const inFlightTools = new Map();
-          const canInterrupt = () => promptActive && !signal.aborted && !steerController.signal.aborted &&
-            !idleController.signal.aborted && inFlightTools.size === 0 && openPermissions === 0;
+          const canInterrupt = () => steer.notify === triggerSteerCancel && !signal.aborted &&
+            !promptController.signal.aborted && inFlightTools.size === 0 && openPermissions === 0;
           const triggerSteerCancel = () => {
-            if (!canInterrupt() || !sawUpdate || !steer.queue.length) return;
-            steerController.abort(new Error('Gemini turn steered'));
+            if (!canInterrupt() || (!sawUpdate && idleCheckIns === 0) || !steer.queue.length) return;
+            promptController.abort(new Error('Gemini turn steered'));
           };
           const checkIdle = () => {
             if (!canInterrupt() || (!sawUpdate && idleCheckIns === 0) || steer.queue.length > 0) return;
@@ -213,15 +211,15 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
             warnings.push(warning);
             emit('warning', { message: warning });
             steer.closed = true;
-            if (goal && !cancelReason) cancelReason = 'idleTimeout';
-            idleController.abort(new Error('Gemini turn idle timeout'));
+            if (!cancelReason) cancelReason = 'idleTimeout';
+            promptController.abort(new Error('Gemini turn idle timeout'));
           };
           steer.notify = triggerSteerCancel;
           const idleTimer = setInterval(checkIdle, idleCheckMs);
           let reply;
           try {
             reply = await call('session/prompt', { sessionId, prompt: currentPrompt }, {
-              signal: AbortSignal.any([signal, steerController.signal, idleController.signal]),
+              signal: AbortSignal.any([signal, promptController.signal]),
               update: update => {
                 if (update?.sessionUpdate && update.sessionUpdate !== 'available_commands_update') {
                   sawUpdate = true;
@@ -262,7 +260,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
               },
               permission: async request => {
                 const cancelled = { outcome: { outcome: 'cancelled' } };
-                if (signal.aborted || steerController.signal.aborted || idleController.signal.aborted) return cancelled;
+                if (signal.aborted || promptController.signal.aborted) return cancelled;
                 sawUpdate = true;
                 lastContentAt = Date.now();
                 openPermissions++;
@@ -301,7 +299,6 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
             });
           } finally {
             clearInterval(idleTimer);
-            promptActive = false;
             steer.notify = null;
           }
           stopReason = reply.result.stopReason;
@@ -315,8 +312,8 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
             cancelReason = 'budgetLimited';
             goal.abort(new Error('Gemini goal reached its token budget.'));
           }
-          const shouldSteer = !signal.aborted && !idleController.signal.aborted && Boolean(steer.queue.length) &&
-            (steerController.signal.aborted || stopReason === 'end_turn');
+          const shouldSteer = !signal.aborted && Boolean(steer.queue.length) &&
+            (promptController.signal.aborted || stopReason === 'end_turn');
           if (!shouldSteer) break;
           const pending = steer.queue.splice(0);
           stopReason = undefined;
@@ -337,7 +334,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
   } catch (cause) { error = cause; }
   finally { steer.closed = true; }
   if (signal.aborted && cancelReason === 'idleTimeout') cancelReason = null;
-  const terminalStatus = signal.aborted || (stopReason === 'cancelled' && !idleController.signal.aborted)
+  const terminalStatus = signal.aborted || (stopReason === 'cancelled' && cancelReason !== 'idleTimeout')
     ? 'interrupted'
     : error ? 'failed' : 'completed';
   apply(endTurn(turn, terminalStatus, error, Date.now()));

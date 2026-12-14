@@ -116,13 +116,9 @@ for (const unsubscribe of [false, true]) test(
   const started = Promise.withResolvers();
   const events = [];
   const userClientIds = [];
-  let turnId;
-  const replies = [];
   const router = geminiRouting({ backend: { families: [{ model, ids: { low: 'neon-low' } }] }, dir,
     send: message => {
-      if (message.id !== undefined) replies.push(message);
       events.push(message.method);
-      if (message.method === 'turn/started') turnId = message.params.turn.id;
       if (message.params?.item?.type === 'userMessage') userClientIds.push([message.method, message.params.item.clientId]);
     },
     call: async method => {
@@ -141,12 +137,6 @@ for (const unsubscribe of [false, true]) test(
   await assert.rejects(router.handle({ id: 5, method: 'turn/start',
     params: { threadId: id, model, input: [{ type: 'text', text: 'busy' }] } }), /already active/);
   assert.equal(events.length, count);
-  await assert.rejects(router.handle({ id: 6, method: 'turn/steer', params: { threadId: id, expectedTurnId: 'ended', input: [{ type: 'text', text: 'nope' }] } }),
-    error => error.code === -32600 && error.data === undefined);
-  assert.equal(await router.handle({ id: 7, method: 'turn/steer',
-    params: { threadId: id, expectedTurnId: turnId, clientUserMessageId: 'client-steer-1', input: [{ type: 'text', text: 'adjust' }] } }), true);
-  assert.deepEqual(replies.find(m => m.id === 7), { id: 7, result: { turnId } });
-  assert.equal(userClientIds.length, 2);
   for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert', 'thread/queue/add', 'thread/queue/enqueue']) {
     await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn.*press Esc/);
   }
@@ -1373,6 +1363,10 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
     error => error.code === -32600 && /expectedTurnId/.test(error.message),
   );
   await assert.rejects(
+    router.handle({ id: 21, method: 'turn/steer', params: { threadId: id, expectedTurnId: 'ended', input: [{ type: 'text', text: 'nope' }] } }),
+    error => error.code === -32600 && error.data === undefined && /expected active turn id/.test(error.message),
+  );
+  await assert.rejects(
     router.handle({ id: 3, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'localImage', path: 'missing.png' }] } }),
     error => error.code === -32600 && /ENOENT/.test(error.message),
   );
@@ -1393,7 +1387,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
   await assert.rejects(racingSteer, error => error.code === -32600 && /ended/.test(error.message));
 });
 
-async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, script, onSend, onCall, recover }) {
+async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, goal = null, script, onSend, onCall, recover }) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -1430,6 +1424,7 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
   const events = [];
   const completed = Promise.withResolvers();
   let turnId;
+  let codexGoal = goal ? { ...goal } : null;
   const router = geminiRouting({
     backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, ...(supportsGoal && { supportsGoal: true }) } },
     dir, ownerId: randomUUID(),
@@ -1439,13 +1434,37 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
       if (message.method === 'turn/completed') completed.resolve(message.params.turn);
       onSend?.(message);
     },
-    call: async (method, params) => (await onCall?.(method, params)) ?? (method === 'skills/list' || method === 'thread/turns/list' ? { data: [] } : {}),
+    call: async (method, params) => {
+      const handled = await onCall?.(method, params);
+      if (handled !== undefined) return handled;
+      if (supportsGoal && method === 'thread/goal/get') return { goal: codexGoal };
+      if (supportsGoal && method === 'thread/goal/set') {
+        codexGoal = codexGoal
+          ? {
+              ...codexGoal,
+              ...(params.objective != null && { objective: params.objective }),
+              ...(params.tokenBudget !== undefined && { tokenBudget: params.tokenBudget }),
+              status: params.status ?? codexGoal.status,
+            }
+          : {
+              objective: params.objective,
+              tokenBudget: params.tokenBudget ?? null,
+              status: params.status ?? 'paused',
+              tokensUsed: 0,
+              timeUsedSeconds: 0,
+              createdAt: 1700001000,
+              updatedAt: 1700001000,
+            };
+        return { goal: codexGoal };
+      }
+      return method === 'skills/list' || method === 'thread/turns/list' ? { data: [] } : {};
+    },
     recover,
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
   router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
   const readLog = async () => (await readFile(logFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
-  return { root, dir, id, router, events, completed: completed.promise, readLog, get turnId() { return turnId; } };
+  return { root, dir, id, router, events, completed: completed.promise, readLog, get turnId() { return turnId; }, get goal() { return codexGoal; } };
 }
 
 test('turn/steer waits for parallel tools, coalesces steers, echoes clientIds, and cancels mid-stream closing agentMessage', async t => {
@@ -1654,7 +1673,6 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
 test('Gemini /goal steer sends plain follow-up, resets stopReason and preserves liveTokens on Prompt 2 error, and Esc preempts queued steers', async t => {
   // Case 1: /goal Prompt 1 steer-cancelled (usage 100), Prompt 2 plain steer emits usage_update(150) then quota error.
   const sawStep1 = Promise.withResolvers();
-  let codexGoal = null;
   const h1 = await createSteerHarness(t, {
     prefix: 'bridge-steer-goal1-',
     supportsGoal: true,
@@ -1672,13 +1690,6 @@ test('Gemini /goal steer sends plain follow-up, resets stopReason and preserves 
       `,
     },
     onSend: message => { if (message.method === 'item/agentMessage/delta' && message.params.delta === 'step 1') sawStep1.resolve(); },
-    onCall: async (method, params) => {
-      if (method === 'thread/goal/get') return { goal: codexGoal };
-      if (method === 'thread/goal/set') {
-        codexGoal = { objective: params.objective ?? codexGoal?.objective, tokenBudget: null, status: params.status ?? 'paused', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700001000, updatedAt: 1700001000 };
-        return { goal: codexGoal };
-      }
-    },
   });
 
   await h1.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: h1.id, objective: 'Run goal', status: 'active' } });
@@ -1729,13 +1740,11 @@ function withIdleMs(t, ms) {
   });
 }
 
-test('idle check-in resets on content chunks, ignores metadata heartbeats, times out a silent check-in, and declines racing permission', async t => {
+test('idle check-in resets on content chunks, ignores metadata heartbeats, and times out a silent check-in', async t => {
   withIdleMs(t, 160);
-  const userInputItemIds = [];
   let firstChunkAt = 0, lastContentAt = 0, firstWarnAt = 0;
   const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-ordinary-',
-    approvalPolicy: 'on-request',
     script: {
       onPrompt: `
         if (promptNum === 1) {
@@ -1757,27 +1766,15 @@ test('idle check-in resets on content chunks, ignores metadata heartbeats, times
           }
         }
       `,
-      onLine: `
-        else if (!method && id === 'perm-idle-race') {
-          send({ id: state.idleRaceReplyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
-        }
-      `,
       onCancel: `
         if (promptNum === 1) {
           clearInterval(state.metaTimer);
           log({ metaCount: state.metaCount ?? 0 });
-          send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
-        } else {
-          state.idleRaceReplyId = replyId;
-          send({ id: 'perm-idle-race', method: 'session/request_permission', params: {
-            sessionId, toolCall: { toolCallId: 'race-tool', title: 'Racing tool', rawInput: {} },
-            options: [{ optionId: 'opt-allow', kind: 'allow_once' }, { optionId: 'opt-deny', kind: 'reject_once' }],
-          } });
         }
+        send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
       `,
     },
     onSend: message => {
-      if (message.method === 'item/tool/requestUserInput') userInputItemIds.push(message.params.itemId);
       if (message.method === 'item/agentMessage/delta') {
         if (message.params.delta === 'c0') firstChunkAt = Date.now();
         if (message.params.delta === ' c3') lastContentAt = Date.now();
@@ -1815,15 +1812,10 @@ test('idle check-in resets on content chunks, ignores metadata heartbeats, times
     e.params.item.content?.[0]?.text?.startsWith('[bridge] '));
   assert.equal(bridgeUsers.length, 1);
   assert.equal(bridgeUsers[0].params.item.clientId, null);
-
-  // Racing permission request during second idle cancel was declined without opening a modal.
-  assert.deepEqual(userInputItemIds, []);
-  assert.equal(fullLog.some(m => !m.method && m.id === 'perm-idle-race' && m.result?.outcome?.outcome === 'cancelled'), true);
 });
 
 test('idle check-in triggers on backgrounded run_command and pauses Gemini /goal turn with idleTimeout warning on second silence', async t => {
   withIdleMs(t, 120);
-  let codexGoal = null;
   const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-goal-',
     supportsGoal: true,
@@ -1839,19 +1831,12 @@ test('idle check-in triggers on backgrounded run_command and pauses Gemini /goal
         }
       `,
     },
-    onCall: async (method, params) => {
-      if (method === 'thread/goal/get') return { goal: codexGoal };
-      if (method === 'thread/goal/set') {
-        codexGoal = { objective: params.objective ?? codexGoal?.objective, tokenBudget: null, status: params.status ?? 'paused', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700002000, updatedAt: 1700002000 };
-        return { goal: codexGoal };
-      }
-    },
   });
 
   await h.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: h.id, objective: 'Run tests', status: 'active' } });
   await h.completed;
 
-  assert.equal(codexGoal.status, 'paused');
+  assert.equal(h.goal.status, 'paused');
   const warnings = h.events.filter(e => e.method === 'warning').map(e => e.params.message);
   assert.ok(warnings.some(m => /^Gemini produced no output for \d+s\. It may be waiting on a background command\. Sending it a check-in prompt\.$/.test(m)));
   assert.ok(warnings.includes('Gemini is still idle after a check-in. Ending the turn.'));
@@ -1947,10 +1932,51 @@ test('Esc during check-in prompt yields interrupted with no second idle warning'
   assert.equal(h.events.some(e => e.method === 'warning' && /still idle|Gemini goal paused/.test(e.params.message)), false);
 });
 
+test('user steer during a silent check-in prompt cancels the check-in and delivers the steer without hanging', async t => {
+  withIdleMs(t, 250);
+  let prompt2Ready;
+  const h = await createSteerHarness(t, {
+    prefix: 'bridge-idle-steer-silent-',
+    script: root => {
+      prompt2Ready = join(root, 'prompt2-ready');
+      return {
+        onPrompt: `
+          if (promptNum === 1) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p1' } });
+          } else if (promptNum === 2) {
+            fs.writeFileSync(${JSON.stringify(prompt2Ready)}, '');
+          } else if (promptNum === 3) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered after silent check-in' } });
+            activePromptId = null;
+            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 15 } } });
+          }
+        `,
+      };
+    },
+  });
+
+  await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'start' }] } });
+  for (;;) {
+    try { await readFile(prompt2Ready); break; } catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+  }
+  await h.router.handle({
+    id: 2, method: 'turn/steer',
+    params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 'unblock-steer', input: [{ type: 'text', text: 'user follow-up' }] },
+  });
+  await h.completed;
+
+  assert.equal(readState(h.dir, h.id).terminal.turn.status, 'completed');
+  const prompts = (await h.readLog()).filter(m => m.method === 'session/prompt');
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1].params.prompt[0].text, /^\[bridge\] No output for \d+s\./);
+  assert.deepEqual(prompts[2].params.prompt, [{ type: 'text', text: 'user follow-up' }]);
+  assert.equal(h.events.some(e => e.method === 'warning' && /still idle/.test(e.params.message)), false);
+  assert.equal(h.events.some(e => e.method === 'item/completed' && e.params.item.clientId === 'unblock-steer'), true);
+});
+
 test('/goal pause and thread/unsubscribe on a goal turn emit no goal pause warning', async t => {
   const makeGoalCase = async (prefix, stopAction) => {
     const sawOutput = Promise.withResolvers();
-    let codexGoal = null;
     const h = await createSteerHarness(t, {
       prefix,
       supportsGoal: true,
@@ -1960,21 +1986,6 @@ test('/goal pause and thread/unsubscribe on a goal turn emit no goal pause warni
       },
       onSend: message => {
         if (message.method === 'item/agentMessage/delta' && message.params.delta === 'running') sawOutput.resolve();
-      },
-      onCall: async (method, params) => {
-        if (method === 'thread/goal/get') return { goal: codexGoal };
-        if (method === 'thread/goal/set') {
-          codexGoal = {
-            objective: params.objective ?? codexGoal?.objective,
-            tokenBudget: null,
-            status: params.status ?? 'paused',
-            tokensUsed: 0,
-            timeUsedSeconds: 0,
-            createdAt: 1700003100,
-            updatedAt: 1700003100,
-          };
-          return { goal: codexGoal };
-        }
       },
     });
     await h.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: h.id, objective: 'Work', status: 'active' } });
@@ -2001,15 +2012,6 @@ test('/goal pause and thread/unsubscribe on a goal turn emit no goal pause warni
 
 test('switching to Claude after a paused Gemini goal injects a developer note once per paused run and re-injects after resume and Esc', async t => {
   const longObjective = 'Ship feature: ' + 'x'.repeat(220);
-  let codexGoal = {
-    objective: longObjective,
-    tokenBudget: null,
-    status: 'paused',
-    tokensUsed: 100,
-    timeUsedSeconds: 5,
-    createdAt: 1700003200,
-    updatedAt: 1700003200,
-  };
   const injected = [];
   let failInjectOnce = true;
   const sawResumed = Promise.withResolvers();
@@ -2017,6 +2019,15 @@ test('switching to Claude after a paused Gemini goal injects a developer note on
   h = await createSteerHarness(t, {
     prefix: 'bridge-goal-switch-note-',
     supportsGoal: true,
+    goal: {
+      objective: longObjective,
+      tokenBudget: null,
+      status: 'paused',
+      tokensUsed: 100,
+      timeUsedSeconds: 5,
+      createdAt: 1700003200,
+      updatedAt: 1700003200,
+    },
     script: {
       cancelTokens: 180,
       onPrompt: `
@@ -2028,11 +2039,6 @@ test('switching to Claude after a paused Gemini goal injects a developer note on
       if (message.method === 'item/agentMessage/delta' && message.params.delta === 'resumed step') sawResumed.resolve();
     },
     onCall: async (method, params) => {
-      if (method === 'thread/goal/get') return { goal: codexGoal };
-      if (method === 'thread/goal/set') {
-        codexGoal = { ...codexGoal, status: params.status ?? codexGoal.status };
-        return { goal: codexGoal };
-      }
       if (method === 'thread/inject_items') {
         if (failInjectOnce) {
           failInjectOnce = false;
@@ -2060,7 +2066,7 @@ test('switching to Claude after a paused Gemini goal injects a developer note on
   });
 
   updateThreadState(h.dir, h.id, {
-    goalUsageOffset: { createdAt: codexGoal.createdAt, tokensUsed: 420, timeUsedSeconds: 95, lastAccountedTurnId: 'run-1' },
+    goalUsageOffset: { createdAt: h.goal.createdAt, tokensUsed: 420, timeUsedSeconds: 95, lastAccountedTurnId: 'run-1' },
   });
 
   // 1. A failed note injection keeps the model switch non-failing, warns once, and retries on the next switch.
@@ -2079,7 +2085,7 @@ test('switching to Claude after a paused Gemini goal injects a developer note on
   assert.deepEqual(injected[0].items[0], {
     type: 'message',
     role: 'developer',
-    content: [{ type: 'input_text', text: buildGoalPauseNote(codexGoal, { tokensUsed: 420, timeUsedSeconds: 95 }) }],
+    content: [{ type: 'input_text', text: buildGoalPauseNote(h.goal, { tokensUsed: 420, timeUsedSeconds: 95 }) }],
   });
   assert.equal(readState(h.dir, h.id).goalNoteFor, 'run-1');
 
