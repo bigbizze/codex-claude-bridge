@@ -311,15 +311,17 @@ test('planInjectBatches keeps answered call/result pairs together, splits unansw
     assistant(4, 'done'),
   ];
   const project = batch => toInjectItems({ version: 1, scope: 'request', source: { format: 'agy-steps', value: [] }, entries: batch });
-  const batches = planInjectBatches(0, 5, entries, project, { maxItems: 2, maxBytes: 1024 * 1024 });
+  const batches = planInjectBatches(0, 5, entries, project, { maxItems: 1, maxBytes: 1024 * 1024 });
   assert.equal(batches.length, 4);
   // Batch 0: step 0 (user, 1 item)
   assert.deepEqual([batches[0].start, batches[0].end, batches[0].final], [0, 1, false]);
-  // Batch 1: steps 1-2 kept together (call c1 + result c1, 2 items)
+  // Batch 1: steps 1-2 kept together (call c1 + result c1 projected as 1 assistant text message)
   assert.deepEqual([batches[1].start, batches[1].end, batches[1].final], [1, 3, false]);
-  assert.deepEqual(batches[1].items.map(i => i.type), ['function_call', 'function_call_output']);
-  // Batch 2: step 3 (unanswered call c2 projects to function_call + unknownOutcome output, 2 items)
+  assert.deepEqual(batches[1].items.map(i => [i.type, i.role]), [['message', 'assistant']]);
+  assert.match(batches[1].items[0].content[0].text, /Result \(ok\): content-1/);
+  // Batch 2: step 3 (unanswered call c2 projected as 1 assistant text message with unknownOutcome)
   assert.deepEqual([batches[2].start, batches[2].end, batches[2].final], [3, 4, false]);
+  assert.match(batches[2].items[0].content[0].text, /Result \(failed\): The tool outcome is unknown\./);
   // Batch 3: step 4 (assistant, 1 item) -- split after unanswered call succeeded
   assert.deepEqual([batches[3].start, batches[3].end, batches[3].final], [4, 5, true]);
 

@@ -27,10 +27,9 @@ test('project interrupted calls and keep Gemini reasoning, artifacts and refused
   const reply = { kind: 'message', role: 'assistant', refusal: { provider: 'google' } };
   const items = toInjectItems(history([...fixture.entries, { kind: 'reasoning' }, { kind: 'artifact' },
     { ...reply, content: text('whole refusal') }, { ...reply, content: [refusal, ...text('other text')] }]));
-  assert.deepEqual(items.map(i => i.type), ['message','function_call','function_call_output','message']);
-  assert.equal(items[1].call_id, items[2].call_id);
-  assert.match(JSON.stringify(items[2].output), /outcome is unknown/);
-  assert.deepEqual(items[3].content, [{ type: 'output_text', text: 'other text' }]);
+  assert.deepEqual(items.map(i => [i.type, i.role]), [['message', 'user'], ['message', 'assistant'], ['message', 'assistant']]);
+  assert.equal(items[1].content[0].text, '[Gemini tool call: read_file]\nArguments: {}\nResult (failed): The tool outcome is unknown.');
+  assert.deepEqual(items[2].content, [{ type: 'output_text', text: 'other text' }]);
 });
 
 test('a Gemini user image reaches Codex history and its sync key covers the image data', () => {
@@ -124,7 +123,9 @@ test('the shim resumes a new thread after a disconnect before its very first inj
     const rows = readFileSync(thread.path, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.equal(rows.filter(row => row.payload.content?.[0]?.text === 'already in Codex').length, 0);
     assert.equal(rows.filter(row => row.payload.content?.[0]?.text === 'Read it').length, 1);
-    assert.equal(rows.filter(row => row.payload.call_id === 'read').length, 2);
+    assert.equal(rows.filter(row => row.payload.call_id === 'read').length, 0);
+    assert.equal(rows.filter(row => row.payload.role === 'assistant' &&
+      row.payload.content?.[0]?.text?.startsWith('[Gemini tool call: exec_command]\n')).length, 1);
     assert.equal(existsSync(marker), false);
   });
 
@@ -162,12 +163,12 @@ test('chunked sync gates terminal cleanup on final batch, preserves refusal anch
 
   const savedTerminal = {
     agyConversationId, turnId, importedStepCount: 0, model: 'gemini-test',
-    turn: turnObj, refused: true, goalDirty: true, chunkLimits: { maxItems: 2, maxBytes: 1024 * 1024 },
+    turn: turnObj, refused: true, goalDirty: true, chunkLimits: { maxItems: 1, maxBytes: 1024 * 1024 },
   };
   updateThreadState(dir, threadId, { terminal: savedTerminal });
 
   // Case A: fail on non-final batch 0 (final: false), then recover via recoverSync + syncGeminiTurn(terminal)
-  // (matching recoverTerminal), ensuring refusal.anchor has exact length 3 with zero duplicated keys.
+  // (matching recoverTerminal), ensuring refusal.anchor has exact length 2 with zero duplicated keys.
   let batch0Failed = false;
   const ctxBatch0 = {
     dir, path, threadId, ownerId: randomUUID(),
@@ -195,15 +196,15 @@ test('chunked sync gates terminal cleanup on final batch, preserves refusal anch
   assert.equal(afterBatch0.segments[0].syncedStepCount, 1);
   assert.equal(afterBatch0.segments[0].display, undefined);
 
-  // syncGeminiTurn on remaining terminal commits final batch 1 (steps 1-3) with exact 3-key anchor (no duplicates).
+  // syncGeminiTurn on remaining terminal commits final batch 1 (steps 1-3) with exact 2-key anchor (no duplicates).
   await syncGeminiTurn(next, afterBatch0.terminal, (_id, { fromStep }) => sliceHistory(fromStep));
   const done = readState(dir, threadId);
   assert.equal(done.terminal, undefined);
   assert.equal(done.segments[0].goalDirty, true);
   assert.equal(done.segments[0].syncedStepCount, 4);
   assert.equal(done.segments[0].display.length, 1);
-  assert.equal(done.segments[0].display[0].refusal.anchor.length, 3);
-  assert.equal(new Set(done.segments[0].display[0].refusal.anchor).size, 3);
+  assert.equal(done.segments[0].display[0].refusal.anchor.length, 2);
+  assert.equal(new Set(done.segments[0].display[0].refusal.anchor).size, 2);
 
   // Empty-batch sync still sets goalDirty and clears terminal.
   const emptyTurnId = randomUUID();
@@ -329,7 +330,9 @@ test('a question Gemini prints after agy cancels ask_question reaches Codex hist
   const last = rows.at(-1).payload;
   assert.equal(last.role, 'assistant');
   assert.deepEqual(last.content, [{ type: 'output_text', text: question }]);
-  assert.equal(rows.filter(row => row.payload.role === 'assistant').length, 1);
+  const questionRows = list => list.filter(row => row.payload.role === 'assistant' && row.payload.content?.[0]?.text === question);
+  assert.equal(questionRows(rows).length, 1);
+  assert.equal(rows.filter(row => row.payload.role === 'assistant').length, 2);
 
   // If agy already stored the question as an assistant step, sync must not append a duplicate.
   const runCase = async (label, exportedCase, overrides = {}) => {
@@ -350,7 +353,9 @@ test('a question Gemini prints after agy cancels ask_question reaches Codex hist
     entries: [...exported.entries, { kind: 'message', role: 'assistant', stepIndex: 3, content: text(question) }],
   };
   const savedRows = await runCase('saved', alreadySaved);
-  assert.equal(savedRows.filter(row => row.payload.role === 'assistant').length, 1);
+  assert.equal(questionRows(savedRows).length, 1);
+  assert.equal(savedRows.filter(row => row.payload.role === 'assistant').length, 2);
   const refusedRows = await runCase('refused', exported, { refused: true, stopReason: 'refusal' });
-  assert.equal(refusedRows.filter(row => row.payload.role === 'assistant').length, 0);
+  assert.equal(questionRows(refusedRows).length, 0);
+  assert.equal(refusedRows.filter(row => row.payload.role === 'assistant').length, 1);
 });
