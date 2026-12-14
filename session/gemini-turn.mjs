@@ -130,7 +130,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd], forceReload: true })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
     // ctx.dir is the threads folder in the bridge state folder.
     const skills = geminiSkills(catalog, ctx.cwd, { stateDir: dirname(ctx.dir) });
-    steer.skillNames = skills.names;
+    steer.resolveSkillNames?.(skills.names);
     for (const message of skills.warnings) {
       warnings.push(message);
       emit('warning', { message });
@@ -338,7 +338,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       }
     }, false, signal, [...(ctx.bypass ? ['--dangerously-skip-permissions'] : []), '--add-dir', skills.dir]);
   } catch (cause) { error = cause; }
-  finally { steer.closed = true; }
+  finally { steer.closed = true; steer.rejectSkillNames?.(); }
   if (signal.aborted && cancelReason === 'idleTimeout') cancelReason = null;
   const terminalStatus = signal.aborted || (stopReason === 'cancelled' && cancelReason !== 'idleTimeout')
     ? 'interrupted'

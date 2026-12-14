@@ -2,10 +2,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once, on } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import schema from './adapters/agy/schema.json' with { type: 'json' };
+import fields from './adapters/agy/fields.json' with { type: 'json' };
+import { writeConversation } from './adapters/agy/store.mjs';
 import { connectCodex, routeCodex } from './adapters/codex/index.mjs';
 import { syncKey } from './adapters/codex/project.mjs';
 import { pickerPage } from './adapters/codex/timeline.mjs';
@@ -1374,7 +1379,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
     router.handle({ id: 4, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'localImage', path: 'ok.png' }] } }),
     error => error.code === -32600 && /does not accept images/.test(error.message),
   );
-  // Cached active.skillNames maps $my:skill without re-querying skills/list.
+  // Cached active.steer.skillNames maps $my:skill without re-querying skills/list.
   assert.equal(await router.handle({ id: 5, method: 'turn/steer',
     params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'skill', name: 'my:skill', path: skillPath }] } }), true);
   assert.equal(skillsCalls, 1);
@@ -1387,7 +1392,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
   await assert.rejects(racingSteer, error => error.code === -32600 && /ended/.test(error.message));
 });
 
-async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, goal = null, script, onSend, onCall, recover }) {
+async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, capabilities = { loadSession: true }, facts = {}, goal = null, script, onSend, onCall, recover }) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -1399,6 +1404,7 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
   const { onPrompt = '', onLine = '', cancelTokens = 10, onCancel } = typeof script === 'function' ? script(root) : script;
   const cancelBody = onCancel ?? `send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: ${cancelTokens} } } });`;
   const agyScript = `#!/usr/bin/env node
+    if (process.argv.includes('--version')) { console.log('1.5.30'); process.exit(0); }
     const fs = require('node:fs');
     const log = entry => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
     const waitFile = file => new Promise(resolve => { const timer = setInterval(() => { if (fs.existsSync(file)) { clearInterval(timer); resolve(); } }, 5); });
@@ -1410,8 +1416,9 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
       const msg = JSON.parse(line);
       log(msg);
       const { id, method, params } = msg;
-      if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: ${JSON.stringify(capabilities)} } });
       else if (method === 'session/new') send({ id, result: { sessionId } });
+      else if (method === 'session/load') send({ id, result: {} });
       else if (method === 'session/set_model') send({ id, result: {} });
       else if (method === 'session/prompt') { promptNum++; activePromptId = id; const myId = id; ${onPrompt} }
       ${onLine}
@@ -1425,8 +1432,9 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
   const completed = Promise.withResolvers();
   let turnId;
   let codexGoal = goal ? { ...goal } : null;
+  const resolvedFacts = typeof facts === 'function' ? await facts(root, { binary: fakeAgy, binaryHash }) : facts;
   const router = geminiRouting({
-    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, ...(supportsGoal && { supportsGoal: true }) } },
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, ...(supportsGoal && { supportsGoal: true }), ...resolvedFacts } },
     dir, ownerId: randomUUID(),
     send: message => {
       events.push(message);
@@ -1632,8 +1640,9 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
   // 1. Queue steer during startup window (before session/prompt starts).
   await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'p1' }] } });
   await inSkills.promise;
-  await h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'p2-from-startup' }] } });
+  const startupSteer = h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'p2-from-startup' }] } });
   skillsGate.resolve();
+  await startupSteer;
   await waitExists(prompt1Ready);
   await new Promise(resolve => setTimeout(resolve, 25));
   // Prompt 1 must NOT have been cancelled during startup window (even after available_commands_update).
@@ -2242,4 +2251,164 @@ test('steer cancel racing with a refusal stopReason breaks out and preserves ref
   assert.equal(terminal.refused, true);
   assert.equal(terminal.turn.status, 'completed');
   assert.equal(h.events.some(e => e.params?.item?.clientId === 'should-not-run'), false);
+});
+
+test('early turn/steer awaits skills/list so $skill mentions map, and rejects with -32600 if turn ends first', async t => {
+  const skillsGate = Promise.withResolvers();
+  const inSkills = Promise.withResolvers();
+  let skillPath;
+  const h1 = await createSteerHarness(t, {
+    prefix: 'bridge-steer-early-skill-',
+    script: {
+      onPrompt: `
+        if (promptNum === 1) {
+          activePromptId = null;
+          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
+        } else if (promptNum === 2) {
+          activePromptId = null;
+          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
+        }
+      `,
+    },
+    onCall: async method => {
+      if (method === 'skills/list') {
+        inSkills.resolve();
+        await skillsGate.promise;
+        return { data: [{ cwd: h1.root, skills: [{ name: 'my:skill', path: skillPath, enabled: true, scope: 'user' }] }] };
+      }
+    },
+  });
+  const skillDir = join(h1.root, 'my-skill');
+  await mkdir(skillDir);
+  skillPath = join(skillDir, 'SKILL.md');
+  await writeFile(skillPath, '---\nname: my:skill\ndescription: test\n---\nbody\n');
+
+  await h1.router.handle({ id: 1, method: 'turn/start', params: { threadId: h1.id, input: [{ type: 'text', text: 'initial' }] } });
+  await inSkills.promise;
+  const earlySteer = h1.router.handle({
+    id: 2, method: 'turn/steer',
+    params: { threadId: h1.id, expectedTurnId: h1.turnId, input: [{ type: 'text', text: 'use $my:skill now' }] },
+  });
+  skillsGate.resolve();
+  assert.equal(await earlySteer, true);
+  await h1.completed;
+
+  const prompts = (await h1.readLog()).filter(m => m.method === 'session/prompt');
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'use /my-skill now' }]);
+
+  // Interrupting before skills/list settles rejects the waiting steer with -32600.
+  const hungSkills = Promise.withResolvers();
+  const inSkills2 = Promise.withResolvers();
+  const h2 = await createSteerHarness(t, {
+    prefix: 'bridge-steer-early-abort-',
+    script: { onPrompt: '' },
+    onCall: async method => {
+      if (method === 'skills/list') { inSkills2.resolve(); return hungSkills.promise; }
+    },
+  });
+  await h2.router.handle({ id: 10, method: 'turn/start', params: { threadId: h2.id, input: [{ type: 'text', text: 'start' }] } });
+  await inSkills2.promise;
+  const waitingSteer = h2.router.handle({
+    id: 11, method: 'turn/steer',
+    params: { threadId: h2.id, expectedTurnId: h2.turnId, input: [{ type: 'text', text: 'too early' }] },
+  });
+  await h2.router.handle({ id: 12, method: 'turn/interrupt', params: { threadId: h2.id, turnId: h2.turnId } });
+  await assert.rejects(waitingSteer, error => error.code === -32600 && /ended/.test(error.message));
+  hungSkills.reject(new Error('done'));
+  await h2.completed;
+});
+
+test('runGeminiTurn passes translated config/read mcp_servers to session/new and session/load', async t => {
+  const mcpConfig = {
+    config: {
+      mcp_servers: {
+        local_stdio: { command: 'node', args: ['srv.mjs'], env: { FOO: 'bar' }, cwd: '/ignored', enabled: true },
+        remote_http: { url: 'https://example.com/mcp', http_headers: { 'X-Api': 'secret' }, enabled: true },
+        disabled_srv: { command: 'node', args: ['off.mjs'], enabled: false },
+      },
+    },
+  };
+  const configCalls1 = [];
+  const hNew = await createSteerHarness(t, {
+    prefix: 'bridge-mcp-new-',
+    capabilities: { loadSession: true, mcpCapabilities: { http: true } },
+    script: {
+      onPrompt: `
+        activePromptId = null;
+        send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
+      `,
+    },
+    onCall: async (method, params) => {
+      if (method === 'config/read') { configCalls1.push(params); return mcpConfig; }
+    },
+  });
+
+  await hNew.router.handle({ id: 1, method: 'turn/start', params: { threadId: hNew.id, input: [{ type: 'text', text: 'hi' }] } });
+  await hNew.completed;
+
+  assert.deepEqual(configCalls1, [{ cwd: hNew.root, includeLayers: false }]);
+  const newCall = (await hNew.readLog()).find(m => m.method === 'session/new');
+  assert.deepEqual(newCall?.params?.mcpServers, [
+    { name: 'local_stdio', command: 'node', args: ['srv.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
+    { type: 'http', name: 'remote_http', url: 'https://example.com/mcp', headers: [{ name: 'X-Api', value: 'secret' }] },
+  ]);
+  assert.ok(hNew.events.some(e => e.method === 'warning' && /local_stdio.*cwd="\/ignored"/.test(e.params.message)));
+
+  // Existing resumable segment uses session/load and gates HTTP MCP servers on capability.
+  const convId = randomUUID();
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const adapterHash = ['descriptors', 'store', 'import', 'export', 'guard', 'acp-check', '../../image-data', '../../agent-message']
+    .map(name => hash(readFileSync(new URL('./adapters/agy/' + name + '.mjs', import.meta.url))));
+  const hLoad = await createSteerHarness(t, {
+    prefix: 'bridge-mcp-load-',
+    capabilities: { loadSession: true, mcpCapabilities: { http: false } },
+    facts: async (root, { binaryHash }) => {
+      const home = join(root, 'home');
+      const stateDir = join(root, 'agy-verified');
+      const key = hash(JSON.stringify([binaryHash, schema, fields, 1, adapterHash]));
+      const cache = join(stateDir, key);
+      await mkdir(cache, { recursive: true });
+      const template = join(cache, 'template.db');
+      const db = new DatabaseSync(template);
+      for (const type of ['table', 'index']) {
+        for (const item of schema.objects.filter(entry => entry.type === type && entry.sql)) db.exec(item.sql);
+      }
+      db.exec('PRAGMA user_version=1');
+      db.prepare('INSERT INTO trajectory_meta(trajectory_id,cascade_id) VALUES(?,?)').run(randomUUID(), randomUUID());
+      db.close();
+      await writeFile(join(cache, 'verified.json'), JSON.stringify({
+        key, version: '1.5.30', templateHash: hash(readFileSync(template)), supportsGoal: false,
+      }));
+      writeConversation(home, template, [], convId);
+      return { home, stateDir };
+    },
+    script: {
+      onPrompt: `
+        activePromptId = null;
+        send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
+      `,
+    },
+    onCall: async method => {
+      if (method === 'config/read') return mcpConfig;
+    },
+  });
+  updateThreadState(hLoad.dir, hLoad.id, {
+    segments: [{
+      agyConversationId: convId, afterCodexTurnId: null, ledgerRevision: null,
+      cwd: hLoad.root, importedStepCount: 0, syncedStepCount: 0,
+    }],
+  });
+
+  await hLoad.router.handle({ id: 2, method: 'turn/start', params: { threadId: hLoad.id, input: [{ type: 'text', text: 'resume' }] } });
+  await hLoad.completed;
+
+  const loadLog = await hLoad.readLog();
+  assert.equal(loadLog.some(m => m.method === 'session/new'), false);
+  const loadCall = loadLog.find(m => m.method === 'session/load');
+  assert.equal(loadCall?.params?.sessionId, convId);
+  assert.deepEqual(loadCall?.params?.mcpServers, [
+    { name: 'local_stdio', command: 'node', args: ['srv.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
+  ]);
+  assert.ok(hLoad.events.some(e => e.method === 'warning' && /Skipping HTTP MCP server "remote_http"/.test(e.params.message)));
 });

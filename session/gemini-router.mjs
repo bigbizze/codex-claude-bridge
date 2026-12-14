@@ -27,7 +27,21 @@ export function isMutatingMethod(method) {
 const selected = params => params.collaborationMode?.settings?.model ?? params.model;
 const isGemini = model => model?.startsWith('gemini/');
 const effortOf = params => params.collaborationMode?.settings?.reasoning_effort ?? params.effort;
-const createSteer = () => ({ queue: [], closed: false, notify: null, skillNames: null });
+function createSteer(signal) {
+  const ready = Promise.withResolvers();
+  const reject = () => ready.reject(new Error('Active Gemini turn ended before steer could be queued'));
+  ready.promise.catch(() => {});
+  if (signal?.aborted) reject();
+  else signal?.addEventListener('abort', reject, { once: true });
+  return {
+    queue: [],
+    closed: false,
+    notify: null,
+    skillNames: ready.promise,
+    resolveSkillNames: ready.resolve,
+    rejectSkillNames: reject,
+  };
+}
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
   return { ...base, model: choice.model, effort: choice.effort,
@@ -211,7 +225,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
     const cwd = params.cwd ?? thread.settings.cwd;
     const controller = new AbortController();
-    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, cwd, steer: createSteer() };
+    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, cwd, steer: createSteer(controller.signal) };
     running.set(threadId, active);
     shared?.starting.delete(threadId);
     reply(id, { turn: { ...turn, items: [] } });
@@ -301,7 +315,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
       const cwd = thread.settings.cwd;
       const controller = new AbortController();
-      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true, cwd, steer: createSteer() };
+      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true, cwd, steer: createSteer(controller.signal) };
       running.set(threadId, active);
       started = true;
       activatingGoals.delete(threadId);
@@ -609,8 +623,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             throw new Error('Active Gemini turn ended before steer could be queued');
           }
           if (!Array.isArray(params.input)) throw new Error('Gemini needs a prompt');
+          const skillNames = await active.steer.skillNames;
           const stored = storeInlineImages(dir, params.input);
-          const acpBlocks = await acpPrompt(stored, active.cwd, active.steer.skillNames ?? new Map());
+          const acpBlocks = await acpPrompt(stored, active.cwd, skillNames);
           if (backend.images === false && acpBlocks.some(block => block.type === 'image')) {
             throw new Error('This Antigravity version does not accept images');
           }
