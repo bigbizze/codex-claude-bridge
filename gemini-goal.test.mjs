@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   accountUsageOffset,
+  buildGoalPauseNote,
   buildGoalPrompt,
   classifyGoalEnd,
   createGoalMonitor,
+  formatGoalDuration,
   parseGoalMarkers,
   planInjectBatches,
   projectGoal,
@@ -259,6 +261,22 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
   assert.equal(idleOut.status, 'paused');
   assert.equal(idleOut.dirtySegment, true);
   assert.equal(idleOut.warning, 'Gemini goal paused: no output after a check-in prompt. Use /goal resume to continue.');
+
+  const userInt = classifyGoalEnd(
+    { id: 't1', status: 'interrupted', durationMs: 12000, items: [] },
+    { cancelReason: 'userInterrupt', usage: { totalTokens: 250 }, baseTokensUsed: 400, baseTimeUsedSeconds: 63 },
+  );
+  assert.equal(userInt.status, 'paused');
+  assert.equal(userInt.dirtySegment, true);
+  assert.equal(userInt.warning, 'Gemini goal paused (650 tokens, 1m15s). Use /goal resume to continue.');
+
+  assert.equal(formatGoalDuration(0), '0m00s');
+  assert.equal(formatGoalDuration(65), '1m05s');
+  const longObjective = 'A'.repeat(230);
+  assert.equal(
+    buildGoalPauseNote({ objective: longObjective }, { tokensUsed: 900, timeUsedSeconds: 125 }),
+    `Goal state: a Gemini goal on this thread is paused. Objective: ${'A'.repeat(200)}. Gemini used 900 tokens over 2m05s. The get_goal tool shows 0 usage because Codex does not store Gemini usage. Use /goal resume to continue the goal.`,
+  );
 });
 
 test('projectGoal and accountUsageOffset enforce createdAt scoping, idempotency, and Unix-second updatedAt', () => {

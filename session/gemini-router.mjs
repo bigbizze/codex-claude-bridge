@@ -8,7 +8,7 @@ import { storeInlineImages } from '../image-data.mjs';
 import { validId } from './ledger.mjs';
 import { pendingSegment, prepareSyncThread, readState, threadName, updateThreadState } from './sync.mjs';
 import { runGeminiTurn } from './gemini-turn.mjs';
-import { accountUsageOffset, buildGoalPrompt, classifyGoalEnd, isVerificationRequiredText, parseGoalMarkers, projectGoal, readOptionalGoal } from './gemini-goal.mjs';
+import { accountUsageOffset, buildGoalPauseNote, buildGoalPrompt, classifyGoalEnd, isVerificationRequiredText, parseGoalMarkers, projectGoal, readOptionalGoal } from './gemini-goal.mjs';
 import { askQuestion, answerQuestion } from './questions.mjs';
 import { acquireWriter } from './writer.mjs';
 
@@ -296,7 +296,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const projected = projectGoal(savedGoal, goalRun, keepOffset, now);
       const promptInfo = buildGoalPrompt(savedGoal.objective, { resume: params.objective == null });
       const turn = beginTurn(turnId, [{ type: 'text', text: promptInfo.displayText }], randomUUID(), now);
-      const baseTokensUsed = (savedGoal.tokensUsed ?? 0) + (keepOffset?.tokensUsed ?? 0);
+      const baseGoal = projectGoal(savedGoal, null, keepOffset, now);
+      const baseTokensUsed = baseGoal?.tokensUsed ?? 0;
+      const baseTimeUsedSeconds = baseGoal?.timeUsedSeconds ?? 0;
       const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
       const cwd = thread.settings.cwd;
       const controller = new AbortController();
@@ -344,13 +346,15 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             syncFailed: false,
           };
         }
+        const cancelReason = outcome.cancelReason ?? (active.userInterrupted && !outcome.error ? 'userInterrupt' : null);
         const classified = classifyGoalEnd(outcome.acpTurn ?? outcome.turn, {
           stopReason: outcome.stopReason,
           usage: outcome.usage,
           liveTokens: outcome.liveTokens,
           baseTokensUsed,
+          baseTimeUsedSeconds,
           tokenBudget: savedGoal.tokenBudget ?? null,
-          cancelReason: outcome.cancelReason,
+          cancelReason,
           error: outcome.error,
         });
         if (classified.warning) emit('warning', { message: classified.warning });
@@ -586,7 +590,12 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       return true;
     }
     if (active || activating) {
-      if (active && method === 'turn/interrupt' && params.turnId === active.id) { active.controller.abort(); reply(id, {}); return true; }
+      if (active && method === 'turn/interrupt' && params.turnId === active.id) {
+        active.userInterrupted = true;
+        active.controller.abort();
+        reply(id, {});
+        return true;
+      }
       if (active && method === 'turn/steer') {
         try {
           if (!params.expectedTurnId) throw new Error('expectedTurnId must not be empty');
@@ -627,9 +636,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       await reconcileGoalRun(params.threadId, call);
       const result = await call(method, params);
       const current = readState(dir, params.threadId);
-      if (current.goalRun || current.goalUsageOffset) {
+      if (current.goalRun || current.goalUsageOffset || current.goalNoteFor) {
         own(params.threadId);
-        updateThreadState(dir, params.threadId, { goalRun: null, goalUsageOffset: null });
+        updateThreadState(dir, params.threadId, { goalRun: null, goalUsageOffset: null, goalNoteFor: null });
       }
       reply(id, result);
       return true;
@@ -658,6 +667,20 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         try { result = await call(method, params); }
         catch (error) { thread.choice = previous; throw error; }
         updateThreadState(dir, params.threadId, { selection: null });
+        const state = readState(dir, params.threadId);
+        const offset = state.goalUsageOffset;
+        if (offset?.createdAt && offset.lastAccountedTurnId && state.goalNoteFor !== offset.lastAccountedTurnId) {
+          try {
+            const goal = await readOptionalGoal(call, params.threadId);
+            if (goal?.status === 'paused' && offset.createdAt === goal.createdAt) {
+              await call('thread/inject_items', {
+                threadId: params.threadId,
+                items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: buildGoalPauseNote(goal, offset) }] }],
+              });
+              updateThreadState(dir, params.threadId, { goalNoteFor: offset.lastAccountedTurnId });
+            }
+          } catch {}
+        }
         reply(id, result); return true;
       }
     }

@@ -176,7 +176,7 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   assert.ok(history.includes('/reply-marker'));
 });
 
-async function startLiveGeminiThread(t, prefix) {
+async function startLiveGeminiThread(t, prefix, { onClaude } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), prefix));
   const env = { ...process.env, CODEX_BRIDGE_GEMINI: '1', CODEX_HOME: cwd, OPENAI_API_KEY: 'local-fixture',
     CODEX_PI_STATE_KEY_FILE: join(cwd, 'key'), CODEX_PI_BRIDGE_TOKEN: 'fixture' };
@@ -184,7 +184,10 @@ async function startLiveGeminiThread(t, prefix) {
   const claude = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages', input: ['text'], reasoning: true, contextWindow: 1000000 };
   const claudeId = 'anthropic/claude-test';
   const bridge = createBridge({ token: 'fixture', codec: createCodec(randomBytes(32)), ledgerDir: join(cwd, 'threads'),
-    registry: { getAvailable: () => [claude], async *streamSimple() { throw new Error('Backend A model must not run during Gemini-only test'); } } });
+    registry: { getAvailable: () => [claude], async *streamSimple(model, context) {
+      if (!onClaude) throw new Error('Backend A model must not run during Gemini-only test');
+      yield* onClaude(model, context);
+    } } });
   bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
   t.after(() => bridge.close());
   const captureUrl = 'http://127.0.0.1:' + bridge.server.address().port;
@@ -216,7 +219,7 @@ async function startLiveGeminiThread(t, prefix) {
     await client.initialize();
     return client;
   }
-  return { cwd, gemini, client, thread, threadId, reopen };
+  return { cwd, gemini, client, thread, threadId, claudeId, reopen };
 }
 
 test('stock app-server client runs a Gemini-only /goal to completion through real codex app-server and agy', {
@@ -345,4 +348,87 @@ test('stock app-server client sends an idle check-in prompt and ends cleanly whe
   assert.equal(sawBridgeCheckIn, true);
   assert.ok(warnings.some(m => /^Gemini produced no output for \d+s\. It may be waiting on a background command\. Sending it a check-in prompt\.$/.test(m)),
     'Expected idle check-in warning, got: ' + JSON.stringify(warnings));
+});
+
+test('stock app-server client warns on Esc during Gemini /goal and injects goal-state developer note on switch to Claude', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const claudeCalls = [];
+  const { client, thread, threadId, claudeId } = await startLiveGeminiThread(t, 'bridge-gemini-goal-pause-note-', {
+    async *onClaude(_model, context) {
+      claudeCalls.push(context);
+      yield {
+        type: 'done',
+        reason: 'stop',
+        message: {
+          content: [{ type: 'text', text: 'Noted paused goal.' }],
+          usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
+        },
+      };
+    },
+  });
+
+  const warnings = [];
+  let goalTurnId = null;
+  let interrupted = false;
+  let terminal;
+  const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(120000) });
+  try {
+    await client.call('thread/goal/set', {
+      threadId,
+      objective: 'Run sleep 10 in the foreground first, then write a summary before completing.',
+      status: 'active',
+      origin: 'user',
+    });
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      if (message.method === 'warning') warnings.push(message.params.message);
+      if (message.method === 'turn/started') goalTurnId = message.params.turn.id;
+      if (!interrupted && goalTurnId &&
+          (message.method === 'item/agentMessage/delta' ||
+           (message.method === 'item/started' && ['commandExecution', 'dynamicToolCall'].includes(message.params.item.type)))) {
+        interrupted = true;
+        await client.call('turn/interrupt', { threadId, turnId: goalTurnId });
+      }
+      if (message.method === 'turn/completed') {
+        terminal = message.params.turn;
+        break;
+      }
+    }
+  } finally { await updates.return(); }
+
+  assert.equal(interrupted, true);
+  assert.equal(terminal.status, 'interrupted', JSON.stringify(terminal.error));
+  const pauseWarnings = warnings.filter(m => m.startsWith('Gemini goal paused ('));
+  assert.equal(pauseWarnings.length, 1, 'Expected one pause warning, got: ' + JSON.stringify(warnings));
+  assert.match(pauseWarnings[0], /^Gemini goal paused \(\d+ tokens, \d+m\d\ds\)\. Use \/goal resume to continue\.$/);
+
+  const fetched = await client.call('thread/goal/get', { threadId });
+  assert.equal(fetched.goal.status, 'paused');
+
+  await client.call('thread/settings/update', { threadId, model: claudeId, effort: 'low' });
+  const rollout = readFileSync(thread.path, 'utf8');
+  assert.match(rollout, /"role":"developer"/);
+  assert.match(rollout, /Goal state: a Gemini goal on this thread is paused\. Objective: Run sleep 10 in the foreground first/);
+
+  const claudeUpdates = on(client.lines, 'line', { signal: AbortSignal.timeout(30000) });
+  try {
+    await client.call('turn/start', {
+      threadId,
+      input: [{ type: 'text', text: 'What is the goal state?', text_elements: [] }],
+    });
+    for await (const [line] of claudeUpdates) {
+      const message = JSON.parse(line);
+      if (message.method === 'turn/completed') {
+        assert.equal(message.params.turn.status, 'completed', JSON.stringify(message.params.turn.error));
+        break;
+      }
+    }
+  } finally { await claudeUpdates.return(); }
+
+  assert.equal(claudeCalls.length, 1);
+  assert.ok(
+    claudeCalls[0].messages.some(m => m.role === 'system' && JSON.stringify(m.content).includes('Goal state: a Gemini goal on this thread is paused.')),
+    'Expected Claude context to contain goal-state note',
+  );
 });
