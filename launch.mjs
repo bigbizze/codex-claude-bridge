@@ -147,6 +147,7 @@ async function main() {
     '-c', 'model_providers.pi_claude.requires_openai_auth=true',
     '-c', 'model_providers.pi_claude.env_http_headers={"x-codex-bridge-token"="CODEX_PI_BRIDGE_TOKEN"}',
     '-c', 'model_providers.pi_claude.supports_websockets=false',
+    // Gemini threads report modelProvider "antigravity", so Codex looks up requires_openai_auth on it for /status limits.
     '-c', 'model_providers.antigravity.name="Antigravity"',
     '-c', `model_providers.antigravity.base_url="http://127.0.0.1:${ready.port}/v1"`,
     '-c', 'model_providers.antigravity.wire_api="responses"',
@@ -240,6 +241,7 @@ async function checkUsage(ready, token, config, env) {
       + `${state?.at ? ` (read at ${clock(state.at)})` : ''}.${limited}`
     : `Claude usage: unavailable.${limited}`);
   if (process.env.CODEX_BRIDGE_GEMINI === '0') console.log('Gemini usage: off (CODEX_BRIDGE_GEMINI=0).');
+  else if (!usage.gemini && !usage.geminiState) console.log('Gemini usage: off (agy not installed).');
   else {
     const gemini = usage.gemini?.windows ?? [];
     const geminiState = usage.geminiState;
