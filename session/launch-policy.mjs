@@ -1,4 +1,4 @@
-const stockCommands = new Set('exec e review login logout mcp plugin app-server remote-control completion update doctor sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help'.split(' '));
+const stockCommands = new Set('exec e review login logout mcp plugin app app-server remote-control completion update doctor sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help'.split(' '));
 const valueFlags = new Set(['-m', '--model', '-C', '--cd', '--image', '-i', '--enable', '--disable',
   '--add-dir', '--env', '--local-provider', '--remote-auth-token-env']);
 const sandbox = { 'read-only': { type: 'readOnly', networkAccess: false },

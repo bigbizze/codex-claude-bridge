@@ -142,9 +142,9 @@ goalUsageOffset?: {
 
 ### 5.3 `thread/goal/set`
 - **Before any bridge goal mutation:** run `recover(threadId)` (if `pendingSync` or `terminal` exists) and `reconcileGoalRun` (if stale `goalRun` exists). Reject if `syncInProgress(dir, threadId)`.
-- **While a Gemini turn is running (`running.has(threadId)`):**
-  - If `running.get(threadId).isGoal && params.status === 'paused'`: abort `active.controller`, await `active.done`; if `params.objective != null || params.tokenBudget !== undefined` and no `pendingSync` exists after `active.done`, apply those edits via `thread/goal/set({ threadId, ...(params.objective != null && { objective: params.objective }), ...(params.tokenBudget !== undefined && { tokenBudget: params.tokenBudget }), status: 'paused', origin: 'automatic' })`; return `{ goal }` projected with `goalUsageOffset`.
-  - Any other `thread/goal/set` while a Gemini turn is running: emit a `warning` notification with the reason (so the user sees why despite Codex TUI's generic `thread/goal/set failed in TUI` wrapper) and reject with `'Finish or interrupt the active Gemini turn first'`.
+- **While a Gemini turn is running (`running.has(threadId)` or `activatingGoals.has(threadId)`):**
+  - If `running.get(threadId)?.isGoal && params.status === 'paused'`: abort `active.controller`, await `active.done`; if `params.objective != null || params.tokenBudget !== undefined` and no `pendingSync` exists after `active.done`, apply those edits via `thread/goal/set({ threadId, ...(params.objective != null && { objective: params.objective }), ...(params.tokenBudget !== undefined && { tokenBudget: params.tokenBudget }), status: 'paused', origin: 'automatic' })`; return `{ goal }` projected with `goalUsageOffset`.
+  - Any other `thread/goal/set` while a Gemini turn is running or activating: throw `'Finish or interrupt the active Gemini turn first (press Esc)'`; `routeCodex`'s single error boundary replies first, emits a numbered `[n] thread/goal/set: ...` `warning` notification on the requesting socket (so repeat rejections stay visible despite Codex TUI's `thread/goal/set failed in TUI` wrapper and post-`Esc` duplicate suppression), and logs to `bridge.log`.
 - **While idle and `!thread.choice` (native model):**
   - Pass through `thread/goal/set` to Backend A, and if `result.goal` matches `state.goalUsageOffset?.createdAt`, project the reply via `projectGoal` so cumulative usage stays visible.
 - **While idle and `thread.choice` is a Gemini model:**
@@ -186,10 +186,10 @@ In `geminiRouting.notification(message)`:
 ### 5.6 Model switching, cold resume, and per-turn overrides
 - **Non-Gemini -> Gemini (`thread/settings/update` ONLY when `!thread.choice && isGemini(model)`):**
   - Query `thread/goal/get`. If `goal?.status === 'active'`:
-    - Check `thread/turns/list (limit: 1)`. If `inProgress`, emit a `warning` and reject with `'Finish or pause the active Codex goal before switching to Gemini'`.
-    - If idle, pause Codex's goal via `thread/goal/set({ threadId, status: 'paused', origin: 'automatic' })` before switching `thread.choice` to Gemini.
+    - Check `thread/turns/list (limit: 1)`. If `inProgress`, reject with `'Finish or pause the active Codex goal before switching to Gemini'` (`routeCodex`'s error boundary emits the numbered `[n] thread/settings/update: ...` `warning` on the requesting socket).
+    - If idle, pause Codex's goal via `thread/goal/set({ threadId, status: 'paused', origin: 'automatic' })` before acquiring `own()` and switching `thread.choice` to Gemini.
 - **Per-turn Gemini override on `turn/start` when `!thread.choice && isGemini(selected(params))`:**
-  - Same active Codex goal check before starting the Gemini turn so Codex cannot race a native goal turn against an ad-hoc Gemini turn.
+  - Same active Codex goal check before starting the Gemini turn so Codex cannot race a native goal turn against an ad-hoc Gemini turn; if rejected, `start()` converts it into a failed turn (`turn/completed { status: 'failed' }`).
 - **Cold and warm `thread/resume` (`adapters/codex/index.mjs:169-197`):**
   - Hold `thread/goal/updated` notifications for `openedId` while `thread/resume` is in flight (before `send({ id, result })`), and re-project + send the latest held notification immediately *after* `send({ id, result })` so snapshots never overtake the resume reply or precede `reconcileGoalRun`.
   - Run `recover(thread.id)` (when `pendingSegment` or `terminal` exists) and `reconcileGoalRun` (whenever `state.goalRun` exists) *before* calling `gemini.opened(...)`.

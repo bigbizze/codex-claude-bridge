@@ -1,18 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once, on } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { connectCodex } from './adapters/codex/index.mjs';
+import { connectCodex, routeCodex } from './adapters/codex/index.mjs';
+import { syncKey } from './adapters/codex/project.mjs';
 import { pickerPage } from './adapters/codex/timeline.mjs';
 import { listenShim } from './session/shim.mjs';
 import { sharedGeminiRuntime } from './session/control.mjs';
 import { askQuestion } from './session/questions.mjs';
 import { geminiRouting } from './session/gemini-router.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
+import { acquireWriter } from './session/writer.mjs';
 import { refreshGemini, selectModel } from './adapters/agy/models.mjs';
 import { launchPolicy } from './session/launch-policy.mjs';
 import { stopProcessGroup } from './session/process-group.mjs';
@@ -141,9 +143,10 @@ for (const unsubscribe of [false, true]) test(
     params: { threadId: id, expectedTurnId: turnId, clientUserMessageId: 'client-steer-1', input: [{ type: 'text', text: 'adjust' }] } }), true);
   assert.deepEqual(replies.find(m => m.id === 7), { id: 7, result: { turnId } });
   assert.equal(userClientIds.length, 2);
-  for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert']) {
-    await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn/);
+  for (const method of ['thread/inject_items', 'thread/shellCommand', 'thread/settings/update', 'thread/fork', 'thread/revert', 'thread/queue/add', 'thread/queue/enqueue']) {
+    await assert.rejects(router.handle({ id: 4, method, params: { threadId: id } }), /active Gemini turn.*press Esc/);
   }
+  assert.equal(await router.handle({ id: 4, method: 'thread/queue/list', params: { threadId: id } }), false);
   const compact = router.handle({ id: 2, method: 'thread/compact/start', params: { threadId: id } })
     .then(handled => { events.push('compact'); return handled; });
   await new Promise(resolve => setImmediate(resolve));
@@ -218,7 +221,8 @@ test('resume validates saved models and honors an explicit native selection unde
   const model = 'gemini/gemini-4-neon';
   const families = [{ model, ids: { low: 'low', high: 'high' } }];
   const base = { thread: { id: threadId }, model: 'openai/test' };
-  const setup = { backend: { families }, dir, send() {}, async call() { return {}; } };
+  const sent = [];
+  const setup = { backend: { families }, dir, send: msg => sent.push(msg), async call() { return {}; } };
   const first = geminiRouting(setup);
   const second = geminiRouting(setup);
   try {
@@ -236,8 +240,13 @@ test('resume validates saved models and honors an explicit native selection unde
     assert.equal(resumed.model, 'gemini/removed');
     assert.equal(resumed.collaborationMode.settings.model, resumed.model);
     assert.equal(readState(dir, threadId).selection.model, 'gemini/removed');
-    await assert.rejects(first.handle({ id: 2, method: 'turn/start',
-      params: { threadId, input: [{ type: 'text', text: 'continue' }] } }), /unavailable/);
+    sent.length = 0;
+    assert.equal(await first.handle({ id: 2, method: 'turn/start',
+      params: { threadId, input: [{ type: 'text', text: 'continue' }] } }), true);
+    assert.ok(sent.find(m => m.id === 2)?.result?.turn?.id);
+    const failedTurn = sent.find(m => m.method === 'turn/completed')?.params?.turn;
+    assert.equal(failedTurn?.status, 'failed');
+    assert.match(failedTurn?.error?.message ?? '', /unavailable/);
   } finally { await first.close(); await second.close(); }
 });
 
@@ -1003,36 +1012,292 @@ test('refreshGemini shares one concurrent discovery, updates backend in place, a
   assert.equal(backend.facts.binaryHash, 'new');
 });
 
-test('goal commands report Gemini history recovery failures as warnings without affecting settings updates', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-goal-recover-warn-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+function createRouteHarness({ stateDir, env, gemini, explicitModel, shared, onWrite }) {
+  const socket = new EventEmitter();
+  const sent = [];
+  socket.readyState = WebSocket.OPEN;
+  socket.OPEN = WebSocket.OPEN;
+  socket.send = raw => sent.push(JSON.parse(raw));
+  socket.close = () => { socket.readyState = WebSocket.CLOSED; socket.emit('close'); };
+  socket.terminate = () => socket.close();
+  const lineQueue = [];
+  let pull = null;
+  let closed = false;
+  const lines = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          if (lineQueue.length) return Promise.resolve({ value: lineQueue.shift(), done: false });
+          if (closed) return Promise.resolve({ value: undefined, done: true });
+          return new Promise(resolve => { pull = resolve; });
+        },
+      };
+    },
+    close() { closed = true; pull?.({ value: undefined, done: true }); pull = null; },
+  };
+  const pushBackend = msg => {
+    const line = JSON.stringify(msg);
+    if (pull) { const resolve = pull; pull = null; resolve({ value: line, done: false }); }
+    else lineQueue.push(line);
+  };
+  const done = routeCodex(socket, { stateDir, env, gemini, explicitModel, shared }, {
+    lines,
+    exited: Promise.resolve(),
+    available: () => !closed,
+    write: line => { onWrite?.(JSON.parse(line), pushBackend); return true; },
+    close: () => lines.close(),
+  });
+  const rpc = async (id, method, params) => {
+    const before = sent.length;
+    socket.emit('message', Buffer.from(JSON.stringify({ id, method, params })), false);
+    for (;;) {
+      const reply = sent.slice(before).find(m => m.id === id);
+      if (reply) return reply;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  return { socket, sent, rpc, pushBackend, close: async () => { socket.close(); await done; } };
+}
+
+test('routeCodex warns with monotonic sequence numbers on goal and settings rejections, skips helper threads, logs JSONL without params, and writes fatal rejections to CODEX_PI_WARNINGS_FILE', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-error-boundary-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const threadsDir = join(root, 'threads');
+  await mkdir(threadsDir);
+  const warningsFile = join(root, 'warnings.log');
+  const id = randomUUID();
+  const helperId = randomUUID();
+  const rollout = join(root, 'rollout.jsonl');
+  const rolloutBytes = Buffer.from(JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+  await writeFile(rollout, rolloutBytes);
+  const model = 'gemini/gemini-4-neon';
+  const secretObjective = 'TOP_SECRET_PROMPT_DO_NOT_LOG';
+  const blockCompactGoal = Promise.withResolvers();
+  blockCompactGoal.promise.catch(() => {});
+  const inGoalTurn = Promise.withResolvers();
+
+  const h = createRouteHarness({
+    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key'), CODEX_PI_WARNINGS_FILE: warningsFile },
+    gemini: { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal: true } },
+    onWrite(msg, reply) {
+      if (msg.method === 'thread/start') {
+        const isHelper = Boolean(msg.params?.ephemeral);
+        reply({ id: msg.id, result: {
+          model: 'anthropic/claude', cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request',
+          thread: { id: isHelper ? helperId : id, path: rollout, ...(isHelper && { ephemeral: true, threadSource: 'thread_title' }) },
+        } });
+      } else if (msg.method === 'thread/inject_items') {
+        reply({ id: msg.id, error: { code: -32602, message: 'inject rejected', data: { detail: 'bad' } } });
+      } else if (msg.method === 'thread/settings/update' && msg.params?.threadId === helperId) {
+        reply({ id: msg.id, error: { code: -32000, message: 'helper backend error' } });
+      } else if (msg.method === 'thread/goal/get') {
+        reply({ id: msg.id, result: { goal: null } });
+      } else if (msg.method === 'thread/turns/list') {
+        reply({ id: msg.id, result: { data: [] } });
+      } else if (msg.method === 'thread/goal/set') {
+        reply({ id: msg.id, result: { goal: { objective: msg.params.objective, status: 'paused', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700000000, updatedAt: 1700000000 } } });
+      } else if (msg.method === 'skills/list') {
+        inGoalTurn.resolve();
+        blockCompactGoal.promise.then(() => reply({ id: msg.id, result: { data: [] } }), () => reply({ id: msg.id, error: { code: -32000, message: 'aborted' } }));
+      } else {
+        reply({ id: msg.id, result: {} });
+      }
+    },
+  });
+  t.after(async () => { blockCompactGoal.reject(new Error('done')); await h.close(); });
+
+  await h.rpc(1, 'thread/start', { model });
+  await h.rpc(2, 'thread/start', { ephemeral: true, threadSource: 'thread_title' });
+
+  // Seed pendingSync so recovery calls thread/inject_items and fails with -32602 + data.
+  const pendingItem = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] };
+  const seedPendingSync = () => updateThreadState(threadsDir, id, {
+    segments: [{
+      agyConversationId: randomUUID(), afterCodexTurnId: null, cwd: root, importedStepCount: 0, syncedStepCount: 0,
+      pendingSync: {
+        batch: 'b1', fromStep: 0, toStep: 1, final: true, offset: rolloutBytes.length,
+        prefixHash: createHash('sha256').update(rolloutBytes).digest('hex'),
+        items: [pendingItem], keys: [syncKey(pendingItem)], writerGroup: 99999999,
+      },
+    }],
+  });
+
+  seedPendingSync();
+  const r1 = await h.rpc(3, 'thread/goal/set', { threadId: id, objective: secretObjective, status: 'active' });
+  assert.equal(r1.error.code, -32602);
+  assert.equal(r1.error.message, 'inject rejected');
+  assert.deepEqual(r1.error.data, { detail: 'bad' });
+
+  seedPendingSync();
+  const r2 = await h.rpc(4, 'thread/goal/set', { threadId: id, objective: secretObjective, status: 'active' });
+  assert.equal(r2.error.message, 'inject rejected');
+
+  seedPendingSync();
+  const r3 = await h.rpc(5, 'thread/settings/update', { threadId: id, model: 'openai/gpt-5' });
+  assert.equal(r3.error.code, -32602);
+  assert.equal(r3.error.message, 'inject rejected');
+
+  // Helper thread rejection must NOT emit a TUI warning.
+  const rHelper = await h.rpc(6, 'thread/settings/update', { threadId: helperId, model });
+  assert.equal(rHelper.error.message, 'helper backend error');
+
+  const warnings = h.sent.filter(m => m.method === 'warning').map(m => m.params);
+  assert.deepEqual(warnings, [
+    { threadId: id, message: '[1] thread/goal/set: inject rejected' },
+    { threadId: id, message: '[2] thread/goal/set: inject rejected' },
+    { threadId: id, message: '[3] thread/settings/update: inject rejected' },
+  ]);
+
+  // Clear pendingSync and verify fatalOnError writes review/start and thread/compact/start to CODEX_PI_WARNINGS_FILE.
+  updateThreadState(threadsDir, id, { segments: [] });
+  const rReview = await h.rpc(7, 'review/start', { threadId: id });
+  assert.match(rReview.error.message, /Select a Codex or Claude model/);
+  assert.equal(h.sent.filter(m => m.method === 'warning').length, 3);
+
+  await h.rpc(8, 'thread/goal/set', { threadId: id, objective: 'Run goal', status: 'active' });
+  await inGoalTurn.promise;
+  const rCompact = await h.rpc(9, 'thread/compact/start', { threadId: id });
+  assert.match(rCompact.error.message, /active Gemini turn.*press Esc/);
+  assert.equal(h.sent.filter(m => m.method === 'warning').length, 3);
+
+  const fatalText = await readFile(warningsFile, 'utf8');
+  assert.match(fatalText, /^review\/start: Select a Codex or Claude model for this command$/m);
+  assert.match(fatalText, /^thread\/compact\/start: Finish or interrupt the active Gemini turn first \(press Esc\)$/m);
+
+  const logPath = join(root, 'bridge.log');
+  assert.equal((await stat(logPath)).mode & 0o777, 0o600);
+  const logRaw = await readFile(logPath, 'utf8');
+  assert.doesNotMatch(logRaw, new RegExp(secretObjective));
+  const entries = logRaw.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(entries[0].method, 'thread/goal/set');
+  assert.equal(entries[0].threadId, id);
+  assert.equal(entries[0].code, -32602);
+  assert.equal(entries[0].message, 'inject rejected');
+  assert.ok(entries.some(e => e.method === 'review/start'));
+  assert.ok(entries.some(e => e.method === 'thread/compact/start'));
+});
+
+test('routeCodex rotates bridge.log above 1 MB and stays non-throwing when bridge.log is unwritable', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-log-rotate-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'threads'));
   const id = randomUUID();
   const model = 'gemini/gemini-4-neon';
-  updateThreadState(dir, id, { terminal: { turnId: 'turn-1', status: 'interrupted' } });
-  const warnings = [];
-  const router = geminiRouting({
-    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal: true } },
-    dir,
-    ownerId: randomUUID(),
-    send: message => { if (message.method === 'warning') warnings.push(message.params); },
-    call: async () => ({}),
-    recover: async () => { throw Object.assign(new Error('inject rejected'), { code: -32602, data: { detail: 'bad' } }); },
+  const logPath = join(root, 'bridge.log');
+  await writeFile(logPath, 'x'.repeat(1_000_005));
+
+  const h1 = createRouteHarness({
+    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key') },
+    gemini: { families: [{ model, ids: { low: 'neon-low' } }] },
+    onWrite(msg, reply) {
+      if (msg.method === 'thread/start') reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, thread: { id } } });
+      else reply({ id: msg.id, result: {} });
+    },
   });
-  t.after(async () => { await router.close(); });
-  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout.jsonl') }, cwd: dir, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+  t.after(() => h1.close());
+  await h1.rpc(1, 'thread/start', { model });
+  const err1 = await h1.rpc(2, 'review/start', { threadId: id });
+  assert.match(err1.error.message, /Select a Codex or Claude model/);
+  assert.equal((await stat(logPath + '.old')).size, 1_000_005);
+  const rotatedLines = (await readFile(logPath, 'utf8')).trim().split('\n');
+  assert.equal(rotatedLines.length, 1);
+  assert.equal(JSON.parse(rotatedLines[0]).method, 'review/start');
 
-  await assert.rejects(
-    router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Run goal', status: 'active' } }),
-    error => error.message === 'Gemini history recovery failed: inject rejected' && error.code === -32602 && error.data?.detail === 'bad',
-  );
-  assert.deepEqual(warnings, [{ threadId: id, message: 'Gemini history recovery failed: inject rejected' }]);
+  // Unwritable stateDir (a regular file) must not throw or drop JSON-RPC error replies.
+  const blockerFile = join(root, 'not-a-dir');
+  await writeFile(blockerFile, 'file');
+  const h2 = createRouteHarness({
+    stateDir: blockerFile,
+    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key') },
+    gemini: { families: [{ model, ids: { low: 'neon-low' } }] },
+    onWrite(msg, reply) {
+      if (msg.method === 'thread/start') reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, thread: { id: randomUUID() } } });
+      else reply({ id: msg.id, result: {} });
+    },
+  });
+  t.after(() => h2.close());
+  const started = await h2.rpc(1, 'thread/start', { model });
+  const err2 = await h2.rpc(2, 'review/start', { threadId: started.result.thread.id });
+  assert.match(err2.error.message, /Select a Codex or Claude model/);
+});
 
-  warnings.length = 0;
-  await assert.rejects(
-    router.handle({ id: 2, method: 'thread/settings/update', params: { threadId: id, model: 'openai/gpt-5' } }),
-    error => error.message === 'inject rejected' && error.code === -32602,
-  );
-  assert.deepEqual(warnings, []);
+test('routeCodex cleans up idle thread/unsubscribe, releases direct locks after failed unattached fork and resume, and preserves resumeModel across helper resumes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-locks-resume-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const threadsDir = join(root, 'threads');
+  await mkdir(threadsDir);
+  const id1 = randomUUID();
+  const id2 = randomUUID();
+  const id3 = randomUUID();
+  const helperId = randomUUID();
+  const userId = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const cutTurnId = 'gemini-cut-turn';
+
+  updateThreadState(threadsDir, id2, {
+    selection: { model, effort: 'low' },
+    segments: [{
+      agyConversationId: randomUUID(), afterCodexTurnId: null, cwd: root, importedStepCount: 0, syncedStepCount: 1,
+      display: [{ turnId: cutTurnId, turn: { id: cutTurnId, status: 'completed', items: [] } }],
+    }],
+  });
+  updateThreadState(threadsDir, id3, {
+    goalRun: { turnId: 'stale-turn', startedAt: 1000, liveTokens: 0, codexCreatedAt: 0, pendingStatus: 'paused' },
+    segments: [{
+      agyConversationId: randomUUID(), afterCodexTurnId: null, cwd: root, importedStepCount: 0, syncedStepCount: 1,
+      display: [{ turnId: 'g-turn-3', turn: { id: 'g-turn-3', status: 'completed', items: [] } }],
+    }],
+  });
+
+  const h = createRouteHarness({
+    explicitModel: model,
+    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key') },
+    gemini: { families: [{ model, ids: { low: 'neon-low' } }] },
+    onWrite(msg, reply) {
+      if (msg.method === 'thread/start') {
+        reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, thread: { id: id1, path: join(root, 'r1.jsonl') } } });
+      } else if (msg.method === 'thread/resume') {
+        if (msg.params.threadId === id3) {
+          reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, thread: { id: id3, path: join(root, 'r3.jsonl') } } });
+        } else if (msg.params.threadId === helperId) {
+          reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, thread: { id: helperId, ephemeral: true, threadSource: 'subagent' } } });
+        } else {
+          reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, thread: { id: userId, path: join(root, 'ru.jsonl') } } });
+        }
+      } else if (msg.method === 'thread/turns/list' && msg.params.threadId === id3) {
+        reply({ id: msg.id, error: { code: -32000, message: 'timeline read failed' } });
+      } else if (msg.method === 'thread/goal/get') {
+        reply({ id: msg.id, result: { goal: null } });
+      } else if (msg.method === 'thread/turns/list' || msg.method === 'thread/items/list') {
+        reply({ id: msg.id, result: { data: [] } });
+      } else {
+        reply({ id: msg.id, result: {} });
+      }
+    },
+  });
+  t.after(() => h.close());
+
+  // 1. Idle thread/unsubscribe releases the direct-mode writer lock.
+  await h.rpc(1, 'thread/start', { model });
+  assert.throws(() => acquireWriter(threadsDir, id1), /Cannot own/);
+  await h.rpc(2, 'thread/unsubscribe', { threadId: id1 });
+  acquireWriter(threadsDir, id1)();
+
+  // 2. Failed unattached thread/fork releases the direct-mode writer lock via releaseIfDetached.
+  const forkErr = await h.rpc(3, 'thread/fork', { threadId: id2, beforeTurnId: cutTurnId });
+  assert.equal(forkErr.error.code, -32602);
+  acquireWriter(threadsDir, id2)();
+
+  // 3. Failed thread/resume (after reconcileGoalRun acquired own) releases the lock via releaseIfDetached.
+  const resumeErr = await h.rpc(4, 'thread/resume', { threadId: id3 });
+  assert.match(resumeErr.error.message, /timeline read failed/);
+  acquireWriter(threadsDir, id3)();
+
+  // 4. Resuming a non-user helper thread must not consume explicitModel (resumeModel).
+  const helperRes = await h.rpc(5, 'thread/resume', { threadId: helperId, excludeTurns: true });
+  assert.equal(helperRes.result.model, 'anthropic/claude');
+  const userRes = await h.rpc(6, 'thread/resume', { threadId: userId, excludeTurns: true });
+  assert.equal(userRes.result.model, model);
 });
 
 test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT and turn-ended races, and reuses cached skills', async t => {
