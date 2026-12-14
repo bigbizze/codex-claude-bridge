@@ -1725,27 +1725,62 @@ function withIdleMs(t, ms) {
   });
 }
 
-test('idle check-in sends one [bridge] steer after usage_update silence, resets on content updates, and completes ordinary turn on second silence', async t => {
+test('idle check-in resets on content chunks, ignores metadata heartbeats, times out a silent check-in, and declines racing permission', async t => {
   withIdleMs(t, 160);
+  const userInputItemIds = [];
+  let firstChunkAt = 0, lastContentAt = 0, firstWarnAt = 0;
   const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-ordinary-',
+    approvalPolicy: 'on-request',
     script: {
       onPrompt: `
         if (promptNum === 1) {
-          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first chunk' } });
-          emitUpdate({ sessionUpdate: 'usage_update', used: 10 });
-          setTimeout(() => {
-            if (activePromptId !== myId) return;
-            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' reset chunk' } });
-            emitUpdate({ sessionUpdate: 'usage_update', used: 12 });
-            emitUpdate({ sessionUpdate: 'session_info_update', title: 'Ignored metadata' });
-            emitUpdate({ sessionUpdate: 'config_option_update', configOptions: [] });
-          }, 80);
-        } else if (promptNum === 2) {
-          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'still waiting' } });
-          emitUpdate({ sessionUpdate: 'usage_update', used: 15 });
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'c0' } });
+          for (const [i, delay] of [70, 140, 210].entries()) {
+            setTimeout(() => {
+              if (activePromptId !== myId) return;
+              emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' c' + (i + 1) } });
+              if (i === 2) {
+                state.metaCount = 0;
+                state.metaTimer = setInterval(() => {
+                  if (activePromptId !== myId) { clearInterval(state.metaTimer); return; }
+                  state.metaCount++;
+                  emitUpdate({ sessionUpdate: 'usage_update', used: 10 });
+                  emitUpdate({ sessionUpdate: 'session_info_update', title: 'Heartbeat ' + state.metaCount });
+                }, 50);
+              }
+            }, delay);
+          }
         }
       `,
+      onLine: `
+        else if (!method && id === 'perm-idle-race') {
+          send({ id: state.idleRaceReplyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
+        }
+      `,
+      onCancel: `
+        if (promptNum === 1) {
+          clearInterval(state.metaTimer);
+          log({ metaCount: state.metaCount ?? 0 });
+          send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
+        } else {
+          state.idleRaceReplyId = replyId;
+          send({ id: 'perm-idle-race', method: 'session/request_permission', params: {
+            sessionId, toolCall: { toolCallId: 'race-tool', title: 'Racing tool', rawInput: {} },
+            options: [{ optionId: 'opt-allow', kind: 'allow_once' }, { optionId: 'opt-deny', kind: 'reject_once' }],
+          } });
+        }
+      `,
+    },
+    onSend: message => {
+      if (message.method === 'item/tool/requestUserInput') userInputItemIds.push(message.params.itemId);
+      if (message.method === 'item/agentMessage/delta') {
+        if (message.params.delta === 'c0') firstChunkAt = Date.now();
+        if (message.params.delta === ' c3') lastContentAt = Date.now();
+      }
+      if (message.method === 'warning' && !firstWarnAt && /Gemini produced no output for \d+s\./.test(message.params.message)) {
+        firstWarnAt = Date.now();
+      }
     },
   });
 
@@ -1754,20 +1789,32 @@ test('idle check-in sends one [bridge] steer after usage_update silence, resets 
 
   const terminal = readState(h.dir, h.id).terminal;
   assert.equal(terminal.turn.status, 'completed');
-  const prompts = (await h.readLog()).filter(m => m.method === 'session/prompt');
+  const fullLog = await h.readLog();
+  const prompts = fullLog.filter(m => m.method === 'session/prompt');
   assert.equal(prompts.length, 2);
   assert.equal(new Set(prompts.map(p => p.params.sessionId)).size, 1);
   assert.match(prompts[1].params.prompt[0].text, /^\[bridge\] No output for \d+s\. If you are waiting on a background command, check its status now\. Run long commands in the foreground\.$/);
 
-  const resetIdx = h.events.findIndex(e => e.method === 'item/agentMessage/delta' && e.params.delta === ' reset chunk');
+  // Content chunks spanned past idleMs (210ms > 160ms) before the first warning, and the warning fired only after c3 + idleMs.
+  assert.ok(lastContentAt - firstChunkAt >= 180);
+  assert.ok(firstWarnAt - lastContentAt >= 150);
+  // Metadata heartbeats arrived during the silence window without resetting the idle timer.
+  const metaEntry = fullLog.find(m => typeof m.metaCount === 'number');
+  assert.ok(metaEntry && metaEntry.metaCount >= 2);
+
+  const lastContentIdx = h.events.findIndex(e => e.method === 'item/agentMessage/delta' && e.params.delta === ' c3');
   const firstWarnIdx = h.events.findIndex(e => e.method === 'warning' && /Gemini produced no output for \d+s\./.test(e.params.message));
   const secondWarnIdx = h.events.findIndex(e => e.method === 'warning' && e.params.message === 'Gemini is still idle after a check-in. Ending the turn.');
-  assert.ok(resetIdx > 0 && firstWarnIdx > resetIdx && secondWarnIdx > firstWarnIdx);
+  assert.ok(lastContentIdx > 0 && firstWarnIdx > lastContentIdx && secondWarnIdx > firstWarnIdx);
 
   const bridgeUsers = h.events.filter(e => e.method === 'item/completed' && e.params.item.type === 'userMessage' &&
     e.params.item.content?.[0]?.text?.startsWith('[bridge] '));
   assert.equal(bridgeUsers.length, 1);
   assert.equal(bridgeUsers[0].params.item.clientId, null);
+
+  // Racing permission request during second idle cancel was declined without opening a modal.
+  assert.deepEqual(userInputItemIds, []);
+  assert.equal(fullLog.some(m => !m.method && m.id === 'perm-idle-race' && m.result?.outcome?.outcome === 'cancelled'), true);
 });
 
 test('idle check-in triggers on backgrounded run_command and pauses Gemini /goal turn with idleTimeout warning on second silence', async t => {
@@ -1808,7 +1855,7 @@ test('idle check-in triggers on backgrounded run_command and pauses Gemini /goal
   assert.equal(readState(h.dir, h.id).terminal.goalDirty, true);
 });
 
-test('idle check is blocked by an in-flight foreground tool, an open permission prompt, or a queued user steer', async t => {
+test('idle check is blocked by an in-flight foreground tool and an open permission prompt', async t => {
   withIdleMs(t, 100);
   const toolStarted = Promise.withResolvers();
   const permReq = Promise.withResolvers();
@@ -1855,7 +1902,7 @@ test('idle check is blocked by an in-flight foreground tool, an open permission 
   assert.equal(h.events.some(e => e.method === 'warning' && /no output|still idle/.test(e.params.message)), false);
   assert.equal((await h.readLog()).some(m => m.method === 'session/cancel'), false);
 
-  // Queued user steer blocks idle check and delivers user steer instead of check-in.
+  // Closing the permission prompt with a queued user steer delivers the steer with no idle warning.
   await h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 'u-steer', input: [{ type: 'text', text: 'user steer' }] } });
   await h.router.handle({ id: reqId, result: { answers: { choice: { answers: ['Deny once'] } } } });
   await h.completed;
@@ -1867,12 +1914,10 @@ test('idle check is blocked by an in-flight foreground tool, an open permission 
   assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'user steer' }]);
 });
 
-test('Esc during check-in prompt yields interrupted with no second idle warning, and racing permission during idle cancel is declined', async t => {
+test('Esc during check-in prompt yields interrupted with no second idle warning', async t => {
   withIdleMs(t, 120);
-
-  // Case 1: Esc during the check-in prompt gives interrupted and no second idle warning.
   const sawPrompt2 = Promise.withResolvers();
-  const h1 = await createSteerHarness(t, {
+  const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-esc-',
     script: {
       onPrompt: `
@@ -1889,56 +1934,11 @@ test('Esc during check-in prompt yields interrupted with no second idle warning,
     },
   });
 
-  await h1.router.handle({ id: 1, method: 'turn/start', params: { threadId: h1.id, input: [{ type: 'text', text: 'start' }] } });
+  await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'start' }] } });
   await sawPrompt2.promise;
-  await h1.router.handle({ id: 2, method: 'turn/interrupt', params: { threadId: h1.id, turnId: h1.turnId } });
-  await h1.completed;
+  await h.router.handle({ id: 2, method: 'turn/interrupt', params: { threadId: h.id, turnId: h.turnId } });
+  await h.completed;
 
-  assert.equal(readState(h1.dir, h1.id).terminal.turn.status, 'interrupted');
-  assert.equal(h1.events.some(e => e.method === 'warning' && /still idle/.test(e.params.message)), false);
-
-  // Case 2: Permission request racing idle cancel is declined without opening a modal.
-  const userInputItemIds = [];
-  const h2 = await createSteerHarness(t, {
-    prefix: 'bridge-idle-perm-race-',
-    approvalPolicy: 'on-request',
-    script: {
-      onPrompt: `
-        if (promptNum === 1) {
-          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p1' } });
-          emitUpdate({ sessionUpdate: 'usage_update', used: 10 });
-        } else if (promptNum === 2) {
-          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p2' } });
-          emitUpdate({ sessionUpdate: 'usage_update', used: 10 });
-        }
-      `,
-      onLine: `
-        else if (!method && id === 'perm-idle-race') {
-          send({ id: state.idleRaceReplyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
-        }
-      `,
-      onCancel: `
-        if (promptNum === 2) {
-          state.idleRaceReplyId = replyId;
-          send({ id: 'perm-idle-race', method: 'session/request_permission', params: {
-            sessionId, toolCall: { toolCallId: 'race-tool', title: 'Racing tool', rawInput: {} },
-            options: [{ optionId: 'opt-allow', kind: 'allow_once' }, { optionId: 'opt-deny', kind: 'reject_once' }],
-          } });
-        } else {
-          send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
-        }
-      `,
-    },
-    onSend: message => {
-      if (message.method === 'item/tool/requestUserInput') userInputItemIds.push(message.params.itemId);
-    },
-  });
-
-  await h2.router.handle({ id: 10, method: 'turn/start', params: { threadId: h2.id, input: [{ type: 'text', text: 'start' }] } });
-  await h2.completed;
-
-  assert.equal(readState(h2.dir, h2.id).terminal.turn.status, 'completed');
-  assert.deepEqual(userInputItemIds, []);
-  const log2 = await h2.readLog();
-  assert.equal(log2.some(m => !m.method && m.id === 'perm-idle-race' && m.result?.outcome?.outcome === 'cancelled'), true);
+  assert.equal(readState(h.dir, h.id).terminal.turn.status, 'interrupted');
+  assert.equal(h.events.some(e => e.method === 'warning' && /still idle/.test(e.params.message)), false);
 });
