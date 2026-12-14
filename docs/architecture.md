@@ -463,14 +463,21 @@ The filter:
 | --- | --- |
 | user `message` | yes, with its text and inline images. An image that `agy` stores by reference and media that is not an image are left out. If nothing is left, a short text note says how many attachments other models cannot see, so the message is never empty. |
 | assistant `message` | yes, unless it is a refusal (3.10) |
-| `tool_call` with its `tool_result` | yes, as `function_call` and `function_call_output`. They are history. Codex never runs them. |
-| `tool_call` with no result (interrupted, cancelled, error) | yes, with a result text that says the outcome is unknown. A call is never left without a result, and a step that did not finish is never shown as success. |
+| `tool_call` with its `tool_result` | yes, as one plain assistant text `message` (`[Gemini tool call: <name>]`, `Arguments:` capped at 200 characters plus `...`, and `Result (<ok|failed>):` capped at `CODEX_GEMINI_TOOL_RESULT_CAP`, default 2000, keeping `floor(cap * 0.75)` head characters and `cap - head` tail characters joined by `[... <n> characters omitted from Gemini tool output ...]`). Parallel calls produce one message per call in call order. Plain text prevents Claude and OpenAI from copying `agy`-only tool names as callable tools and keeps long Gemini runs from forcing immediate compaction. Direct Gemini resumes keep native `agy` history; a re-import after a Backend A turn sees the text form. |
+| `tool_call` with no result (interrupted, cancelled, error) | yes, as one plain assistant text `message` with `Result (failed):` and the unknown-outcome text (`The tool outcome is unknown.`). A call is never left without a result, and a step that did not finish is never shown as success. |
 | `reasoning` (Gemini thinking) | no. `agy` stores no signature that another provider can use. |
 | `artifact` (system message, checkpoint, error message, unknown step types) | no. They stay in the `agy` database and, if useful to the user, in the display record. |
 
 After the items are in the rollout, Backend A sends them to the model proxy as
 ordinary Responses input. The proxy cannot see from the item alone that it came
 from Gemini. It gets the origin from the ledger (3.10).
+
+Injected Responses items carry no per-item timestamps: `agy` step `created_at`
+is not decoded, and Codex `ResponseItem` has no time field. Real per-item
+Gemini timestamps are stored in the bridge thread state file
+(`$XDG_STATE_HOME/codex-claude-bridge/threads/<threadId>.json`) at
+`segments[].display[].turn.items[].startedAtMs` and `completedAtMs`. Forensics
+should read those records rather than the Codex rollout.
 
 What the TUI shows:
 
@@ -794,8 +801,8 @@ uses the smallest set of fields that Codex must keep:
 
 | Kind | Key input |
 | --- | --- |
-| assistant `message` | `["v1", "message", "assistant", text]`. `text` is the text of all `text` parts, joined with no separator. So the key does not depend on how the text is split into parts. |
-| `tool_call` | `["v1", "tool_call", callId, name]`. Codex must keep `callId` to pair the result. |
+| assistant `message` | `["v1", "message", "assistant", text]`. `text` is the text of all `text` parts, joined with no separator. So the key does not depend on how the text is split into parts. Synced Gemini tool calls are projected as plain assistant `message` items (3.3), so the ledger records and matches them under this key. |
+| `tool_call` | `["v1", "tool_call", callId, name]`. Codex must keep `callId` to pair the result. Used for Backend A tool calls and legacy Gemini tool calls synced before the text form. |
 
 Not in the key: item IDs, status, times, token counts, `native`, tool
 arguments (a new serialization changes the bytes), `isError` (`fromResponses`
