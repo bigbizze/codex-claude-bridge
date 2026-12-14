@@ -80,8 +80,22 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
   }
 }
 
+const defaultIdleMs = 180000;
+const contentUpdates = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update']);
+
+function geminiIdleMs() {
+  const raw = process.env.CODEX_GEMINI_IDLE_MS;
+  if (raw === undefined || raw === '') return defaultIdleMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultIdleMs;
+}
+
 export async function runGeminiTurn(ctx, backend, selection, initial, signal, emit, ask, goal = null, steer = null) {
+  const activeSteer = steer ?? { queue: [], closed: false, notify: null, skillNames: null };
+  const idleMs = geminiIdleMs();
+  const idleCheckMs = Math.min(5000, Math.max(10, Math.floor(idleMs / 2)));
   let turn = initial, segment, lastTurn, error, stopReason, usage = null, cancelReason = null, syncFailed = false, prompted = false;
+  let idleCheckIns = 0, idleEnded = false;
   let monitor = goal ? createGoalMonitor(goal.baseTokensUsed ?? 0, goal.tokenBudget ?? null) : null;
   let lastCheckpointAt = 0;
   const warnings = [];
@@ -165,35 +179,92 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       try {
         for (;;) {
           const steerController = new AbortController();
+          const idleController = new AbortController();
           let promptActive = true;
           let sawUpdate = false;
+          let lastContentAt = Date.now();
           let openPermissions = 0;
           const inFlightToolIds = new Set();
+          const inFlightRunCommandIds = new Set();
+          const backgroundedToolIds = new Set();
+          const hasForegroundTool = () => {
+            for (const id of inFlightToolIds) {
+              if (!backgroundedToolIds.has(id)) return true;
+            }
+            return false;
+          };
           const triggerSteerCancel = () => {
-            if (!promptActive || signal.aborted || steerController.signal.aborted ||
-                !steer?.queue.length || !sawUpdate || inFlightToolIds.size > 0 || openPermissions > 0) {
+            if (!promptActive || signal.aborted || steerController.signal.aborted || idleController.signal.aborted ||
+                !activeSteer.queue.length || !sawUpdate || hasForegroundTool() || openPermissions > 0) {
               return;
             }
             steerController.abort(new Error('Gemini turn steered'));
           };
-          if (steer) steer.notify = triggerSteerCancel;
+          const checkIdle = () => {
+            if (!promptActive || signal.aborted || steerController.signal.aborted || idleController.signal.aborted ||
+                !sawUpdate || hasForegroundTool() || openPermissions > 0 || activeSteer.queue.length > 0) {
+              return;
+            }
+            const now = Date.now();
+            if (now - lastContentAt < idleMs) return;
+            if (idleCheckIns === 0) {
+              idleCheckIns = 1;
+              const seconds = Math.max(1, Math.round((now - lastContentAt) / 1000));
+              const warning = `Gemini produced no output for ${seconds}s. It may be waiting on a background command. Sending it a check-in prompt.`;
+              warnings.push(warning);
+              emit('warning', { message: warning });
+              const checkInText = `[bridge] No output for ${seconds}s. If you are waiting on a background command, check its status now. Run long commands in the foreground.`;
+              activeSteer.queue.push({
+                input: [{ type: 'text', text: checkInText }],
+                clientId: null,
+                acpBlocks: [{ type: 'text', text: checkInText }],
+              });
+              triggerSteerCancel();
+              return;
+            }
+            const warning = 'Gemini is still idle after a check-in. Ending the turn.';
+            warnings.push(warning);
+            emit('warning', { message: warning });
+            idleEnded = true;
+            activeSteer.closed = true;
+            if (goal && !cancelReason) cancelReason = 'idleTimeout';
+            idleController.abort(new Error('Gemini turn idle timeout'));
+          };
+          activeSteer.notify = triggerSteerCancel;
+          const idleTimer = setInterval(checkIdle, idleCheckMs);
           let reply;
           try {
             reply = await call('session/prompt', { sessionId, prompt: currentPrompt }, {
-              signal: AbortSignal.any([signal, steerController.signal]),
+              signal: AbortSignal.any([signal, steerController.signal, idleController.signal]),
               update: update => {
                 if (update?.sessionUpdate && update.sessionUpdate !== 'available_commands_update') {
                   sawUpdate = true;
+                }
+                if (contentUpdates.has(update?.sessionUpdate)) {
+                  lastContentAt = Date.now();
                 }
                 if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
                   const id = update.toolCallId;
                   if (id) {
                     if (update.status === 'completed' || update.status === 'failed') {
                       inFlightToolIds.delete(id);
+                      inFlightRunCommandIds.delete(id);
+                      backgroundedToolIds.delete(id);
                     } else if (update.sessionUpdate === 'tool_call' || update.status === 'in_progress' || update.status === 'pending') {
                       inFlightToolIds.add(id);
+                      if (update.name === 'run_command' || update.kind === 'execute') {
+                        inFlightRunCommandIds.add(id);
+                      }
+                      if (update.status === 'background' || update.status === 'backgrounded') {
+                        backgroundedToolIds.add(id);
+                      }
                     }
                   }
+                } else if ((update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') &&
+                    inFlightRunCommandIds.size > 0) {
+                  // agy 1.5.30 keeps backgrounded run_command in_progress with no tool_call_update;
+                  // a subsequent model chunk proves the command moved to the background.
+                  for (const id of inFlightRunCommandIds) backgroundedToolIds.add(id);
                 }
                 let force = false;
                 if (goal) {
@@ -212,8 +283,9 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
               },
               permission: async request => {
                 const cancelled = { outcome: { outcome: 'cancelled' } };
-                if (signal.aborted || steerController.signal.aborted) return cancelled;
+                if (signal.aborted || steerController.signal.aborted || idleController.signal.aborted) return cancelled;
                 sawUpdate = true;
+                lastContentAt = Date.now();
                 openPermissions++;
                 try {
                   if (ctx.approvalPolicy === 'never') {
@@ -229,13 +301,19 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
                   if (!deny || !allow) return cancelled;
                   const answer = await ask(request.toolCall.toolCallId, (request.toolCall.title || 'Antigravity tool permission') + '\n' +
                     JSON.stringify(request.toolCall.rawInput ?? {}), ['Deny once', 'Allow once']);
-                  if (!answer || signal.aborted) return cancelled;
+                  if (!answer || signal.aborted || idleController.signal.aborted) return cancelled;
                   if (answer === 'Allow once') {
-                    if (request.toolCall?.toolCallId) inFlightToolIds.add(request.toolCall.toolCallId);
+                    if (request.toolCall?.toolCallId) {
+                      inFlightToolIds.add(request.toolCall.toolCallId);
+                      if (request.toolCall.name === 'run_command' || request.toolCall.kind === 'execute') {
+                        inFlightRunCommandIds.add(request.toolCall.toolCallId);
+                      }
+                    }
                     return { outcome: { outcome: 'selected', optionId: allow.optionId } };
                   }
                   return { outcome: { outcome: 'selected', optionId: deny.optionId } };
                 } finally {
+                  lastContentAt = Date.now();
                   // Defer until after acpCheck flushes the permission reply to agy stdin.
                   setImmediate(() => {
                     openPermissions--;
@@ -245,8 +323,9 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
               },
             });
           } finally {
+            clearInterval(idleTimer);
             promptActive = false;
-            if (steer) steer.notify = null;
+            activeSteer.notify = null;
           }
           stopReason = reply.result.stopReason;
           if (typeof reply.result.usage?.totalTokens === 'number') {
@@ -259,10 +338,10 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
             cancelReason = 'budgetLimited';
             goal.abort(new Error('Gemini goal reached its token budget.'));
           }
-          const shouldSteer = !signal.aborted && Boolean(steer?.queue.length) &&
+          const shouldSteer = !signal.aborted && !idleController.signal.aborted && Boolean(activeSteer.queue.length) &&
             (steerController.signal.aborted || stopReason === 'end_turn');
           if (!shouldSteer) break;
-          const pending = steer.queue.splice(0);
+          const pending = activeSteer.queue.splice(0);
           stopReason = undefined;
           const nextPrompt = pending.flatMap(entry => entry.acpBlocks);
           if (nextPrompt.some(block => block.type === 'image') && !capabilities.promptCapabilities?.image) {
@@ -275,12 +354,16 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
           currentPrompt = nextPrompt;
         }
       } finally {
-        if (steer) steer.closed = true;
+        activeSteer.closed = true;
       }
     }, false, signal, [...(ctx.bypass ? ['--dangerously-skip-permissions'] : []), '--add-dir', skills.dir]);
   } catch (cause) { error = cause; }
-  finally { if (steer) steer.closed = true; }
-  apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
+  finally { activeSteer.closed = true; }
+  if (signal.aborted && cancelReason === 'idleTimeout') cancelReason = null;
+  const terminalStatus = signal.aborted || (stopReason === 'cancelled' && !idleEnded)
+    ? 'interrupted'
+    : error ? 'failed' : 'completed';
+  apply(endTurn(turn, terminalStatus, error, Date.now()));
   const acpTurn = turn;
   if (prompted) {
     const saved = record(turn);

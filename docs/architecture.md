@@ -641,6 +641,26 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   or goal guardrails) always preempts queued steers. Mutating `thread/queue/*`
   methods remain rejected during an active Gemini turn, while read-only
   `thread/queue/list` passes through.
+- During each Gemini `session/prompt` iteration (normal or `/goal`), the shim
+  also runs an idle check every 5 s against `lastContentAt` (updated only on
+  `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`,
+  and permission requests; metadata updates such as `usage_update` do not reset
+  it). When the iteration has received a `session/update`, no foreground tool
+  is in flight (a `run_command` kept `in_progress` by `agy` after a subsequent
+  model chunk is treated as backgrounded), no permission prompt is open, no
+  steer is queued, the outer `signal` is not aborted, and `now - lastContentAt`
+  reaches `CODEX_GEMINI_IDLE_MS` (default `180000`):
+  - On the first idle in a turn, the shim emits a `warning` and queues one
+    internal `[bridge]` check-in steer through `steer.queue` on the same
+    `agy acp` process.
+  - On a second idle in the same turn, the shim emits a `warning`, aborts
+    `idleController` (included in `AbortSignal.any` alongside the outer
+    `signal` and `steerController`, declining any racing permission request
+    without opening a modal) to send `session/cancel`, completes an ordinary
+    turn as `completed`, and passes `cancelReason: 'idleTimeout'` to
+    `classifyGoalEnd` for `/goal` turns (`paused`, `goalDirty: true`, with a
+    `/goal resume` warning). The idle timer clears in `finally`, and an outer
+    `signal` abort (Esc) always wins and keeps the turn `interrupted`.
 
 ### 3.7 Permissions and approvals
 

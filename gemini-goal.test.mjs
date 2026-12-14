@@ -16,12 +16,13 @@ import { toInjectItems } from './adapters/codex/project.mjs';
 
 test('buildGoalPrompt preserves $vars, paths, and multiline objectives verbatim for new and resumed goals', () => {
   const objective = 'Fix $HOME/app/foo.mjs\nStep 2: verify $PATH';
+  const note = '\n\nRun commands in the foreground and wait for them to finish. Background commands stop when this turn ends.';
   const fresh = buildGoalPrompt(objective, { resume: false });
-  assert.equal(fresh.acpText, '/goal ' + objective);
+  assert.equal(fresh.acpText, '/goal ' + objective + note);
   assert.equal(fresh.displayText, '/goal ' + objective);
 
   const resumed = buildGoalPrompt(objective, { resume: true });
-  assert.equal(resumed.acpText, '/goal Continue working toward the active thread goal:\n\n' + objective);
+  assert.equal(resumed.acpText, '/goal Continue working toward the active thread goal:\n\n' + objective + note);
   assert.equal(resumed.displayText, '/goal resume');
 });
 
@@ -253,6 +254,11 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
   assert.equal(verReq.status, 'paused');
   assert.equal(verReq.dirtySegment, true);
   assert.match(verReq.warning, /Verification Required/);
+
+  const idleOut = classifyGoalEnd({ id: 't1', status: 'completed', durationMs: 500, items: [] }, { cancelReason: 'idleTimeout' });
+  assert.equal(idleOut.status, 'paused');
+  assert.equal(idleOut.dirtySegment, true);
+  assert.equal(idleOut.warning, 'Gemini goal paused: no output after a check-in prompt. Use /goal resume to continue.');
 });
 
 test('projectGoal and accountUsageOffset enforce createdAt scoping, idempotency, and Unix-second updatedAt', () => {
