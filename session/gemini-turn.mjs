@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { acpPrompt } from '../adapters/agy/prompt.mjs';
+import { acpMcpServers } from '../adapters/agy/mcp.mjs';
 import { geminiSkills } from '../adapters/agy/skills.mjs';
 import { acpCheck } from '../adapters/agy/acp-check.mjs';
 import { assertResumable, exportConversation, importConversation } from '../adapters/agy/guard.mjs';
@@ -136,15 +137,25 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     segment = await openSegment(ctx, backend, lastTurn, ask, signal);
     if (segment.startedEmpty) warnings.push('Started with no earlier history.');
     signal.throwIfAborted();
+    const codexConfig = await ctx.call('config/read', { cwd: ctx.cwd, includeLayers: false });
+    const configuredMcp = codexConfig?.config?.mcp_servers ?? null;
     await acpCheck(backend.facts, homedir(), ctx.cwd, async (call, capabilities) => {
       if (prompt.some(block => block.type === 'image') && !capabilities.promptCapabilities?.image) {
         throw new Error('This Antigravity version does not accept images');
       }
+      const mcp = acpMcpServers(configuredMcp, {
+        http: Boolean(capabilities.mcpCapabilities?.http),
+        sse: Boolean(capabilities.mcpCapabilities?.sse),
+      });
+      for (const message of mcp.warnings) {
+        warnings.push(message);
+        emit('warning', { message });
+      }
       const cwd = ctx.cwd;
       if (segment.agyConversationId) {
         await assertResumable(segment.agyConversationId, { ...backend.facts, signal });
-        await call('session/load', { sessionId: segment.agyConversationId, cwd, mcpServers: [] });
-      } else segment.agyConversationId = (await call('session/new', { cwd, mcpServers: [] })).result.sessionId;
+        await call('session/load', { sessionId: segment.agyConversationId, cwd, mcpServers: mcp.servers });
+      } else segment.agyConversationId = (await call('session/new', { cwd, mcpServers: mcp.servers })).result.sessionId;
       const sessionId = segment.agyConversationId;
       await call('session/set_model', { sessionId, modelId: selection.acpModel });
       signal.throwIfAborted();
