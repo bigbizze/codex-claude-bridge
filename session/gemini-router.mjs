@@ -346,7 +346,10 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
           };
         }
         const acpTurn = outcome.acpTurn ?? outcome.turn;
-        const cancelReason = outcome.cancelReason ?? (active.userInterrupted && !outcome.error && acpTurn?.status === 'interrupted' ? 'userInterrupt' : null);
+        const cancelReason = outcome.cancelReason ?? (
+          active.userInterrupted && (!outcome.error || outcome.error === active.controller.signal.reason) && acpTurn?.status === 'interrupted'
+            ? 'userInterrupt' : null
+        );
         const classified = classifyGoalEnd(acpTurn, {
           stopReason: outcome.stopReason,
           usage: outcome.usage,

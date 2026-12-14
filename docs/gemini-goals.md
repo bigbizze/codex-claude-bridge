@@ -12,7 +12,7 @@ Non-goals:
 - No `gemini/*` model ever sent to `codex app-server` (section 3.2).
 - No shim-owned inter-turn continuation timer or unattended headless loop with zero UI clients attached (stays inside section 3.9's third-party ACP UI boundary and avoids `on-request` permission hangs).
 
-Mid-turn steering during a Gemini `/goal` turn is supported via `turn/steer`: the bridge waits for any in-flight tools or open permission prompts to finish, cancels the active `session/prompt`, emits the steered `userMessage` items, resets per-step guardrail fields (preserving `sawOutput: true` and `liveTokens`), and sends the steer as a plain follow-up `session/prompt` (no `/goal` prefix) on the same `agy acp` process so `agy`'s `GoalState` continues seamlessly. Press Esc to pause and sync immediately.
+Mid-turn steering during a Gemini `/goal` turn is supported via `turn/steer` on the active `agy acp` session (see `docs/architecture.md` section 3.6); press Esc to pause and sync immediately.
 
 ## 2. Verified spike facts
 
@@ -69,7 +69,7 @@ Consistent with `docs/architecture.md` section 2.1:
 
 **Single durable owner:** Codex `goals_1.sqlite` is always the durable source of truth for goal `objective`, `tokenBudget`, `createdAt`, and every non-active status (`paused`, `complete`, `blocked`, `usageLimited`, `budgetLimited`).
 
-`threads/<threadId>.json` (mode `0600`, atomic temp+rename under the thread writer lock) gains three minimal fields for state that Codex cannot hold:
+`threads/<threadId>.json` (mode `0600`, atomic temp+rename under the thread writer lock) gains minimal fields for state that Codex cannot hold:
 
 ```js
 // 1. On each segment record in state.segments[] (and on terminal checkpoint):
@@ -148,7 +148,7 @@ goalNoteFor?: string | null
 - **Before any bridge goal mutation:** run `recover(threadId)` (if `pendingSync` or `terminal` exists) and `reconcileGoalRun` (if stale `goalRun` exists). Reject if `syncInProgress(dir, threadId)`.
 - **While a Gemini turn is running (`running.has(threadId)` or `activatingGoals.has(threadId)`):**
   - If `running.get(threadId)?.isGoal && params.status === 'paused'`: abort `active.controller`, await `active.done`; if `params.objective != null || params.tokenBudget !== undefined` and no `pendingSync` exists after `active.done`, apply those edits via `thread/goal/set({ threadId, ...(params.objective != null && { objective: params.objective }), ...(params.tokenBudget !== undefined && { tokenBudget: params.tokenBudget }), status: 'paused', origin: 'automatic' })`; return `{ goal }` projected with `goalUsageOffset`.
-  - Any other `thread/goal/set` while a Gemini turn is running or activating: throw `'Finish or interrupt the active Gemini turn first (press Esc)'`; `routeCodex`'s single error boundary replies first, emits a numbered `[n] thread/goal/set: ...` `warning` notification on the requesting socket (so repeat rejections stay visible despite Codex TUI's `thread/goal/set failed in TUI` wrapper and post-`Esc` duplicate suppression), and logs to `bridge.log`.
+  - Any other `thread/goal/set` while a Gemini turn is running or activating: throw `'Finish or interrupt the active Gemini turn first (press Esc)'` (handled by `routeCodex`'s error boundary; see `docs/architecture.md` section 3.8).
 - **While idle and `!thread.choice` (native model):**
   - Pass through `thread/goal/set` to Backend A, and if `result.goal` matches `state.goalUsageOffset?.createdAt`, project the reply via `projectGoal` so cumulative usage stays visible.
 - **While idle and `thread.choice` is a Gemini model:**
@@ -175,9 +175,9 @@ goalNoteFor?: string | null
     - Forward `thread/goal/set` to Backend A with `origin: 'automatic'` (preventing spurious `<codex_internal_context>` `response_item` writes that would go unnoticed by `lastTurn`/`ledgerRevision`) and return `{ goal: projectGoal(result.goal, null, state.goalUsageOffset, Date.now()) }`.
 
 ### 5.4 `thread/goal/clear`
-- Reject while `running.has(threadId)`.
+- Reject while `running.has(threadId)` or `activatingGoals.has(threadId)`.
 - Run `recover(threadId)` and `reconcileGoalRun` if needed.
-- **Forward `thread/goal/clear` to Backend A first**; only after it succeeds, atomically clear `goalRun` and `goalUsageOffset` and return the result.
+- **Forward `thread/goal/clear` to Backend A first**; only after it succeeds, atomically clear `goalRun`, `goalUsageOffset`, and `goalNoteFor` and return the result.
 
 ### 5.5 State-based notification rewriting
 Store `activatingGoals` on `sharedGeminiRuntime` (`shared?.activatingGoals ?? new Set()`) so all shared-service subscribers observe activation state.
@@ -190,7 +190,7 @@ In `geminiRouting.notification(message)`:
 ### 5.6 Model switching, cold resume, and per-turn overrides
 - **Non-Gemini -> Gemini (`thread/settings/update` ONLY when `!thread.choice && isGemini(model)`):**
   - Query `thread/goal/get`. If `goal?.status === 'active'`:
-    - Check `thread/turns/list (limit: 1)`. If `inProgress`, reject with `'Finish or pause the active Codex goal before switching to Gemini'` (`routeCodex`'s error boundary emits the numbered `[n] thread/settings/update: ...` `warning` on the requesting socket).
+    - Check `thread/turns/list (limit: 1)`. If `inProgress`, reject with `'Finish or pause the active Codex goal before switching to Gemini'` (handled by `routeCodex`'s error boundary; see `docs/architecture.md` section 3.8).
     - If idle, pause Codex's goal via `thread/goal/set({ threadId, status: 'paused', origin: 'automatic' })` before acquiring `own()` and switching `thread.choice` to Gemini.
 - **Per-turn Gemini override on `turn/start` when `!thread.choice && isGemini(selected(params))`:**
   - Same active Codex goal check before starting the Gemini turn so Codex cannot race a native goal turn against an ad-hoc Gemini turn; if rejected, `start()` converts it into a failed turn (`turn/completed { status: 'failed' }`).
@@ -204,7 +204,7 @@ In `geminiRouting.notification(message)`:
   - After the Codex `thread/settings/update` call succeeds, if the Codex goal is `paused`, `state.goalUsageOffset?.createdAt === goal.createdAt`, and persisted `goalNoteFor` differs from `goalUsageOffset.lastAccountedTurnId`, inject one `developer` message via `thread/inject_items` summarizing the paused goal objective (first 200 characters) and Gemini usage (`tokensUsed`, `timeUsedSeconds`), then persist `goalNoteFor = goalUsageOffset.lastAccountedTurnId`. Because Codex does not store Gemini usage, this lets Claude and OpenAI see the paused goal state even though `get_goal` reports 0 usage. The note fires once per paused Gemini goal run (and again after a later `/goal resume` and pause), and `importableConversation` strips `developer` messages on re-import back into Gemini.
 
 ### 5.7 `/compact`, `thread/fork`, `thread/revert`, `thread/unsubscribe`, and shared detach
-- **`thread/compact/start`:** Reject with `'Finish or interrupt the active Gemini turn first'` when `running.get(threadId)?.isGoal` is true in **both** direct mode and shared mode (prevents direct-mode `/compact` from hanging indefinitely and blocking the per-thread queue ahead of `/goal pause`).
+- **`thread/compact/start`:** Reject with `'Finish or interrupt the active Gemini turn first (press Esc)'` when `running.get(threadId)?.isGoal` is true in **both** direct mode and shared mode (prevents direct-mode `/compact` from hanging indefinitely and blocking the per-thread queue ahead of `/goal pause`).
 - **`thread/fork`:**
   - Pass `Boolean(fork && params.deferGoalContinuation)` from `session/ledger-events.mjs:42` into `cutGeminiHistory`.
   - In `cutGeminiHistory` (`session/sync.mjs`): copy `goalUsageOffset` to the fork only when `deferGoalContinuation` is true (preserving `createdAt`); never copy `goalRun`; rebuild `goalDirty` segments via `exportConversation` -> drop `artifact` -> `importConversation` (falling back to `agyConversationId: undefined` on error).
@@ -245,9 +245,9 @@ On every `session/update` during a Gemini `/goal` turn, run pure `trackGoalUpdat
      - Reset `monitor.sawCompletedTool = false`, `monitor.stepText = ''`, `monitor.identicalZeroUsageChunks = 0`.
 5. **Live `tokenBudget` enforcement:** On each post-output `usage_update` with `used > 0`, add `used` to `monitor.liveTokens`. If `monitor.tokenBudget != null && (monitor.baseTokensUsed + monitor.liveTokens) >= monitor.tokenBudget`, return `cancelReason: 'budgetLimited'`.
 6. On any non-null `cancelReason`, the shell records `cancelReason` and aborts `controller` (`session/cancel`).
-7. **Idle check-in and idle timeout (both ordinary and `/goal` turns):** During each `session/prompt` iteration, the bridge tracks `lastContentAt` on content updates only (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, and permission requests; metadata updates such as `usage_update`, `session_info_update`, `available_commands_update`, and `config_option_update` do not reset it). Every 5 s, when the iteration has received a `session/update`, no foreground tool is in flight (including when `agy` keeps a backgrounded `run_command` `in_progress` after a subsequent model chunk), no permission prompt is open, no steer is queued, outer `signal` is not aborted, and `now - lastContentAt >= CODEX_GEMINI_IDLE_MS` (default `180000`):
+7. **Idle check-in and idle timeout (both ordinary and `/goal` turns):** During each `session/prompt` iteration, the bridge tracks `lastContentAt` on content updates only (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, and permission requests; metadata updates such as `usage_update`, `session_info_update`, `available_commands_update`, and `config_option_update` do not reset it). Every 5 s (or `idleMs / 2` when shorter), when the iteration has received a `session/update` (or a check-in has already been sent, so the second idle also fires when the check-in prompt sends nothing), no foreground tool is in flight (including when `agy` keeps a backgrounded `run_command` `in_progress` after a subsequent model chunk), no permission prompt is open, no steer is queued, outer `signal` is not aborted, and `now - lastContentAt >= CODEX_GEMINI_IDLE_MS` (default `180000`):
    - **First idle in the turn:** emits `warning` (`Gemini produced no output for <n>s. It may be waiting on a background command. Sending it a check-in prompt.`) and queues one internal `[bridge]` steer through `steer.queue`, reusing the in-process steer loop.
-   - **Second idle in the same turn:** emits `warning` (`Gemini is still idle after a check-in. Ending the turn.`), aborts the prompt with `idleController` (`session/cancel`), completes an ordinary turn as `completed`, and passes `cancelReason: 'idleTimeout'` to `classifyGoalEnd` for a `/goal` turn (`paused`, `dirtySegment: true`, with the `/goal resume` warning). Outer `signal` (Esc) always wins and stays `interrupted`.
+   - **Second idle in the same turn:** emits `warning` (`Gemini is still idle after a check-in. Ending the turn.`), closes `steer`, records `cancelReason = 'idleTimeout'`, aborts the prompt with `promptController` (`session/cancel`), completes an ordinary turn as `completed`, and passes `cancelReason: 'idleTimeout'` to `classifyGoalEnd` for a `/goal` turn (`paused`, `dirtySegment: true`, with the `/goal resume` warning). Outer `signal` (Esc) always wins and stays `interrupted`.
 
 ### 6.3 Long-turn checkpoint throttling and chunked sync
 - **Checkpoint throttling:** For `isGoal: true` turns, call `checkpoint()` (persisting both `terminal` with `goalDirty: true` and `goalRun.liveTokens`) on the first checkpoint, on every post-output `usage_update`, and on `item/completed` events throttled to at most once every 5 seconds -- never on every streamed `agent_message_chunk` delta.
