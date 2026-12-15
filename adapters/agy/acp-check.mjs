@@ -32,18 +32,27 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
   async function call(method, params, live) {
     const id = ++sequence;
     const updates = [];
-    const timer = !live && setTimeout(() => { failure = new Error('Antigravity timeout: ' + method); agent.kill('SIGKILL'); },
-      method === 'session/prompt' ? 90000 : 20000);
+    const startupMs = ['session/new', 'session/load'].includes(method) && params?.mcpServers?.length ? 60000 : 20000;
     let cancelTimer;
+    function terminate(reason) {
+      clearTimeout(timer);
+      failure = reason;
+      agent.kill('SIGTERM');
+      if (!cancelTimer && agent.exitCode === null && agent.signalCode === null) {
+        cancelTimer = setTimeout(() => agent.kill('SIGKILL'), 1500);
+      }
+    }
+    const timer = !live && setTimeout(() => terminate(new Error('Antigravity timeout: ' + method)),
+      method === 'session/prompt' ? 90000 : startupMs);
     const callSignal = live?.signal ?? signal;
     function cancel() {
+      clearTimeout(timer);
       if (!live || agent.stdin.destroyed || agent.stdin.writableEnded) {
-        failure = callSignal.reason;
-        agent.kill('SIGKILL');
+        terminate(callSignal.reason);
         return;
       }
       agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: params.sessionId } }) + '\n');
-      cancelTimer = setTimeout(() => agent.kill('SIGKILL'), 15000);
+      if (!cancelTimer) cancelTimer = setTimeout(() => agent.kill('SIGKILL'), 15000);
     }
     try {
       callSignal?.throwIfAborted();

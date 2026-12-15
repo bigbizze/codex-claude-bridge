@@ -13,6 +13,11 @@ function textOf(parts) {
   return parts.map(part => part.text).join('');
 }
 
+function toolResultText(parts) {
+  if (!parts.some(part => part.kind === 'image')) return textOf(parts);
+  return parts.map(part => (part.kind === 'image' ? '[image omitted]' : textOf([part]))).filter(Boolean).join('\n');
+}
+
 function mediaOf(part) {
   const image = parseImageData(part.url);
   if (!image) throw new Error('Antigravity import requires base64 image data');
@@ -89,7 +94,7 @@ export function planImport(history) {
     } else if (entry.kind === 'tool_result') {
       const call = calls.get(entry.callId);
       if (!call || answered.has(entry.callId)) throw new Error('Unpaired or duplicate tool result');
-      const text = textOf(entry.content);
+      const text = toolResultText(entry.content);
       result(call, entry.isError && !text ? unknownOutcome : text, entry.isError);
     } else throw new Error('Unsupported Antigravity import entry: ' + entry.kind);
   }

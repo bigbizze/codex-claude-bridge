@@ -156,7 +156,9 @@ test('real Codex resumes an oversized Claude thread, recovers compaction 429 on 
     assert.equal(meta.request_kind, 'compaction');
     assert.equal(meta.compaction.reason, 'model_downshift');
     assert.match(JSON.stringify(claudeRequests[1]), /GEMINI-TOOL-63/);
-    assert.equal(openaiRequests[0].input.filter(item => item.call_id === 'gemini-call').length, 2);
+    assert.equal(openaiRequests[0].input.filter(item => item.call_id === 'gemini-call').length, 0);
+    assert.equal(openaiRequests[0].input.filter(item => item.type === 'message' && item.role === 'assistant' &&
+      item.content?.some(part => part.text?.includes('[Gemini tool call: read_file]') && part.text?.includes('GEMINI-TOOL-63'))).length, 1);
     assert.match(JSON.stringify(openaiRequests[1].input), /GEMINI-TOOL-63/);
     assert.deepEqual([...new Set(endpoints)], ['/v1/responses']);
     await client.close();

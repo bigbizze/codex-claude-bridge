@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { beginTurn, applyUpdate, endTurn } from './adapters/agy/events.mjs';
+import { appendUserMessage, applyUpdate, beginTurn, endTurn } from './adapters/agy/events.mjs';
 import { displayRecord } from './session/timeline.mjs';
 
 const run = { toolCallId: 'c1', name: 'run_command', kind: 'execute', title: 'git status -sb',
@@ -43,4 +43,31 @@ test('agy shell and read calls become command items with their command and outpu
   const saved = displayRecord(huge, 'gemini/gemini-4-neon').turn;
   assert.ok(saved.items[0].aggregatedOutput.length < 66000);
   assert.ok(saved.items[0].aggregatedOutput.endsWith('\n[Tool output truncated in saved history.]'));
+});
+
+test('appendUserMessage closes an open agentMessage and echoes clientId on the new userMessage', () => {
+  let turn = beginTurn('t1', [{ type: 'text', text: 'first' }], 'u1', 10, 'c0');
+  turn = applyUpdate(turn, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } }, 'a1', 20).turn;
+
+  const firstSteer = appendUserMessage(turn, [{ type: 'text', text: 'steer 1' }], 'u2', 30, 'c1');
+  assert.deepEqual(firstSteer.events.map(e => [e.method, e.params.item.id, e.params.item.clientId ?? null]), [
+    ['item/completed', 'a1', null],
+    ['item/started', 'u2', 'c1'],
+    ['item/completed', 'u2', 'c1'],
+  ]);
+  assert.equal(firstSteer.turn.items[1].completedAtMs, 30);
+  assert.deepEqual(firstSteer.turn.items[2], {
+    type: 'userMessage',
+    id: 'u2',
+    clientId: 'c1',
+    content: [{ type: 'text', text: 'steer 1' }],
+    startedAtMs: 30,
+    completedAtMs: 30,
+  });
+
+  const secondSteer = appendUserMessage(firstSteer.turn, [{ type: 'text', text: 'steer 2' }], 'u3', 40);
+  assert.deepEqual(secondSteer.events.map(e => [e.method, e.params.item.id, e.params.item.clientId]), [
+    ['item/started', 'u3', null],
+    ['item/completed', 'u3', null],
+  ]);
 });

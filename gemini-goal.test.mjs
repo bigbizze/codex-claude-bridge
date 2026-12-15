@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   accountUsageOffset,
+  buildGoalPauseNote,
   buildGoalPrompt,
   classifyGoalEnd,
   createGoalMonitor,
   parseGoalMarkers,
   planInjectBatches,
   projectGoal,
+  resetGoalStepOnSteer,
   stripCodeForMarkers,
   trackGoalUpdate,
 } from './session/gemini-goal.mjs';
@@ -15,12 +17,13 @@ import { toInjectItems } from './adapters/codex/project.mjs';
 
 test('buildGoalPrompt preserves $vars, paths, and multiline objectives verbatim for new and resumed goals', () => {
   const objective = 'Fix $HOME/app/foo.mjs\nStep 2: verify $PATH';
+  const note = '\n\nRun commands in the foreground and wait for them to finish. Background commands stop when this turn ends.';
   const fresh = buildGoalPrompt(objective, { resume: false });
-  assert.equal(fresh.acpText, '/goal ' + objective);
+  assert.equal(fresh.acpText, '/goal ' + objective + note);
   assert.equal(fresh.displayText, '/goal ' + objective);
 
   const resumed = buildGoalPrompt(objective, { resume: true });
-  assert.equal(resumed.acpText, '/goal Continue working toward the active thread goal:\n\n' + objective);
+  assert.equal(resumed.acpText, '/goal Continue working toward the active thread goal:\n\n' + objective + note);
   assert.equal(resumed.displayText, '/goal resume');
 });
 
@@ -252,6 +255,25 @@ test('classifyGoalEnd handles markers, code spans, tool items, budget, quota, an
   assert.equal(verReq.status, 'paused');
   assert.equal(verReq.dirtySegment, true);
   assert.match(verReq.warning, /Verification Required/);
+
+  const idleOut = classifyGoalEnd({ id: 't1', status: 'completed', durationMs: 500, items: [] }, { cancelReason: 'idleTimeout' });
+  assert.equal(idleOut.status, 'paused');
+  assert.equal(idleOut.dirtySegment, true);
+  assert.equal(idleOut.warning, 'Gemini goal paused: no output after a check-in prompt. Use /goal resume to continue.');
+
+  const userInt = classifyGoalEnd(
+    { id: 't1', status: 'interrupted', durationMs: 12000, items: [] },
+    { cancelReason: 'userInterrupt', usage: { totalTokens: 250 }, baseTokensUsed: 400, baseTimeUsedSeconds: 63 },
+  );
+  assert.equal(userInt.status, 'paused');
+  assert.equal(userInt.dirtySegment, true);
+  assert.equal(userInt.warning, 'Gemini goal paused (650 tokens, 1m15s). Use /goal resume to continue.');
+
+  const longObjective = 'A'.repeat(230);
+  assert.equal(
+    buildGoalPauseNote({ objective: longObjective }, { tokensUsed: 900, timeUsedSeconds: 125 }),
+    `Goal state: a Gemini goal on this thread is paused. Objective: ${'A'.repeat(200)}. Gemini used 900 tokens over 2m05s. The get_goal tool does not include Gemini usage because Codex does not store it. Use /goal resume to continue the goal.`,
+  );
 });
 
 test('projectGoal and accountUsageOffset enforce createdAt scoping, idempotency, and Unix-second updatedAt', () => {
@@ -310,15 +332,17 @@ test('planInjectBatches keeps answered call/result pairs together, splits unansw
     assistant(4, 'done'),
   ];
   const project = batch => toInjectItems({ version: 1, scope: 'request', source: { format: 'agy-steps', value: [] }, entries: batch });
-  const batches = planInjectBatches(0, 5, entries, project, { maxItems: 2, maxBytes: 1024 * 1024 });
+  const batches = planInjectBatches(0, 5, entries, project, { maxItems: 1, maxBytes: 1024 * 1024 });
   assert.equal(batches.length, 4);
   // Batch 0: step 0 (user, 1 item)
   assert.deepEqual([batches[0].start, batches[0].end, batches[0].final], [0, 1, false]);
-  // Batch 1: steps 1-2 kept together (call c1 + result c1, 2 items)
+  // Batch 1: steps 1-2 kept together (call c1 + result c1 projected as 1 assistant text message)
   assert.deepEqual([batches[1].start, batches[1].end, batches[1].final], [1, 3, false]);
-  assert.deepEqual(batches[1].items.map(i => i.type), ['function_call', 'function_call_output']);
-  // Batch 2: step 3 (unanswered call c2 projects to function_call + unknownOutcome output, 2 items)
+  assert.deepEqual(batches[1].items.map(i => [i.type, i.role]), [['message', 'assistant']]);
+  assert.match(batches[1].items[0].content[0].text, /Result \(ok\): content-1/);
+  // Batch 2: step 3 (unanswered call c2 projected as 1 assistant text message with unknown outcome guidance)
   assert.deepEqual([batches[2].start, batches[2].end, batches[2].final], [3, 4, false]);
+  assert.match(batches[2].items[0].content[0].text, /Result \(unknown\): Execution ended without confirmation\. Verify the current state before retrying\./);
   // Batch 3: step 4 (assistant, 1 item) -- split after unanswered call succeeded
   assert.deepEqual([batches[3].start, batches[3].end, batches[3].final], [4, 5, true]);
 
@@ -340,4 +364,43 @@ test('classifyGoalEnd explains a goal that stopped to ask a question', () => {
   assert.equal(classifyGoalEnd(turn, { stopReason: 'max_tokens' }).warning, null);
   const completedAsk = { ...turn, items: [{ type: 'dynamicToolCall', tool: 'ask_question', status: 'completed' }, turn.items[1]] };
   assert.equal(classifyGoalEnd(completedAsk, { stopReason: 'end_turn' }).warning, null);
+});
+
+test('resetGoalStepOnSteer and classifyGoalEnd preserve liveTokens across steered prompts', () => {
+  let m = createGoalMonitor(200, 1000);
+  m = trackGoalUpdate(m, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'idle step' } }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 100 }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'tool_call', toolCallId: 't1', status: 'in_progress' }).monitor;
+  m = trackGoalUpdate(m, { sessionUpdate: 'usage_update', used: 50 }).monitor;
+  assert.equal(m.idleSteps, 1);
+  assert.equal(m.deferredIdleCheck, true);
+  assert.equal(m.liveTokens, 150);
+
+  const reset = resetGoalStepOnSteer(m);
+  assert.deepEqual(reset, {
+    baseTokensUsed: 200,
+    tokenBudget: 1000,
+    sawOutput: true,
+    stepText: '',
+    lastChunk: '',
+    identicalZeroUsageChunks: 0,
+    pendingToolIds: [],
+    deferredToolIds: [],
+    sawCompletedTool: false,
+    deferredIdleCheck: false,
+    idleSteps: 0,
+    liveTokens: 150,
+  });
+
+  // Subsequent prompt's first usage_update before any chunk is counted because sawOutput stays true.
+  const next = trackGoalUpdate(reset, { sessionUpdate: 'usage_update', used: 75 });
+  assert.equal(next.monitor.liveTokens, 225);
+
+  // Prompt 1's partial usage must not mask higher Prompt 2 liveTokens when Prompt 2 fails.
+  const failed = classifyGoalEnd(
+    { id: 't1', status: 'failed', durationMs: 2000, items: [] },
+    { usage: { totalTokens: 100 }, liveTokens: 250, baseTokensUsed: 800, tokenBudget: 1000, error: new Error('acp failed') },
+  );
+  assert.equal(failed.tokensDelta, 250);
+  assert.equal(failed.status, 'budgetLimited');
 });

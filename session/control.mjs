@@ -16,7 +16,7 @@ export async function openRunWriter(nativePath, threadId) {
     const message = JSON.parse(data);
     if (message.method || message.id === undefined) return;
     const request = pending.get(message.id);
-    if (message.error) request?.reject(new Error(message.error.message));
+    if (message.error) request?.reject(Object.assign(new Error(message.error.message), { code: message.error.code, data: message.error.data }));
     else request?.resolve(message.result);
   });
   async function call(method, params) {

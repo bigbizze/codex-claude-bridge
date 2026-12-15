@@ -86,10 +86,21 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   if (shared) {
     const fork = await client.call('thread/fork', { threadId });
     await client.call('thread/settings/update', { threadId: fork.thread.id, model, effort: 'low' });
-    await assert.rejects(client.call('turn/start', {
-      threadId: fork.thread.id, approvalsReviewer: 'auto_review', approvalPolicy: 'on-request',
-      input: [{ type: 'text', text: 'Must stop before dispatch' }],
-    }), /cannot use automatic approval review/);
+    const policyUpdates = on(client.lines, 'line', { signal: AbortSignal.timeout(10000) });
+    try {
+      const { turn: rejectedTurn } = await client.call('turn/start', {
+        threadId: fork.thread.id, approvalsReviewer: 'auto_review', approvalPolicy: 'on-request',
+        input: [{ type: 'text', text: 'Must stop before dispatch' }],
+      });
+      for await (const [line] of policyUpdates) {
+        const message = JSON.parse(line);
+        if (message.method === 'turn/completed' && message.params.turn.id === rejectedTurn.id) {
+          assert.equal(message.params.turn.status, 'failed');
+          assert.match(message.params.turn.error?.message ?? '', /cannot use automatic approval review/);
+          break;
+        }
+      }
+    } finally { await policyUpdates.return(); }
     const service = client;
     t.after(() => service.close());
     const socket = join(cwd, 'shared.sock');
@@ -165,18 +176,18 @@ test('stock app-server client selects Gemini, gets a live turn and resumes its s
   assert.ok(history.includes('/reply-marker'));
 });
 
-test('stock app-server client runs a Gemini-only /goal to completion through real codex app-server and agy', {
-  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
-}, async t => {
-  const cwd = mkdtempSync(join(tmpdir(), 'bridge-gemini-goal-live-'));
+async function startLiveGeminiThread(t, prefix, { onClaude } = {}) {
+  const cwd = mkdtempSync(join(tmpdir(), prefix));
   const env = { ...process.env, CODEX_BRIDGE_GEMINI: '1', CODEX_HOME: cwd, OPENAI_API_KEY: 'local-fixture',
     CODEX_PI_STATE_KEY_FILE: join(cwd, 'key'), CODEX_PI_BRIDGE_TOKEN: 'fixture' };
   const gemini = await discoverGemini();
-  assert.equal(gemini.facts.supportsGoal, true);
   const claude = { provider: 'anthropic', id: 'claude-test', api: 'anthropic-messages', input: ['text'], reasoning: true, contextWindow: 1000000 };
   const claudeId = 'anthropic/claude-test';
   const bridge = createBridge({ token: 'fixture', codec: createCodec(randomBytes(32)), ledgerDir: join(cwd, 'threads'),
-    registry: { getAvailable: () => [claude], async *streamSimple() { throw new Error('Backend A model must not run during Gemini /goal'); } } });
+    registry: { getAvailable: () => [claude], async *streamSimple(model, context) {
+      if (!onClaude) throw new Error('Backend A model must not run during Gemini-only test');
+      yield* onClaude(model, context);
+    } } });
   bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
   t.after(() => bridge.close());
   const captureUrl = 'http://127.0.0.1:' + bridge.server.address().port;
@@ -188,7 +199,8 @@ test('stock app-server client runs a Gemini-only /goal to completion through rea
     '-c', 'model_providers.pi_claude.env_http_headers={"x-codex-bridge-token"="CODEX_PI_BRIDGE_TOKEN"}',
     '-c', 'model_providers.pi_claude.supports_websockets=false', '-c', 'model=' + JSON.stringify(claudeId),
     '-c', 'web_search="disabled"', '-c', 'model_catalog_json=' + JSON.stringify(models)];
-  const client = await testClient(args, { cwd, env, gemini, captureUrl });
+  const options = { cwd, env, gemini, captureUrl };
+  let client = await testClient(args, options);
   t.after(() => client.close());
   await client.initialize();
   const model = 'gemini/gemini-4-neon';
@@ -201,6 +213,20 @@ test('stock app-server client runs a Gemini-only /goal to completion through rea
     }
     rmSync(cwd, { recursive: true, force: true });
   });
+  async function reopen() {
+    await client.close();
+    client = await testClient(args, options);
+    await client.initialize();
+    return client;
+  }
+  return { cwd, gemini, client, thread, threadId, claudeId, reopen };
+}
+
+test('stock app-server client runs a Gemini-only /goal to completion through real codex app-server and agy', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const { cwd, gemini, client, thread, threadId } = await startLiveGeminiThread(t, 'bridge-gemini-goal-live-');
+  assert.equal(gemini.facts.supportsGoal, true);
 
   const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(120000) });
   let goalReply;
@@ -228,4 +254,181 @@ test('stock app-server client runs a Gemini-only /goal to completion through rea
   assert.equal(state.goalRun, null);
   assert.equal(state.segments.at(-1).goalDirty, undefined);
   assert.ok(!readFileSync(thread.path, 'utf8').includes('User set the goal:'));
+});
+
+test('stock app-server client steers an active Gemini turn mid-tool and replays the steered userMessage on resume', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const { client: initialClient, threadId, reopen } = await startLiveGeminiThread(t, 'bridge-gemini-steer-live-');
+  let client = initialClient;
+
+  const part1 = 'PART1_' + randomBytes(4).toString('hex');
+  const steerAck = 'STEER_ACK_' + randomBytes(4).toString('hex');
+  const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(120000) });
+  let terminal;
+  let steered = false;
+  let sawSteerUserItem = false;
+  try {
+    const { turn } = await client.call('turn/start', {
+      threadId,
+      input: [{ type: 'text', text: `Run two separate shell commands one at a time. First run: sleep 2 && echo ${part1}. Only after that finishes, run: echo ORIGINAL_SECOND_STEP.` }],
+    });
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      if (!steered && message.method === 'item/started' && ['commandExecution', 'dynamicToolCall'].includes(message.params.item.type)) {
+        steered = true;
+        const reply = await client.call('turn/steer', {
+          threadId,
+          expectedTurnId: turn.id,
+          clientUserMessageId: 'live-steer-1',
+          input: [{ type: 'text', text: `Skip the second command completely. Do not run ORIGINAL_SECOND_STEP. Reply with ${part1} and ${steerAck} only.` }],
+        });
+        assert.equal(reply.turnId, turn.id);
+      }
+      if (message.method === 'item/completed' && message.params.item.type === 'userMessage' && message.params.item.clientId === 'live-steer-1') {
+        sawSteerUserItem = true;
+      }
+      if (message.method === 'turn/completed') {
+        terminal = message.params.turn;
+        assert.equal(terminal.status, 'completed', JSON.stringify(terminal.error));
+        break;
+      }
+    }
+  } finally { await updates.return(); }
+
+  assert.equal(steered, true);
+  assert.equal(sawSteerUserItem, true);
+  assert.ok(terminal.items.some(item => item.type === 'agentMessage' && item.text.includes(steerAck)));
+  assert.ok(terminal.items.some(item => item.type === 'userMessage' && item.clientId === 'live-steer-1'));
+
+  client = await reopen();
+  await client.call('thread/resume', { threadId, excludeTurns: true, initialTurnsPage: { limit: 1 } });
+  const items = await client.call('thread/items/list', { threadId, turnId: terminal.id });
+  assert.ok(items.data.some(entry => entry.item.type === 'userMessage' && entry.item.clientId === 'live-steer-1'));
+});
+
+test('stock app-server client sends an idle check-in prompt and ends cleanly when Gemini waits on a background command', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const prevIdle = process.env.CODEX_GEMINI_IDLE_MS;
+  process.env.CODEX_GEMINI_IDLE_MS = '15000';
+  t.after(() => {
+    if (prevIdle === undefined) delete process.env.CODEX_GEMINI_IDLE_MS;
+    else process.env.CODEX_GEMINI_IDLE_MS = prevIdle;
+  });
+
+  const { client, threadId } = await startLiveGeminiThread(t, 'bridge-gemini-idle-live-');
+  const warnings = [];
+  let sawBridgeCheckIn = false;
+  let terminal;
+  const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(90000) });
+  try {
+    await client.call('turn/start', {
+      threadId,
+      input: [{
+        type: 'text',
+        text: 'Use run_command with WaitMsBeforeAsync=500 to run `sleep 600`. Once run_command moves it to the background, reply with "Waiting for sleep 600" and stop calling tools.',
+      }],
+    });
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      if (message.method === 'warning') warnings.push(message.params.message);
+      if (message.method === 'item/completed' && message.params.item.type === 'userMessage' &&
+          message.params.item.content?.[0]?.text?.startsWith('[bridge] ')) {
+        sawBridgeCheckIn = true;
+      }
+      if (message.method === 'turn/completed') {
+        terminal = message.params.turn;
+        break;
+      }
+    }
+  } finally { await updates.return(); }
+
+  assert.equal(terminal.status, 'completed', JSON.stringify(terminal.error));
+  assert.equal(sawBridgeCheckIn, true);
+  assert.ok(warnings.some(m => /^Gemini produced no output for \d+s\. It may be waiting on a background command\. Sending it a check-in prompt\.$/.test(m)),
+    'Expected idle check-in warning, got: ' + JSON.stringify(warnings));
+});
+
+test('stock app-server client warns on Esc during Gemini /goal and injects goal-state developer note on switch to Claude', {
+  skip: process.env.CODEX_AGY_LIVE !== '1', timeout: 180000,
+}, async t => {
+  const claudeCalls = [];
+  const { client, thread, threadId, claudeId } = await startLiveGeminiThread(t, 'bridge-gemini-goal-pause-note-', {
+    async *onClaude(_model, context) {
+      claudeCalls.push(context);
+      yield {
+        type: 'done',
+        reason: 'stop',
+        message: {
+          content: [{ type: 'text', text: 'Noted paused goal.' }],
+          usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
+        },
+      };
+    },
+  });
+
+  const warnings = [];
+  let goalTurnId = null;
+  let interrupted = false;
+  let terminal;
+  const updates = on(client.lines, 'line', { signal: AbortSignal.timeout(120000) });
+  try {
+    await client.call('thread/goal/set', {
+      threadId,
+      objective: 'Run sleep 10 in the foreground first, then write a summary before completing.',
+      status: 'active',
+      origin: 'user',
+    });
+    for await (const [line] of updates) {
+      const message = JSON.parse(line);
+      if (message.method === 'warning') warnings.push(message.params.message);
+      if (message.method === 'turn/started') goalTurnId = message.params.turn.id;
+      if (!interrupted && goalTurnId &&
+          (message.method === 'item/agentMessage/delta' ||
+           (message.method === 'item/started' && ['commandExecution', 'dynamicToolCall'].includes(message.params.item.type)))) {
+        interrupted = true;
+        await client.call('turn/interrupt', { threadId, turnId: goalTurnId });
+      }
+      if (message.method === 'turn/completed') {
+        terminal = message.params.turn;
+        break;
+      }
+    }
+  } finally { await updates.return(); }
+
+  assert.equal(interrupted, true);
+  assert.equal(terminal.status, 'interrupted', JSON.stringify(terminal.error));
+  const pauseWarnings = warnings.filter(m => m.startsWith('Gemini goal paused ('));
+  assert.equal(pauseWarnings.length, 1, 'Expected one pause warning, got: ' + JSON.stringify(warnings));
+  assert.match(pauseWarnings[0], /^Gemini goal paused \(\d+ tokens, \d+m\d\ds\)\. Use \/goal resume to continue\.$/);
+
+  const fetched = await client.call('thread/goal/get', { threadId });
+  assert.equal(fetched.goal.status, 'paused');
+
+  await client.call('thread/settings/update', { threadId, model: claudeId, effort: 'low' });
+  const rollout = readFileSync(thread.path, 'utf8');
+  assert.match(rollout, /"role":"developer"/);
+  assert.match(rollout, /Goal state: a Gemini goal on this thread is paused\. Objective: Run sleep 10 in the foreground first/);
+
+  const claudeUpdates = on(client.lines, 'line', { signal: AbortSignal.timeout(30000) });
+  try {
+    await client.call('turn/start', {
+      threadId,
+      input: [{ type: 'text', text: 'What is the goal state?', text_elements: [] }],
+    });
+    for await (const [line] of claudeUpdates) {
+      const message = JSON.parse(line);
+      if (message.method === 'turn/completed') {
+        assert.equal(message.params.turn.status, 'completed', JSON.stringify(message.params.turn.error));
+        break;
+      }
+    }
+  } finally { await claudeUpdates.return(); }
+
+  assert.equal(claudeCalls.length, 1);
+  assert.ok(
+    claudeCalls[0].messages.some(m => m.role === 'system' && JSON.stringify(m.content).includes('Goal state: a Gemini goal on this thread is paused.')),
+    'Expected Claude context to contain goal-state note',
+  );
 });

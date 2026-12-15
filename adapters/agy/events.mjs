@@ -22,6 +22,14 @@ function closeMessage(items, now, events) {
   return [...items.slice(0, -1), item];
 }
 
+export function appendUserMessage(turn, input, itemId, now, clientId = null) {
+  const events = [];
+  const item = { type: 'userMessage', id: itemId, clientId, content: input, startedAtMs: now, completedAtMs: now };
+  const items = [...closeMessage(turn.items, now, events), item];
+  events.push(event('started', item, now), event('completed', item, now));
+  return { turn: { ...turn, items }, events };
+}
+
 function commandFor(update, cwd) {
   const input = update.rawInput ?? {};
   const effectiveCwd = typeof cwd === 'string' ? cwd : '';

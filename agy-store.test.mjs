@@ -93,6 +93,25 @@ test('planImport projects goal_objective, agent_message, failed run_command repl
   assert.equal(exported.entries[0].arguments.value, '{}');
 });
 
+test('planImport replaces image parts in tool_result with a text placeholder while still rejecting unknown parts', () => {
+  const image = { kind: 'image', url: 'data:image/png;base64,AA==' };
+  const plan = planImport(history([
+    { kind: 'tool_call', callId: 'c1', name: 'browser_take_screenshot', arguments: { encoding: 'json', value: '{}' } },
+    { kind: 'tool_result', callId: 'c1', isError: false, content: [{ kind: 'text', text: 'Screenshot taken' }, image] },
+    { kind: 'tool_call', callId: 'c2', name: 'browser_take_screenshot', arguments: { encoding: 'json', value: '{}' } },
+    { kind: 'tool_result', callId: 'c2', isError: false, content: [image] },
+  ]));
+  assert.equal(plan.steps[1].generic.result.result, 'Screenshot taken\n[image omitted]');
+  assert.equal(plan.replay[0].text, 'Screenshot taken\n[image omitted]');
+  assert.equal(plan.steps[3].generic.result.result, '[image omitted]');
+  assert.equal(plan.replay[1].text, '[image omitted]');
+
+  assert.throws(() => planImport(history([
+    { kind: 'tool_call', callId: 'c3', name: 'browser_take_screenshot', arguments: { encoding: 'json', value: '{}' } },
+    { kind: 'tool_result', callId: 'c3', isError: false, content: [image, { kind: 'opaque' }] },
+  ])), /requires text/);
+});
+
 test('acpCheck preserves ACP error code/data and buffers pre-reply session/update for waitUpdate', { timeout: 4000 }, async t => {
   const cwd = workspace(t);
   const binary = join(cwd, 'fake-agy-updates');
@@ -189,10 +208,13 @@ test('installed agy runs /goal, disarms GoalState after cancel + failed run_comm
     }, true, undefined, ['--dangerously-skip-permissions']);
   });
 
-test('interrupt stops a pending ACP setup request', { timeout: 4000 }, async t => {
+test('interrupt stops a pending ACP setup request with SIGTERM before SIGKILL', { timeout: 4000 }, async t => {
   const cwd = workspace(t);
   const binary = join(cwd, 'fake-agy');
+  const marker = join(cwd, 'signal.txt');
   const source = `#!/usr/bin/env node
+    const fs = require('node:fs');
+    process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(marker)}, 'SIGTERM'); process.exit(0); });
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
       const {method, id} = JSON.parse(line);
       if (method === 'initialize') console.log(JSON.stringify({id, result:{protocolVersion:1, agentCapabilities:{loadSession:true, promptCapabilities:{image:true}}}}));
@@ -206,4 +228,5 @@ test('interrupt stops a pending ACP setup request', { timeout: 4000 }, async t =
     controller.abort(new Error('fixture interrupted'));
     return setup;
   }, false, controller.signal), /fixture interrupted/);
+  assert.equal(readFileSync(marker, 'utf8'), 'SIGTERM');
 });

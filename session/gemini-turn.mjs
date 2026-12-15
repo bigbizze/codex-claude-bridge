@@ -2,16 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { acpPrompt } from '../adapters/agy/prompt.mjs';
+import { acpMcpServers } from '../adapters/agy/mcp.mjs';
 import { geminiSkills } from '../adapters/agy/skills.mjs';
 import { acpCheck } from '../adapters/agy/acp-check.mjs';
 import { assertResumable, exportConversation, importConversation } from '../adapters/agy/guard.mjs';
-import { applyUpdate, endTurn } from '../adapters/agy/events.mjs';
+import { appendUserMessage, applyUpdate, endTurn } from '../adapters/agy/events.mjs';
 import { captureHistory } from './capture.mjs';
 import { prepareSyncThread, readState, recoverSync, syncGeminiTurn, threadName, updateThreadState } from './sync.mjs';
 import { ledgerRevision } from './ledger.mjs';
 import { syncKey } from '../adapters/codex/project.mjs';
 import { displayRecord } from './timeline.mjs';
-import { createGoalMonitor, trackGoalUpdate } from './gemini-goal.mjs';
+import { createGoalMonitor, resetGoalStepOnSteer, trackGoalUpdate } from './gemini-goal.mjs';
 
 export async function recoverTerminal(ctx) {
   await recoverSync(ctx);
@@ -79,8 +80,21 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
   }
 }
 
-export async function runGeminiTurn(ctx, backend, selection, initial, signal, emit, ask, goal = null) {
-  let turn = initial, segment, lastTurn, error, stopReason, usage, cancelReason = null, syncFailed = false, prompted = false;
+const defaultIdleMs = 180000;
+const contentUpdates = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update']);
+
+function geminiIdleMs() {
+  const raw = process.env.CODEX_GEMINI_IDLE_MS;
+  if (raw === undefined || raw === '') return defaultIdleMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultIdleMs;
+}
+
+export async function runGeminiTurn(ctx, backend, selection, initial, signal, emit, ask, goal = null, steer) {
+  const idleMs = geminiIdleMs();
+  const idleCheckMs = Math.min(5000, Math.max(10, Math.floor(idleMs / 2)));
+  let turn = initial, segment, lastTurn, error, stopReason, usage = null, cancelReason = null, syncFailed = false, prompted = false;
+  let idleCheckIns = 0;
   let monitor = goal ? createGoalMonitor(goal.baseTokensUsed ?? 0, goal.tokenBudget ?? null) : null;
   let lastCheckpointAt = 0;
   const warnings = [];
@@ -116,6 +130,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd], forceReload: true })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
     // ctx.dir is the threads folder in the bridge state folder.
     const skills = geminiSkills(catalog, ctx.cwd, { stateDir: dirname(ctx.dir) });
+    steer.resolveSkillNames?.(skills.names);
     for (const message of skills.warnings) {
       warnings.push(message);
       emit('warning', { message });
@@ -136,62 +151,199 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     segment = await openSegment(ctx, backend, lastTurn, ask, signal);
     if (segment.startedEmpty) warnings.push('Started with no earlier history.');
     signal.throwIfAborted();
+    const codexConfig = await ctx.call('config/read', { cwd: ctx.cwd, includeLayers: false });
+    const configuredMcp = codexConfig?.config?.mcp_servers ?? null;
     await acpCheck(backend.facts, homedir(), ctx.cwd, async (call, capabilities) => {
       if (prompt.some(block => block.type === 'image') && !capabilities.promptCapabilities?.image) {
         throw new Error('This Antigravity version does not accept images');
       }
+      const mcp = acpMcpServers(configuredMcp, {
+        http: Boolean(capabilities.mcpCapabilities?.http),
+      });
+      for (const message of mcp.warnings) {
+        warnings.push(message);
+        emit('warning', { message });
+      }
       const cwd = ctx.cwd;
       if (segment.agyConversationId) {
         await assertResumable(segment.agyConversationId, { ...backend.facts, signal });
-        await call('session/load', { sessionId: segment.agyConversationId, cwd, mcpServers: [] });
-      } else segment.agyConversationId = (await call('session/new', { cwd, mcpServers: [] })).result.sessionId;
+        await call('session/load', { sessionId: segment.agyConversationId, cwd, mcpServers: mcp.servers });
+      } else segment.agyConversationId = (await call('session/new', { cwd, mcpServers: mcp.servers })).result.sessionId;
       const sessionId = segment.agyConversationId;
       await call('session/set_model', { sessionId, modelId: selection.acpModel });
       signal.throwIfAborted();
       prompted = true;
       checkpoint(true);
-      const reply = await call('session/prompt', { sessionId, prompt }, {
-        signal,
-        update: update => {
-          let force = false;
-          if (goal) {
-            const tracked = trackGoalUpdate(monitor, update);
-            monitor = tracked.monitor;
-            force = tracked.checkpoint && update.sessionUpdate === 'usage_update';
-            if (tracked.cancelReason && !cancelReason) {
-              cancelReason = tracked.cancelReason;
-              goal.abort(new Error('Gemini goal guardrail: ' + tracked.cancelReason));
+      let currentPrompt = prompt;
+      try {
+        for (;;) {
+          const promptController = new AbortController();
+          let sawUpdate = false;
+          let lastContentAt = Date.now();
+          let openPermissions = 0;
+          const inFlightTools = new Map();
+          const canInterrupt = () => steer.notify === triggerSteerCancel && !signal.aborted &&
+            !promptController.signal.aborted && inFlightTools.size === 0 && openPermissions === 0;
+          const startupSilent = now => !sawUpdate && idleCheckIns === 0 && now - lastContentAt < idleMs * 2;
+          const triggerSteerCancel = (now = Date.now()) => {
+            if (!canInterrupt() || startupSilent(now) || !steer.queue.length) return;
+            promptController.abort(new Error('Gemini turn steered'));
+          };
+          const checkIdle = () => {
+            if (!canInterrupt()) return;
+            const now = Date.now();
+            if (startupSilent(now)) return;
+            if (steer.queue.length > 0) {
+              triggerSteerCancel(now);
+              return;
             }
-          }
-          const applied = applyUpdate(turn, update, randomUUID(), Date.now(), ctx.cwd);
-          apply(applied, force);
-          if (force && !applied.events.length && prompted && turn.status === 'inProgress') checkpoint(true);
-        },
-        permission: async request => {
-          const cancelled = { outcome: { outcome: 'cancelled' } };
-          if (signal.aborted) return cancelled;
-          if (ctx.approvalPolicy === 'never') {
-            const message = 'Gemini requested tool approval. The bridge denied it because the Codex approval policy is never.';
-            if (!warnings.includes(message)) {
-              warnings.push(message);
-              emit('warning', { message });
+            if (now - lastContentAt < idleMs) return;
+            if (idleCheckIns === 0) {
+              idleCheckIns = 1;
+              const seconds = Math.max(1, Math.round((now - lastContentAt) / 1000));
+              const warning = `Gemini produced no output for ${seconds}s. It may be waiting on a background command. Sending it a check-in prompt.`;
+              warnings.push(warning);
+              emit('warning', { message: warning });
+              const checkInText = `[bridge] No output for ${seconds}s. If you are waiting on a background command, check its status now. Run long commands in the foreground.`;
+              steer.queue.push({
+                input: [{ type: 'text', text: checkInText }],
+                clientId: null,
+                acpBlocks: [{ type: 'text', text: checkInText }],
+              });
+              triggerSteerCancel(now);
+              return;
             }
-            return cancelled;
+            const warning = 'Gemini is still idle after a check-in. Ending the turn.';
+            warnings.push(warning);
+            emit('warning', { message: warning });
+            steer.closed = true;
+            if (!cancelReason) cancelReason = 'idleTimeout';
+            promptController.abort(new Error('Gemini turn idle timeout'));
+          };
+          steer.notify = triggerSteerCancel;
+          const idleTimer = setInterval(checkIdle, idleCheckMs);
+          let reply;
+          try {
+            reply = await call('session/prompt', { sessionId, prompt: currentPrompt }, {
+              signal: AbortSignal.any([signal, promptController.signal]),
+              update: update => {
+                if (update?.sessionUpdate && update.sessionUpdate !== 'available_commands_update') {
+                  sawUpdate = true;
+                }
+                if (contentUpdates.has(update?.sessionUpdate)) {
+                  lastContentAt = Date.now();
+                }
+                if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+                  const id = update.toolCallId;
+                  if (id) {
+                    if (update.status === 'completed' || update.status === 'failed') {
+                      inFlightTools.delete(id);
+                    } else if (update.sessionUpdate === 'tool_call' || update.status === 'in_progress' || update.status === 'pending') {
+                      inFlightTools.set(id, update.name === 'run_command' || update.kind === 'execute' || inFlightTools.get(id) === true);
+                    }
+                  }
+                } else if (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
+                  // agy 1.5.30 keeps backgrounded run_command in_progress with no tool_call_update;
+                  // a subsequent model chunk proves the command moved to the background.
+                  for (const [id, isRunCommand] of inFlightTools) {
+                    if (isRunCommand) inFlightTools.delete(id);
+                  }
+                }
+                let force = false;
+                if (goal) {
+                  const tracked = trackGoalUpdate(monitor, update);
+                  monitor = tracked.monitor;
+                  force = tracked.checkpoint && update.sessionUpdate === 'usage_update';
+                  if (tracked.cancelReason && !cancelReason) {
+                    cancelReason = tracked.cancelReason;
+                    goal.abort(new Error('Gemini goal guardrail: ' + tracked.cancelReason));
+                  }
+                }
+                const applied = applyUpdate(turn, update, randomUUID(), Date.now(), ctx.cwd);
+                apply(applied, force);
+                if (force && !applied.events.length && prompted && turn.status === 'inProgress') checkpoint(true);
+                triggerSteerCancel();
+              },
+              permission: async request => {
+                const cancelled = { outcome: { outcome: 'cancelled' } };
+                if (signal.aborted || promptController.signal.aborted) return cancelled;
+                sawUpdate = true;
+                lastContentAt = Date.now();
+                openPermissions++;
+                try {
+                  if (ctx.approvalPolicy === 'never') {
+                    const message = 'Gemini requested tool approval. The bridge denied it because the Codex approval policy is never.';
+                    if (!warnings.includes(message)) {
+                      warnings.push(message);
+                      emit('warning', { message });
+                    }
+                    return cancelled;
+                  }
+                  const deny = request.options.find(option => option.kind === 'reject_once');
+                  const allow = request.options.find(option => option.kind === 'allow_once');
+                  if (!deny || !allow) return cancelled;
+                  const answer = await ask(request.toolCall.toolCallId, (request.toolCall.title || 'Antigravity tool permission') + '\n' +
+                    JSON.stringify(request.toolCall.rawInput ?? {}), ['Deny once', 'Allow once']);
+                  if (!answer || signal.aborted) return cancelled;
+                  if (answer === 'Allow once') {
+                    const id = request.toolCall?.toolCallId;
+                    if (id) {
+                      inFlightTools.set(id, request.toolCall.name === 'run_command' || request.toolCall.kind === 'execute' || inFlightTools.get(id) === true);
+                    }
+                    return { outcome: { outcome: 'selected', optionId: allow.optionId } };
+                  }
+                  return { outcome: { outcome: 'selected', optionId: deny.optionId } };
+                } finally {
+                  lastContentAt = Date.now();
+                  // Defer until after acpCheck flushes the permission reply to agy stdin.
+                  setImmediate(() => {
+                    openPermissions--;
+                    triggerSteerCancel();
+                  });
+                }
+              },
+            });
+          } finally {
+            clearInterval(idleTimer);
+            steer.notify = null;
           }
-          const deny = request.options.find(option => option.kind === 'reject_once');
-          const allow = request.options.find(option => option.kind === 'allow_once');
-          if (!deny || !allow) return cancelled;
-          const answer = await ask(request.toolCall.toolCallId, (request.toolCall.title || 'Antigravity tool permission') + '\n' +
-            JSON.stringify(request.toolCall.rawInput ?? {}), ['Deny once', 'Allow once']);
-          if (!answer || signal.aborted) return cancelled;
-          return { outcome: { outcome: 'selected', optionId: (answer === 'Allow once' ? allow : deny).optionId } };
-        },
-      });
-      stopReason = reply.result.stopReason;
-      usage = reply.result.usage ?? null;
+          stopReason = reply.result.stopReason;
+          if (typeof reply.result.usage?.totalTokens === 'number') {
+            usage = { totalTokens: (usage?.totalTokens ?? 0) + reply.result.usage.totalTokens };
+          }
+          if (goal && usage?.totalTokens > monitor.liveTokens) {
+            monitor = { ...monitor, liveTokens: usage.totalTokens };
+          }
+          if (goal && !cancelReason && monitor.tokenBudget != null && (monitor.baseTokensUsed + monitor.liveTokens) >= monitor.tokenBudget) {
+            cancelReason = 'budgetLimited';
+            goal.abort(new Error('Gemini goal reached its token budget.'));
+          }
+          const shouldSteer = !signal.aborted && Boolean(steer.queue.length) &&
+            (stopReason === 'end_turn' || (promptController.signal.aborted && stopReason === 'cancelled'));
+          if (!shouldSteer) break;
+          const pending = steer.queue.splice(0);
+          stopReason = undefined;
+          const nextPrompt = pending.flatMap(entry => entry.acpBlocks);
+          if (nextPrompt.some(block => block.type === 'image') && !capabilities.promptCapabilities?.image) {
+            throw new Error('This Antigravity version does not accept images');
+          }
+          for (const entry of pending) {
+            apply(appendUserMessage(turn, entry.input, randomUUID(), Date.now(), entry.clientId), true);
+          }
+          if (goal) monitor = resetGoalStepOnSteer(monitor);
+          currentPrompt = nextPrompt;
+        }
+      } finally {
+        steer.closed = true;
+      }
     }, false, signal, [...(ctx.bypass ? ['--dangerously-skip-permissions'] : []), '--add-dir', skills.dir]);
   } catch (cause) { error = cause; }
-  apply(endTurn(turn, signal.aborted || stopReason === 'cancelled' ? 'interrupted' : error ? 'failed' : 'completed', error, Date.now()));
+  finally { steer.closed = true; steer.rejectSkillNames?.(); }
+  if (signal.aborted && cancelReason === 'idleTimeout') cancelReason = null;
+  const terminalStatus = signal.aborted || (stopReason === 'cancelled' && cancelReason !== 'idleTimeout')
+    ? 'interrupted'
+    : error ? 'failed' : 'completed';
+  apply(endTurn(turn, terminalStatus, error, Date.now()));
   const acpTurn = turn;
   if (prompted) {
     const saved = record(turn);

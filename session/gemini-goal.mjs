@@ -1,9 +1,27 @@
 const verificationRequired = /^⚠\uFE0F?\s*Verification Required$/u;
 
+const goalForegroundNote = 'Run commands in the foreground and wait for them to finish. Background commands stop when this turn ends.';
+
+function formatGoalDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${minutes}m${String(secs).padStart(2, '0')}s`;
+}
+
+export function buildGoalPauseNote(goal, usageOffset) {
+  const raw = String(goal?.objective ?? '');
+  const objective = raw.length <= 200 ? raw : raw.slice(0, 200).replace(/[\uD800-\uDBFF]$/, '');
+  const tokens = Math.max(0, Math.round(Number(usageOffset?.tokensUsed) || 0));
+  const duration = formatGoalDuration(usageOffset?.timeUsedSeconds ?? 0);
+  return `Goal state: a Gemini goal on this thread is paused. Objective: ${objective}. Gemini used ${tokens} tokens over ${duration}. The get_goal tool does not include Gemini usage because Codex does not store it. Use /goal resume to continue the goal.`;
+}
+
 export function buildGoalPrompt(objective, { resume = false } = {}) {
   const text = String(objective ?? '');
+  const base = resume ? '/goal Continue working toward the active thread goal:\n\n' + text : '/goal ' + text;
   return {
-    acpText: resume ? '/goal Continue working toward the active thread goal:\n\n' + text : '/goal ' + text,
+    acpText: base + '\n\n' + goalForegroundNote,
     displayText: resume ? '/goal resume' : '/goal ' + text,
   };
 }
@@ -113,6 +131,10 @@ export function createGoalMonitor(baseTokensUsed = 0, tokenBudget = null) {
     idleSteps: 0,
     liveTokens: 0,
   };
+}
+
+export function resetGoalStepOnSteer(monitor) {
+  return { ...createGoalMonitor(monitor.baseTokensUsed, monitor.tokenBudget), sawOutput: true, liveTokens: monitor.liveTokens };
 }
 
 export function trackGoalUpdate(monitor, update) {
@@ -235,8 +257,8 @@ export function endedOnQuestion(turn) {
   return last.text.trim() || null;
 }
 
-export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseTokensUsed = 0, tokenBudget = null, cancelReason = null, error = null } = {}) {
-  const tokensDelta = usage?.totalTokens ?? liveTokens ?? 0;
+export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseTokensUsed = 0, baseTimeUsedSeconds = 0, tokenBudget = null, cancelReason = null, error = null } = {}) {
+  const tokensDelta = Math.max(0, usage?.totalTokens ?? 0, liveTokens ?? 0);
   const durationSeconds = Math.round((turn?.durationMs ?? 0) / 1000);
   if (cancelReason === 'budgetLimited' || (tokenBudget != null && (baseTokensUsed + tokensDelta) >= tokenBudget)) {
     return { status: 'budgetLimited', dirtySegment: true, tokensDelta, durationSeconds, warning: 'Gemini goal reached its token budget.' };
@@ -249,6 +271,20 @@ export function classifyGoalEnd(turn, { stopReason, usage, liveTokens = 0, baseT
   }
   if (cancelReason === 'noProgress') {
     return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: 'Gemini goal paused after 3 steps with no tool progress.' };
+  }
+  if (cancelReason === 'idleTimeout') {
+    return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: 'Gemini goal paused: no output after a check-in prompt. Use /goal resume to continue.' };
+  }
+  if (cancelReason === 'userInterrupt') {
+    const totalTokens = baseTokensUsed + tokensDelta;
+    const totalSeconds = baseTimeUsedSeconds + durationSeconds;
+    return {
+      status: 'paused',
+      dirtySegment: true,
+      tokensDelta,
+      durationSeconds,
+      warning: `Gemini goal paused (${totalTokens} tokens, ${formatGoalDuration(totalSeconds)}). Use /goal resume to continue.`,
+    };
   }
   if (cancelReason || error || turn?.status !== 'completed') {
     return { status: 'paused', dirtySegment: true, tokensDelta, durationSeconds, warning: null };

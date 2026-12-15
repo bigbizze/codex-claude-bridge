@@ -463,14 +463,21 @@ The filter:
 | --- | --- |
 | user `message` | yes, with its text and inline images. An image that `agy` stores by reference and media that is not an image are left out. If nothing is left, a short text note says how many attachments other models cannot see, so the message is never empty. |
 | assistant `message` | yes, unless it is a refusal (3.10) |
-| `tool_call` with its `tool_result` | yes, as `function_call` and `function_call_output`. They are history. Codex never runs them. |
-| `tool_call` with no result (interrupted, cancelled, error) | yes, with a result text that says the outcome is unknown. A call is never left without a result, and a step that did not finish is never shown as success. |
+| `tool_call` with its `tool_result` | yes, as one plain assistant text `message` (`[Gemini tool call: <name>]`, `Arguments:` capped at 200 characters plus `...`, and `Result (<ok|failed|unknown>):` with captured output capped at `CODEX_GEMINI_TOOL_RESULT_CAP`, default 2000, keeping `floor(cap * 0.75)` head characters and `cap - head` tail characters joined by `[... <n> characters omitted from Gemini tool output ...]`). Explicit `DONE` results render `Result (ok):`, explicit `ERROR` results render `Result (failed):` (falling back to `Tool reported failure without details.` when empty), and non-terminal or unrecognized statuses (such as `CANCELED` or `INTERRUPTED`) render `Result (unknown):` with the verification guidance (`Execution ended without confirmation. Verify the current state before retrying.`) plus any captured partial output on a separate `Output:` line without truncating the label or guidance. Parallel calls produce one message per call in call order. Plain text prevents Claude and OpenAI from copying `agy`-only tool names as callable tools and keeps long Gemini runs from forcing immediate compaction. Direct Gemini resumes keep native `agy` history; a re-import after a Backend A turn sees the text form. |
+| `tool_call` with no result (unpaired, interrupted, or cancelled) | yes, as one plain assistant text `message` with `Result (unknown):` and the verification guidance (`Execution ended without confirmation. Verify the current state before retrying.`). A call is never left without a result, and a step that did not finish is never shown as success or as a confirmed failure. |
 | `reasoning` (Gemini thinking) | no. `agy` stores no signature that another provider can use. |
 | `artifact` (system message, checkpoint, error message, unknown step types) | no. They stay in the `agy` database and, if useful to the user, in the display record. |
 
 After the items are in the rollout, Backend A sends them to the model proxy as
 ordinary Responses input. The proxy cannot see from the item alone that it came
 from Gemini. It gets the origin from the ledger (3.10).
+
+Injected Responses items carry no per-item timestamps: `agy` step `created_at`
+is not decoded, and Codex `ResponseItem` has no time field. Real per-item
+Gemini timestamps are stored in the bridge thread state file
+(`$XDG_STATE_HOME/codex-claude-bridge/threads/<threadId>.json`) at
+`segments[].display[].turn.items[].startedAtMs` and `completedAtMs`. Forensics
+should read those records rather than the Codex rollout.
 
 What the TUI shows:
 
@@ -621,14 +628,35 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   active Gemini `/goal` turn, interrupting pauses the Codex goal (`origin: 'automatic'`)
   and leaves `goalDirty: true` on the segment so the next turn rebuilds without
   `agy`'s persistent `GoalState`.
-- During a Gemini turn, `agy` cannot take input. For `turn/steer`, the shim
-  first checks `expectedTurnId` as Codex does (error -32600 when it is empty or
-  does not match the active turn). Then it replies with error -32600 and the
-  `activeTurnNotSteerable` error data. That is the only error for which the TUI
-  queues the message and sends it as a new turn when the active turn ends. Codex
-  allows only the turn kinds `review` and `compact` in that data, so the shim
-  reports `review`. This depends on the TUI's queue behavior in Codex 0.174.0.
-  The `thread/queue/*` methods are still rejected during a Gemini turn.
+- During a Gemini turn (normal or `/goal`), `turn/steer` is supported in-process
+  on the active `agy acp` session. The router checks `expectedTurnId`, awaits
+  `active.steer.skillNames` (resolved once `skills/list` completes, or rejected
+  if the turn ends or is aborted first), validates and prepares the input
+  upfront using cached `active.cwd` and those resolved skill names
+  (normalizing any rejection to JSON-RPC `-32600` so the TUI restores the message
+  into the composer, and re-checking that the turn is still live after async
+  validation), enqueues the steer, and replies `{ turnId }` without emitting
+  `userMessage` items yet. `runGeminiTurn` holds steers during the startup window
+  (before the first prompt `session/update`, up to `2x CODEX_GEMINI_IDLE_MS` if
+  no update arrives), while any foreground tool calls
+  are in flight (a backgrounded `run_command` does not block a steer),
+  and while a permission modal is open (`Allow once` waits for the approved tool
+  to complete; `Deny once` flushes the permission reply before sending
+  `session/cancel`). At the next safe boundary (when `session/prompt` returns
+  `end_turn`, or `cancelled` after steer cancellation; non-steerable stop
+  reasons such as `refusal`, `content_filter`, or `max_tokens` end the turn and
+  preserve their `stopReason`), the loop drains and coalesces all queued
+  steers, closes any open `agentMessage`, emits `userMessage` items with echoed
+  `clientId`, accumulates `usage`, resets per-step goal monitor fields while
+  preserving `sawOutput: true` and `liveTokens`, and sends a plain follow-up
+  `session/prompt` (no `/goal` prefix even in `/goal` mode) on the same `agy acp`
+  process and `sessionId`. Outer cancellation (Esc, `/goal pause`, unsubscribe,
+  or goal guardrails) always preempts queued steers. Mutating `thread/queue/*`
+  methods remain rejected during an active Gemini turn, while read-only
+  `thread/queue/list` passes through.
+- Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`, default `180000`; `2x`
+  `CODEX_GEMINI_IDLE_MS` if a prompt receives no `session/update` at all) reuse
+  this steer loop; see `docs/gemini-goals.md` (sections 6.2 and 6.4).
 
 ### 3.7 Permissions and approvals
 
@@ -671,6 +699,32 @@ workspace routing discovery.
 Warnings to the user are app-server `warning` notifications, or an agent
 message in a Gemini turn. There is no warning item type.
 
+`routeCodex` owns a single error boundary for dispatched RPCs:
+
+1. **Reply first:** send the JSON-RPC error reply (`fail(id, error)`) for
+   requests (`id !== undefined`) before any warning or logging, and never send
+   error replies for notifications.
+2. **TUI warnings for swallowed live RPCs:** Codex TUI hides `error.message`
+   behind a generic `... failed in TUI` line for `thread/goal/set`,
+   `thread/goal/clear`, and `thread/settings/update` while staying alive, and
+   permanently suppresses identical `warning` strings after `F2` is dismissed
+   with `Esc`. For those three methods on non-helper threads, `routeCodex` sends
+   a per-connection numbered `warning` (`[n] <method>: <message>`) on the
+   requesting socket only. Active-turn rejections tell the user to finish or
+   interrupt the active Gemini turn (`press Esc`).
+3. **Non-throwing durable rejection log and fatal warnings:** every rejected
+   dispatch (and `pickerPage` failure) is appended as one sanitized JSON line
+   (`{ at, method, threadId, code, message }`, never logging `params`) to
+   `stateDir/bridge.log` (mode `0600`, rotated to `bridge.log.old` above 1 MB)
+   in interactive mode, or to `stderr` in `--serve` mode. For fatal TUI-exiting
+   rejections (`thread/compact/start`, `review/start`), the reason is also
+   written to `CODEX_PI_WARNINGS_FILE` so `launch.mjs` prints it directly under
+   Codex's exit message.
+4. **Q10 failed turns:** Gemini `turn/start` keeps sync recovery inside
+   `runGeminiTurn` and converts post-`already active` pre-flight failures into
+   failed turns (`turn/completed { status: 'failed' }`) so rejected prompts do
+   not wedge in the TUI follow-up queue.
+
 | Error | Behavior |
 | --- | --- |
 | `agy` exits | Fail the active turn. Sync the steps that the database has. On the next Gemini turn, start `agy acp` again and `session/load` the conversation. |
@@ -687,10 +741,17 @@ The rule is about who runs tools and who uses credentials. It is not about
 which process sees a tool call.
 
 - `agy` runs its own agent loop and its own tools. No live Gemini tool call is
-  ever sent to Codex to run. The shim passes `mcpServers: []` to `agy` and
-  starts no relay from `agy` to Codex tools. (The prototype in `spike/gemini/`
-  did relay tools through MCP. The "do not ship" decision in
-  `gemini-subscription-spike.md` is about that prototype.)
+  ever sent to Codex to run, and the shim starts no relay from `agy` to Codex
+  tools. (The prototype in `spike/gemini/` did relay tools through MCP. The "do
+  not ship" decision in `gemini-subscription-spike.md` is about that prototype.)
+- The shim translates enabled local Codex `mcp_servers` from `config/read` into
+  ACP `mcpServers` (`adapters/agy/mcp.mjs`) so `agy` spawns or connects to those
+  MCP servers directly over ACP (stdio and, when advertised, HTTP). Any server
+  that configures Codex `enabled_tools` or `disabled_tools` filters (or an
+  invalid filter value) is skipped for Gemini with a warning before resolving
+  credentials because Antigravity cannot enforce per-tool MCP filters (only
+  absent/`null` filters or an empty `disabled_tools: []` with no `enabled_tools`
+  are forwarded).
 - Codex receives Gemini tool calls only in two inert forms: display events for
   the TUI, and completed history items in the rollout (3.3). A test confirms
   that injection, load, cancel and resume cause zero tool runs in Codex.
@@ -754,8 +815,8 @@ uses the smallest set of fields that Codex must keep:
 
 | Kind | Key input |
 | --- | --- |
-| assistant `message` | `["v1", "message", "assistant", text]`. `text` is the text of all `text` parts, joined with no separator. So the key does not depend on how the text is split into parts. |
-| `tool_call` | `["v1", "tool_call", callId, name]`. Codex must keep `callId` to pair the result. |
+| assistant `message` | `["v1", "message", "assistant", text]`. `text` is the text of all `text` parts, joined with no separator. So the key does not depend on how the text is split into parts. Synced Gemini tool calls are projected as plain assistant `message` items (3.3), so the ledger records and matches them under this key. |
+| `tool_call` | `["v1", "tool_call", callId, name]`. Codex must keep `callId` to pair the result. Used for Backend A tool calls and legacy Gemini tool calls synced before the text form. |
 
 Not in the key: item IDs, status, times, token counts, `native`, tool
 arguments (a new serialization changes the bytes), `isError` (`fromResponses`
@@ -908,22 +969,21 @@ is built (Q7).
 
 | Methods | Handling |
 | --- | --- |
-| `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
+| `initialize`, `account/*`, `config/*` (except below), `configRequirements/read`, `collaborationMode/list`, `hooks/list`, `model/list`, `skills/list`, `plugin/installed`, `thread/name/set`, `thread/readState/update`, `thread/backgroundTerminals/list`, `thread/loaded/list` | Pass through. |
 | `thread/goal/get`, `thread/goal/set`, `thread/goal/clear` | Codex `goals_1.sqlite` remains the durable owner. `thread/goal/get` forwards and projects live `goalRun` / `goalUsageOffset` totals. When `gemini/*` is selected, activating `thread/goal/set` persists `paused` (`origin: 'automatic'`) to Codex and delegates execution to `agy` native `/goal` inside a single turn; non-activating updates forward with `origin: 'automatic'`; `paused` during a Gemini goal aborts, syncs, and applies edits. `thread/goal/clear` rejects during an active Gemini turn, forwards first, then clears local goal state. See `docs/gemini-goals.md`. |
 | `config/batchWrite` that sets a `gemini/*` model | Store in the shim state file; answer the TUI itself (3.2). |
 | All requests and notifications of helper threads | Pass through. |
-| `model/list` | Clear the Antigravity provider filter so Codex can return the combined catalog. Forward other filters and pagination unchanged. |
 | `thread/start` | Forward. With a `gemini/*` model: forward with the default Backend A model and hold the Gemini selection. |
-| `thread/settings/update` | 3.2. `model: null` keeps the held selection. The router orders settings changes and history writes per thread. Interrupts and permission answers can arrive while a request is waiting. |
-| `turn/start` | Route (3.2). Always return a turn. |
+| `thread/settings/update`, `turn/settings/update` | 3.2. `model: null` keeps the held selection. Selecting a Gemini model skips history recovery; switching away from Gemini recovers pending sync, reconciles stale goal runs before forwarding, and injects a one-time paused-Gemini-goal developer note when unnoted paused Gemini goal usage exists (deduped via `goalNoteFor`, warning without failing on error). The router orders settings changes and history writes per thread, blocks both during an active Gemini turn or goal activation, and awaits pass-through updates while `shared.writers` holds the thread. Interrupts and permission answers can arrive while a request is waiting. |
+| `turn/start` | Route (3.2). Always return a turn; keep Gemini recovery inside `runGeminiTurn` and report post-`already active` pre-flight failures as failed turns. |
 | `thread/sample` | Sent by the shim to Backend A for capture (3.5). Not used by the TUI in the spike. |
 | `turn/interrupt` | To the owner of the active turn (3.6). |
-| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, refuse `turn/steer` with `activeTurnNotSteerable` so the TUI queues it (3.6), and reject `thread/queue/*`. |
-| `thread/compact/start` | Wait for any active Gemini turn to finish syncing, then forward. |
-| `review/start` | Forward. Reject while the selection is `gemini/*`. |
-| `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. |
-| `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments, the shim first lists the native turns from the newest turn back to the cut turn. Segments anchored after a removed turn are removed, and their display turn IDs go into the `revert` record. A fork through `lastTurnId` keeps that turn and removes the segment after it, because Codex drops the items injected after `lastTurnId`. A fork copies every kept agy conversation to a new ID so that the two threads do not share agy steps, even after a later rewind in the fork. If a copy fails, the fork imports the Codex history again on its next Gemini turn. A helper fork (`/side`) never runs Gemini, so it gets no agy copies and no Gemini state. |
-| `thread/unsubscribe` | Forward. Close the `agy` session of the thread. |
+| `turn/steer`, `thread/queue/*` | Forward for a Backend A turn. During a Gemini turn, handle `turn/steer` in-process (3.6), reject mutating `thread/queue/*` methods via `isMutatingMethod`, and let `thread/queue/list` pass through. |
+| `thread/compact/start` | In direct mode, wait for an ordinary active Gemini turn to finish syncing, then forward. Reject during an active Gemini `/goal` turn or in `--serve` mode (3.8). |
+| `review/start` | Forward. Reject while the selection is `gemini/*` (3.8). |
+| `thread/resume`, `thread/read`, `thread/turns/list`, `thread/items/list`, `thread/items/read`, `thread/list` | Merged timeline for threads with Gemini segments (3.4). Others pass through. Opening a thread on a non-Gemini model (including `thread/resume` or `thread/start` with a non-Gemini `-m` override that clears a saved Gemini selection) runs the same paused-Gemini-goal developer note injection, `goalNoteFor` deduplication, and warning-on-failure behavior as `thread/settings/update`. Failed direct-mode resumes release detached writer locks in `finally`; non-user helper resumes do not consume a CLI `-m` override. |
+| `thread/revert`, `thread/fork` | Forward for threads with no Gemini segment. Unattached idle `thread/fork` (`codex fork <id>`) works without a prior `thread/resume` when clean, rejects with a resume hint when unrecovered sync exists, and releases direct-mode source locks when detached. On success, append a `revert` record to the ledger, or copy the ledger to the fork (3.10). For threads with Gemini segments, the shim first lists the native turns from the newest turn back to the cut turn. Segments anchored after a removed turn are removed, and their display turn IDs go into the `revert` record. A fork through `lastTurnId` keeps that turn and removes the segment after it, because Codex drops the items injected after `lastTurnId`. A fork copies every kept agy conversation to a new ID so that the two threads do not share agy steps, even after a later rewind in the fork. If a copy fails, the fork imports the Codex history again on its next Gemini turn. A helper fork (`/side`) never runs Gemini, so it gets no agy copies and no Gemini state. |
+| `thread/unsubscribe` | Attached-gated for both active and idle threads: abort active Gemini work if any, forward, and clean up `attached`, `shared.detach`, direct writer locks, and `threads`. |
 | Server requests from Backend A | Forward both ways with the ID mapping in 3.7. |
 
 ## 4. agy import, export and version guard

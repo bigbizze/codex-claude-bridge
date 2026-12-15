@@ -98,6 +98,15 @@ Your Codex user and repository skills are available to Gemini under their Gemini
 names, for example `$pr:review:no-file` becomes `/pr-review-no-file`. When a skill
 with the same Gemini name already exists in `~/.gemini/config/skills` or the
 workspace, Gemini uses that skill.
+Enabled local MCP servers from your Codex config are forwarded to Antigravity
+over ACP (stdio, and HTTP when advertised). Antigravity spawns and connects to
+those MCP servers directly per turn, so stateful servers such as Playwright keep
+tab and DOM state across steers within one turn or `/goal` run and reset between
+separate turns. MCP servers with Codex `enabled_tools` or `disabled_tools`
+filters are skipped for Gemini with a warning because Antigravity cannot enforce
+per-tool MCP filters. Image outputs from Gemini MCP tools sync to Claude and OpenAI as
+text references, and image outputs from Claude or OpenAI MCP tools import into
+Gemini as `[image omitted]` placeholders.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.
 
 Antigravity runs its own tools under its own permissions. Codex displays tool
@@ -105,7 +114,9 @@ activity and permission requests. With `--yolo` (approval policy `never` and ful
 filesystem access), Antigravity runs with `--dangerously-skip-permissions` and
 asks no permission questions. With `never` and a restricted sandbox, the bridge
 denies Gemini tool requests that require approval and shows a warning. Backend stderr goes to `app-server.log` in the launcher's temporary
-directory. The launcher removes that directory on exit. Press Esc to interrupt. Finish the active
+directory (removed on exit). Rejected bridge RPCs are logged as JSON lines (without prompt parameters) to
+`${XDG_STATE_HOME:-~/.local/state}/codex-claude-bridge/bridge.log` (mode `0600`, rotated to `bridge.log.old` above 1 MB) in interactive mode,
+or to stderr in `--serve` mode. You can steer an active Gemini turn (including `/goal` runs) by sending a message mid-turn; the bridge waits for any running tools or open permission prompts to finish before redirecting Gemini in the same turn. If a Gemini turn produces no content for 3 minutes (`CODEX_GEMINI_IDLE_MS`, default `180000`), the bridge warns you and sends one `[bridge]` check-in prompt in the same turn; a second idle period ends the turn (or pauses a `/goal` with a `/goal resume` warning). Press Esc to interrupt immediately; interrupting a Gemini `/goal` turn emits a pause warning with cumulative usage and a `/goal resume` hint. Finish the active
 turn before changing providers. Fork, `/side` and revert keep the Gemini turns
 before the cut point. A fork continues the Gemini conversation in its own copy.
 While Gemini is selected, `/compact` waits for an active Gemini turn to
@@ -212,7 +223,14 @@ it is used on both systems. On Linux without it, the folder is under
 `$TMPDIR/codex-<uid>`. Set `CODEX_BRIDGE_SOCKET` to use
 another path. The socket folder must be private (`0700`) and owned by you. If
 the service restarts, open TUIs reconnect by themselves when the socket folder
-stays in place.
+stays in place. In shared-service mode, Gemini MCP forwarding resolves
+`mcp_servers` config and environment variables from the shared service process
+rather than per-client `-c` flags. Known `--serve` limitations: if the launcher
+is killed with `SIGKILL`, `codex app-server --listen` ignores stdin EOF and can
+remain running as an orphan until stopped; and if a `thread/inject_items` sync
+times out after 30 s, the persistent `app-server` process stays alive across
+client reconnects, so recovering that thread requires restarting the shared
+service.
 
 On Linux, run it as a systemd user unit, for example
 `~/.config/systemd/user/codex-bridge.service`:

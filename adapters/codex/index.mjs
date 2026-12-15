@@ -1,22 +1,26 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, openSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, renameSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { changeHistory } from '../../session/ledger-events.mjs';
-import { displaySegments, pendingSegment, readState, syncInProgress } from '../../session/sync.mjs';
+import { displaySegments, readState, syncInProgress } from '../../session/sync.mjs';
 import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
 import { pickerPage, revertedTimeline, timelineRequest } from './timeline.mjs';
 import { readOptionalGoal } from '../../session/gemini-goal.mjs';
-import { geminiRouting } from '../../session/gemini-router.mjs';
+import { activeTurnMessage, geminiRouting, isMutatingMethod } from '../../session/gemini-router.mjs';
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
 import { createWarnings } from '../../warnings.mjs';
 
-const historyWrites = new Set(['turn/start', 'turn/steer', 'review/start', 'thread/queue/start',
-  'thread/shellCommand', 'thread/compact/start', 'thread/fork', 'thread/revert', 'thread/inject_items',
-  'thread/goal/set', 'thread/goal/clear']);
+const warnOnError = new Set(['thread/goal/set', 'thread/goal/clear', 'thread/settings/update']);
+const fatalOnError = new Set(['thread/compact/start', 'review/start']);
+
+function sanitizeLogMessage(error) {
+  const raw = typeof error?.message === 'string' ? error.message : String(error ?? 'Unknown error');
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 500);
+}
 
 function userThread(params) {
   return !params.ephemeral && !params.experimentalPredictionMode && (!params.threadSource || params.threadSource === 'user');
@@ -75,7 +79,10 @@ export function connectCodex(socket, command, args, options) {
 export function routeCodex(socket, options, transport) {
   const { lines, exited } = transport;
   const keyFile = options.env?.CODEX_PI_STATE_KEY_FILE;
-  const ledgerDir = keyFile && join(dirname(keyFile), 'threads');
+  const stateDir = keyFile ? dirname(keyFile) : null;
+  const ledgerDir = stateDir && join(stateDir, 'threads');
+  const recordFatalWarning = createWarnings(options.env?.CODEX_PI_WARNINGS_FILE);
+  let warningSeq = 0;
   const pending = options.shared?.pending ?? new Map();
   let resumeModel = options.explicitModel;
   const picker = new Set();
@@ -102,15 +109,41 @@ export function routeCodex(socket, options, transport) {
       transport.write(JSON.stringify({ method, id, params }));
     });
   }
-  function recover(threadId) {
-    if (gemini?.isRunning(threadId)) throw new Error('Finish the active Gemini turn before recovering it');
+  async function recover(threadId) {
+    if (syncInProgress(ledgerDir, threadId)) throw new Error('Gemini sync in progress for this thread');
+    const state = readState(ledgerDir, threadId);
+    if (!state.segments.some(segment => segment.pendingSync) && !state.terminal) return;
     const path = paths.get(threadId);
     if (!path) throw new Error('Resume this Codex thread before recovering Gemini sync');
     gemini?.own(threadId);
-    return recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call, sharedServer: Boolean(options.shared), writerGroup: options.writerGroup });
+    await recoverTerminal({ dir: ledgerDir, threadId, path, ownerId, call, sharedServer: Boolean(options.shared), writerGroup: options.writerGroup });
   }
-  const fail = (id, error) => send({ id, error: { code: Number.isInteger(error.code) ? error.code : -32000, message: error.message,
-    ...(error.data !== undefined && { data: error.data }) } });
+  const fail = (id, error) => send({ id, error: { code: Number.isInteger(error?.code) ? error.code : -32000, message: error?.message ?? String(error),
+    ...(error?.data !== undefined && { data: error.data }) } });
+  function logRejection(method, threadId, error) {
+    const message = sanitizeLogMessage(error);
+    try {
+      const entry = JSON.stringify({
+        at: new Date().toISOString(),
+        method: method ?? null,
+        threadId: validId(threadId) ? threadId : null,
+        code: Number.isInteger(error?.code) ? error.code : -32000,
+        message,
+      }) + '\n';
+      if (options.shared) {
+        process.stderr.write(entry);
+      } else if (stateDir) {
+        const logPath = join(stateDir, 'bridge.log');
+        try {
+          if (statSync(logPath).size > 1_000_000) renameSync(logPath, logPath + '.old');
+        } catch {}
+        appendFileSync(logPath, entry, { mode: 0o600 });
+      }
+    } catch {}
+    if (fatalOnError.has(method)) {
+      recordFatalWarning(`${method}: ${message}`);
+    }
+  }
   const disconnect = () => socket.terminate();
   socket.on('error', disconnect);
   const closing = new Promise(resolve => socket.once('close', () => {
@@ -141,14 +174,11 @@ export function routeCodex(socket, options, transport) {
             params = byId;
           }
         }
-        if (options.shared && ['thread/settings/update', 'turn/settings/update'].includes(method) && gemini?.isRunning(params?.threadId)) {
-          throw new Error('Finish or interrupt the active Gemini turn first');
-        }
         if (gemini && await gemini.handle(message)) return;
         if (method === 'initialize' && gemini) line = JSON.stringify({ ...message, params: { ...params,
           capabilities: { ...params.capabilities, experimentalApi: true } } });
         if (method === 'thread/start' || method === 'thread/resume') {
-          const selection = method === 'thread/resume' && resumeModel && !params?.model ? { ...params, model: resumeModel } : params ?? {};
+          const selection = method === 'thread/resume' && resumeModel && !params?.model && userThread(params ?? {}) ? { ...params, model: resumeModel } : params ?? {};
           const forwarded = gemini && selection.model?.startsWith('gemini/') ? { ...selection, model: null } : selection;
           const starting = method === 'thread/start' && userThread(forwarded);
           // The remote TUI supplies its local workspace-write default even on a full-access service.
@@ -190,16 +220,15 @@ export function routeCodex(socket, options, transport) {
             verifyPermissions(settings, base);
           }
           const thread = base.thread;
-          if (!options.shared && gemini?.isRunning(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
+          if (!options.shared && gemini?.isBusy(thread.id)) throw new Error('Finish the active Gemini turn before resuming');
           paths.set(thread.id, thread.path);
-          if (!gemini?.isRunning(thread.id)) {
-            const threadState = readState(ledgerDir, thread.id);
-            if (pendingSegment(ledgerDir, thread.id) || threadState.terminal) await recover(thread.id);
+          if (!gemini?.isBusy(thread.id)) {
+            await recover(thread.id);
             if (gemini && readState(ledgerDir, thread.id).goalRun) await gemini.reconcileGoalRun(thread.id, call);
           }
           let openSelection = selection;
           let activeGoalWarning;
-          if (gemini && method === 'thread/resume' && !gemini.isRunning(thread.id) && userThread(base.thread)) {
+          if (gemini && method === 'thread/resume' && !gemini.isBusy(thread.id) && userThread(base.thread)) {
             const wantsGemini = selection.model?.startsWith('gemini/') || (!selection.model && readState(ledgerDir, thread.id).selection);
             if (wantsGemini) {
               const goal = await readOptionalGoal(call, thread.id);
@@ -213,10 +242,11 @@ export function routeCodex(socket, options, transport) {
           const merged = method === 'thread/resume' && await timelineRequest(ledgerDir, method, { ...params, threadId: thread.id },
             (name, args) => name === method ? base : call(name, args), () => {});
           if (socket.readyState !== socket.OPEN) return;
-          const result = gemini ? gemini.opened(method, openSelection, base) : base;
-          if (method === 'thread/resume') resumeModel = undefined;
+          const result = gemini ? await gemini.opened(method, openSelection, base) : base;
+          if (socket.readyState !== socket.OPEN) return;
+          if (method === 'thread/resume' && userThread(base.thread)) resumeModel = undefined;
           if (merged) {
-            result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            result.thread = { ...merged.thread, model: result.thread.model };
             Object.assign(result, { turnsBackwardsCursor: merged.turnsBackwardsCursor, itemsBackwardsCursor: merged.itemsBackwardsCursor });
             if (merged.initialTurnsPage) result.initialTurnsPage = merged.initialTurnsPage;
           }
@@ -234,13 +264,12 @@ export function routeCodex(socket, options, transport) {
         if (method === 'thread/list') picker.add(id);
         const timeline = timelineRequest(ledgerDir, method, params, call);
         if (timeline) { send({ id, result: await timeline }); return; }
-        if (historyWrites.has(method) && validId(params?.threadId)) {
+        if (isMutatingMethod(method) && validId(params?.threadId) && !gemini?.isHelper?.(params.threadId)) {
+          if (gemini?.isBusy(params.threadId)) throw new Error(activeTurnMessage);
+          await recover(params.threadId);
+          if (gemini && readState(ledgerDir, params.threadId).goalRun) await gemini.reconcileGoalRun(params.threadId, call);
           const state = readState(ledgerDir, params.threadId);
           if (state.selection || state.segments.length || state.terminal || state.goalRun) gemini?.own(params.threadId);
-          if (gemini?.isRunning(params.threadId)) throw new Error('Finish or interrupt the active Gemini turn first');
-          if (syncInProgress(ledgerDir, params.threadId)) throw new Error('Gemini sync in progress for this thread');
-          if (state.segments.some(segment => segment.pendingSync) || state.terminal) await recover(params.threadId);
-          if (gemini && readState(ledgerDir, params.threadId).goalRun) await gemini.reconcileGoalRun(params.threadId, call);
           if (method === 'thread/fork' || method === 'thread/revert') {
             if (method === 'thread/revert') {
               const base = await changeHistory(ledgerDir, method, params, call);
@@ -248,8 +277,7 @@ export function routeCodex(socket, options, transport) {
             }
             // Codex cannot open a Gemini model. Keep an explicit non-Gemini model.
             const geminiModel = params.model?.startsWith('gemini/');
-            const forwarded = gemini && (geminiModel || params.modelProvider === 'antigravity')
-              ? { ...params, model: geminiModel ? null : params.model, modelProvider: null } : params;
+            const forwarded = gemini && geminiModel ? { ...params, model: null } : params;
             const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call, targetId => {
               openedId = targetId;
               holdThreadId = targetId;
@@ -264,14 +292,15 @@ export function routeCodex(socket, options, transport) {
             const merged = await timelineRequest(ledgerDir, 'thread/read', { threadId: openedId, includeTurns: !params.excludeTurns },
               (name, args) => name === 'thread/read' ? { thread: base.thread } : call(name, args));
             if (socket.readyState !== socket.OPEN) return;
-            const result = gemini ? gemini.opened(method, params, base) : base;
+            const result = gemini ? await gemini.opened(method, params, base) : base;
+            if (socket.readyState !== socket.OPEN) return;
             if (gemini && params.deferGoalContinuation && result.model?.startsWith('gemini/')) {
               const goal = await readOptionalGoal(call, openedId);
               if (goal?.status === 'active') {
                 await call('thread/goal/set', { threadId: openedId, status: 'paused', origin: 'automatic' });
               }
             }
-            if (merged) result.thread = { ...merged.thread, model: result.thread.model, modelProvider: result.thread.modelProvider };
+            if (merged) result.thread = { ...merged.thread, model: result.thread.model };
             send({ id, result });
             if (holdThreadId) {
               const held = heldGoalUpdates.get(holdThreadId)?.latest;
@@ -287,11 +316,21 @@ export function routeCodex(socket, options, transport) {
         }
       } else if (gemini && await gemini.handle(message)) return;
       if (!transport.write(line)) socket.pause();
-    } catch (error) { fail(id, error); }
+    } catch (error) {
+      if (id !== undefined) fail(id, error);
+      if (warnOnError.has(method) && validId(params?.threadId) && !gemini?.isHelper?.(params.threadId)) {
+        send({ method: 'warning', params: { threadId: params.threadId, message: `[${++warningSeq}] ${method}: ${error?.message ?? String(error)}` } });
+      }
+      logRejection(method, params?.threadId, error);
+    }
     finally {
       finishAttach?.(false);
       if (holdThreadId) heldGoalUpdates.delete(holdThreadId);
       if (openedId) options.shared?.release(openedId);
+      if (!options.shared) {
+        if (validId(params?.threadId)) gemini?.releaseIfDetached(params.threadId);
+        if (openedId && openedId !== params?.threadId) gemini?.releaseIfDetached(openedId);
+      }
     }
   }
   socket.on('message', (data, binary) => {
@@ -336,7 +375,10 @@ export function routeCodex(socket, options, transport) {
             continue;
           }
           if (!message.method && picker.delete(message.id) && message.result?.data) {
-            void pickerPage(ledgerDir, message.result, call).then(result => send({ ...message, result }), error => fail(message.id, error));
+            void pickerPage(ledgerDir, message.result, call).then(
+              result => send({ ...message, result }),
+              error => { fail(message.id, error); logRejection('thread/list', null, error); },
+            );
             continue;
           }
 
