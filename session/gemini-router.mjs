@@ -56,6 +56,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   const publish = shared?.publish ?? send;
   const helpers = new Map();
   const writers = shared?.writers ?? new Map();
+  let closed = false;
   function own(threadId) {
     if (!writers.has(threadId)) writers.set(threadId, acquireWriter(dir, threadId));
   }
@@ -445,8 +446,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
 
   async function injectPausedGoalNote(threadId) {
     const state = readState(dir, threadId);
+    if (pendingSegment(dir, threadId) || state.terminal || state.goalRun) return null;
     const offset = state.goalUsageOffset;
-    if (!offset?.createdAt || !offset.lastAccountedTurnId || state.goalNoteFor === offset.lastAccountedTurnId) return;
+    if (!offset?.createdAt || !offset.lastAccountedTurnId || state.goalNoteFor === offset.lastAccountedTurnId) return null;
     try {
       const goal = await readOptionalGoal(call, threadId);
       if (goal?.status === 'paused' && offset.createdAt === goal.createdAt) {
@@ -454,17 +456,16 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
           threadId,
           items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: buildGoalPauseNote(goal, offset) }] }],
         });
-        updateThreadState(dir, threadId, { goalNoteFor: offset.lastAccountedTurnId });
+        if (!(closed && !shared)) updateThreadState(dir, threadId, { goalNoteFor: offset.lastAccountedTurnId });
       }
+      return null;
     } catch (error) {
-      notify('warning', {
-        threadId,
-        message: 'Could not add the paused Gemini goal note for other models' + (error?.message ? ': ' + error.message : '.'),
-      });
+      return 'Could not add the paused Gemini goal note for other models' + (error?.message ? ': ' + error.message : '.');
     }
   }
 
   async function opened(method, params, base) {
+    if (closed) return base;
     if (helper(params) || helper(base.thread)) {
       helpers.set(base.thread.id, base.model);
       return base;
@@ -501,8 +502,13 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     if (choice || saved || state.segments.length || state.terminal || state.goalRun || state.goalUsageOffset) own(threadId);
     if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
     threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
-    if (!choice) await injectPausedGoalNote(threadId);
+    const warning = !choice ? await injectPausedGoalNote(threadId) : null;
+    if (closed) {
+      shared?.release(threadId);
+      return base;
+    }
     subscribe();
+    if (warning && !closed) notify('warning', { threadId, message: warning });
     return result(choice, threadSettings);
   }
   // Return true only when this connection owns the reply.
@@ -707,7 +713,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         try { result = await call(method, params); }
         catch (error) { thread.choice = previous; throw error; }
         updateThreadState(dir, params.threadId, { selection: null });
-        await injectPausedGoalNote(params.threadId);
+        const warning = await injectPausedGoalNote(params.threadId);
+        if (warning && !closed) notify('warning', { threadId: params.threadId, message: warning });
         reply(id, result); return true;
       }
     }
@@ -745,6 +752,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     isBusy: id => running.has(id) || activatingGoals.has(id),
     isHelper: id => helpers.has(id),
     async close() {
+    closed = true;
     if (shared) { for (const id of attached) shared.detach(id, send); attached.clear(); return; }
     for (const { controller } of running.values()) controller.abort();
     await Promise.allSettled([...running.values()].map(turn => turn.done));

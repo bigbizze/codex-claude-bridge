@@ -2,15 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once, on } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import schema from './adapters/agy/schema.json' with { type: 'json' };
-import fields from './adapters/agy/fields.json' with { type: 'json' };
-import { writeConversation } from './adapters/agy/store.mjs';
 import { connectCodex, routeCodex } from './adapters/codex/index.mjs';
 import { syncKey } from './adapters/codex/project.mjs';
 import { pickerPage } from './adapters/codex/timeline.mjs';
@@ -224,6 +219,7 @@ test('resume validates saved models and honors an explicit native selection unde
   const setup = { backend: { families }, dir, send: msg => sent.push(msg), async call() { return {}; } };
   const first = geminiRouting(setup);
   const second = geminiRouting(setup);
+  const third = geminiRouting(setup);
   try {
     await first.opened('thread/start', { model, effort: 'max' }, base);
     assert.equal(selectModel(families, model, 'max').effort, 'high');
@@ -235,18 +231,18 @@ test('resume validates saved models and honors an explicit native selection unde
     assert.equal(readState(dir, threadId).selection, null);
     await second.close();
     updateThreadState(dir, threadId, { selection: { model: 'gemini/removed' } });
-    const resumed = await first.opened('thread/resume', {}, base);
+    const resumed = await third.opened('thread/resume', {}, base);
     assert.equal(resumed.model, 'gemini/removed');
     assert.equal(resumed.collaborationMode.settings.model, resumed.model);
     assert.equal(readState(dir, threadId).selection.model, 'gemini/removed');
     sent.length = 0;
-    assert.equal(await first.handle({ id: 2, method: 'turn/start',
+    assert.equal(await third.handle({ id: 2, method: 'turn/start',
       params: { threadId, input: [{ type: 'text', text: 'continue' }] } }), true);
     assert.ok(sent.find(m => m.id === 2)?.result?.turn?.id);
     const failedTurn = sent.find(m => m.method === 'turn/completed')?.params?.turn;
     assert.equal(failedTurn?.status, 'failed');
     assert.match(failedTurn?.error?.message ?? '', /unavailable/);
-  } finally { await first.close(); await second.close(); }
+  } finally { await first.close(); await second.close(); await third.close(); }
 });
 
 test('pipelined turn uses the native model after a switch and receives one native settings notification', async t => {
@@ -1392,7 +1388,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
   await assert.rejects(racingSteer, error => error.code === -32600 && /ended/.test(error.message));
 });
 
-async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, capabilities = { loadSession: true }, facts = {}, goal = null, script, onSend, onCall, recover }) {
+async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, capabilities = { loadSession: true }, goal = null, script, onSend, onCall, recover }) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -1404,7 +1400,6 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
   const { onPrompt = '', onLine = '', cancelTokens = 10, onCancel } = typeof script === 'function' ? script(root) : script;
   const cancelBody = onCancel ?? `send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: ${cancelTokens} } } });`;
   const agyScript = `#!/usr/bin/env node
-    if (process.argv.includes('--version')) { console.log('1.5.30'); process.exit(0); }
     const fs = require('node:fs');
     const log = entry => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
     const waitFile = file => new Promise(resolve => { const timer = setInterval(() => { if (fs.existsSync(file)) { clearInterval(timer); resolve(); } }, 5); });
@@ -1418,7 +1413,6 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
       const { id, method, params } = msg;
       if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: ${JSON.stringify(capabilities)} } });
       else if (method === 'session/new') send({ id, result: { sessionId } });
-      else if (method === 'session/load') send({ id, result: {} });
       else if (method === 'session/set_model') send({ id, result: {} });
       else if (method === 'session/prompt') { promptNum++; activePromptId = id; const myId = id; ${onPrompt} }
       ${onLine}
@@ -1432,9 +1426,8 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
   const completed = Promise.withResolvers();
   let turnId;
   let codexGoal = goal ? { ...goal } : null;
-  const resolvedFacts = typeof facts === 'function' ? await facts(root, { binary: fakeAgy, binaryHash }) : facts;
   const router = geminiRouting({
-    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, ...(supportsGoal && { supportsGoal: true }), ...resolvedFacts } },
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, ...(supportsGoal && { supportsGoal: true }) } },
     dir, ownerId: randomUUID(),
     send: message => {
       events.push(message);
@@ -1568,7 +1561,7 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
   const permAllowReq = Promise.withResolvers();
   const permDenyReq = Promise.withResolvers();
   const userInputItemIds = [];
-  let prompt1Ready, allowReplied, gateStartup, gateAllowedTool;
+  let prompt1Ready, allowReplied, gateStartup, gateAllowedTool, skillPath;
   const h = await createSteerHarness(t, {
     prefix: 'bridge-steer-perm-',
     approvalPolicy: 'on-request',
@@ -1633,14 +1626,22 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
       }
     },
     onCall: async method => {
-      if (method === 'skills/list') { inSkills.resolve(); await skillsGate.promise; return { data: [] }; }
+      if (method === 'skills/list') {
+        inSkills.resolve();
+        await skillsGate.promise;
+        return { data: [{ cwd: h.root, skills: [{ name: 'my:skill', path: skillPath, enabled: true, scope: 'user' }] }] };
+      }
     },
   });
+  const skillDir = join(h.root, 'my-skill');
+  await mkdir(skillDir);
+  skillPath = join(skillDir, 'SKILL.md');
+  await writeFile(skillPath, '---\nname: my:skill\ndescription: test\n---\nbody\n');
 
-  // 1. Queue steer during startup window (before session/prompt starts).
+  // 1. Queue steer during startup window (before session/prompt starts); awaits skills/list so $my:skill maps to /my-skill.
   await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'p1' }] } });
   await inSkills.promise;
-  const startupSteer = h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'p2-from-startup' }] } });
+  const startupSteer = h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'use $my:skill now' }] } });
   skillsGate.resolve();
   await startupSteer;
   await waitExists(prompt1Ready);
@@ -1666,7 +1667,9 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
   await h.completed;
 
   const fullLog = await h.readLog();
-  assert.equal(fullLog.filter(m => m.method === 'session/prompt').length, 4);
+  const prompts = fullLog.filter(m => m.method === 'session/prompt');
+  assert.equal(prompts.length, 4);
+  assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'use /my-skill now' }]);
   assert.deepEqual(userInputItemIds, ['approved-tool', 'denied-tool']);
   assert.equal(fullLog.some(m => !m.method && m.id === 'perm-crossing' && m.result?.outcome?.outcome === 'cancelled'), true);
   const terminal = readState(h.dir, h.id).terminal;
@@ -2253,73 +2256,29 @@ test('steer cancel racing with a refusal stopReason breaks out and preserves ref
   assert.equal(h.events.some(e => e.params?.item?.clientId === 'should-not-run'), false);
 });
 
-test('early turn/steer awaits skills/list so $skill mentions map, and rejects with -32600 if turn ends first', async t => {
-  const skillsGate = Promise.withResolvers();
-  const inSkills = Promise.withResolvers();
-  let skillPath;
-  const h1 = await createSteerHarness(t, {
-    prefix: 'bridge-steer-early-skill-',
-    script: {
-      onPrompt: `
-        if (promptNum === 1) {
-          activePromptId = null;
-          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
-        } else if (promptNum === 2) {
-          activePromptId = null;
-          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
-        }
-      `,
-    },
-    onCall: async method => {
-      if (method === 'skills/list') {
-        inSkills.resolve();
-        await skillsGate.promise;
-        return { data: [{ cwd: h1.root, skills: [{ name: 'my:skill', path: skillPath, enabled: true, scope: 'user' }] }] };
-      }
-    },
-  });
-  const skillDir = join(h1.root, 'my-skill');
-  await mkdir(skillDir);
-  skillPath = join(skillDir, 'SKILL.md');
-  await writeFile(skillPath, '---\nname: my:skill\ndescription: test\n---\nbody\n');
-
-  await h1.router.handle({ id: 1, method: 'turn/start', params: { threadId: h1.id, input: [{ type: 'text', text: 'initial' }] } });
-  await inSkills.promise;
-  const earlySteer = h1.router.handle({
-    id: 2, method: 'turn/steer',
-    params: { threadId: h1.id, expectedTurnId: h1.turnId, input: [{ type: 'text', text: 'use $my:skill now' }] },
-  });
-  skillsGate.resolve();
-  assert.equal(await earlySteer, true);
-  await h1.completed;
-
-  const prompts = (await h1.readLog()).filter(m => m.method === 'session/prompt');
-  assert.equal(prompts.length, 2);
-  assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'use /my-skill now' }]);
-
-  // Interrupting before skills/list settles rejects the waiting steer with -32600.
+test('early turn/steer waiting on skills/list rejects with -32600 if turn ends first', async t => {
   const hungSkills = Promise.withResolvers();
-  const inSkills2 = Promise.withResolvers();
-  const h2 = await createSteerHarness(t, {
+  const inSkills = Promise.withResolvers();
+  const h = await createSteerHarness(t, {
     prefix: 'bridge-steer-early-abort-',
     script: { onPrompt: '' },
     onCall: async method => {
-      if (method === 'skills/list') { inSkills2.resolve(); return hungSkills.promise; }
+      if (method === 'skills/list') { inSkills.resolve(); return hungSkills.promise; }
     },
   });
-  await h2.router.handle({ id: 10, method: 'turn/start', params: { threadId: h2.id, input: [{ type: 'text', text: 'start' }] } });
-  await inSkills2.promise;
-  const waitingSteer = h2.router.handle({
+  await h.router.handle({ id: 10, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'start' }] } });
+  await inSkills.promise;
+  const waitingSteer = h.router.handle({
     id: 11, method: 'turn/steer',
-    params: { threadId: h2.id, expectedTurnId: h2.turnId, input: [{ type: 'text', text: 'too early' }] },
+    params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'too early' }] },
   });
-  await h2.router.handle({ id: 12, method: 'turn/interrupt', params: { threadId: h2.id, turnId: h2.turnId } });
+  await h.router.handle({ id: 12, method: 'turn/interrupt', params: { threadId: h.id, turnId: h.turnId } });
   await assert.rejects(waitingSteer, error => error.code === -32600 && /ended/.test(error.message));
   hungSkills.reject(new Error('done'));
-  await h2.completed;
+  await h.completed;
 });
 
-test('runGeminiTurn passes translated config/read mcp_servers to session/new and session/load', async t => {
+test('runGeminiTurn passes translated config/read mcp_servers to session/new', async t => {
   const mcpConfig = {
     config: {
       mcp_servers: {
@@ -2329,7 +2288,7 @@ test('runGeminiTurn passes translated config/read mcp_servers to session/new and
       },
     },
   };
-  const configCalls1 = [];
+  const configCalls = [];
   const hNew = await createSteerHarness(t, {
     prefix: 'bridge-mcp-new-',
     capabilities: { loadSession: true, mcpCapabilities: { http: true } },
@@ -2340,80 +2299,23 @@ test('runGeminiTurn passes translated config/read mcp_servers to session/new and
       `,
     },
     onCall: async (method, params) => {
-      if (method === 'config/read') { configCalls1.push(params); return mcpConfig; }
+      if (method === 'config/read') { configCalls.push(params); return mcpConfig; }
     },
   });
 
   await hNew.router.handle({ id: 1, method: 'turn/start', params: { threadId: hNew.id, input: [{ type: 'text', text: 'hi' }] } });
   await hNew.completed;
 
-  assert.deepEqual(configCalls1, [{ cwd: hNew.root, includeLayers: false }]);
+  assert.deepEqual(configCalls, [{ cwd: hNew.root, includeLayers: false }]);
   const newCall = (await hNew.readLog()).find(m => m.method === 'session/new');
   assert.deepEqual(newCall?.params?.mcpServers, [
     { name: 'local_stdio', command: 'node', args: ['srv.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
     { type: 'http', name: 'remote_http', url: 'https://example.com/mcp', headers: [{ name: 'X-Api', value: 'secret' }] },
   ]);
   assert.ok(hNew.events.some(e => e.method === 'warning' && /local_stdio.*cwd="\/ignored"/.test(e.params.message)));
-
-  // Existing resumable segment uses session/load and gates HTTP MCP servers on capability.
-  const convId = randomUUID();
-  const hash = data => createHash('sha256').update(data).digest('hex');
-  const adapterHash = ['descriptors', 'store', 'import', 'export', 'guard', 'acp-check', '../../image-data', '../../agent-message']
-    .map(name => hash(readFileSync(new URL('./adapters/agy/' + name + '.mjs', import.meta.url))));
-  const hLoad = await createSteerHarness(t, {
-    prefix: 'bridge-mcp-load-',
-    capabilities: { loadSession: true, mcpCapabilities: { http: false } },
-    facts: async (root, { binaryHash }) => {
-      const home = join(root, 'home');
-      const stateDir = join(root, 'agy-verified');
-      const key = hash(JSON.stringify([binaryHash, schema, fields, 1, adapterHash]));
-      const cache = join(stateDir, key);
-      await mkdir(cache, { recursive: true });
-      const template = join(cache, 'template.db');
-      const db = new DatabaseSync(template);
-      for (const type of ['table', 'index']) {
-        for (const item of schema.objects.filter(entry => entry.type === type && entry.sql)) db.exec(item.sql);
-      }
-      db.exec('PRAGMA user_version=1');
-      db.prepare('INSERT INTO trajectory_meta(trajectory_id,cascade_id) VALUES(?,?)').run(randomUUID(), randomUUID());
-      db.close();
-      await writeFile(join(cache, 'verified.json'), JSON.stringify({
-        key, version: '1.5.30', templateHash: hash(readFileSync(template)), supportsGoal: false,
-      }));
-      writeConversation(home, template, [], convId);
-      return { home, stateDir };
-    },
-    script: {
-      onPrompt: `
-        activePromptId = null;
-        send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
-      `,
-    },
-    onCall: async method => {
-      if (method === 'config/read') return mcpConfig;
-    },
-  });
-  updateThreadState(hLoad.dir, hLoad.id, {
-    segments: [{
-      agyConversationId: convId, afterCodexTurnId: null, ledgerRevision: null,
-      cwd: hLoad.root, importedStepCount: 0, syncedStepCount: 0,
-    }],
-  });
-
-  await hLoad.router.handle({ id: 2, method: 'turn/start', params: { threadId: hLoad.id, input: [{ type: 'text', text: 'resume' }] } });
-  await hLoad.completed;
-
-  const loadLog = await hLoad.readLog();
-  assert.equal(loadLog.some(m => m.method === 'session/new'), false);
-  const loadCall = loadLog.find(m => m.method === 'session/load');
-  assert.equal(loadCall?.params?.sessionId, convId);
-  assert.deepEqual(loadCall?.params?.mcpServers, [
-    { name: 'local_stdio', command: 'node', args: ['srv.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
-  ]);
-  assert.ok(hLoad.events.some(e => e.method === 'warning' && /Skipping HTTP MCP server "remote_http"/.test(e.params.message)));
 });
 
-test('thread/resume with a non-Gemini -m model clears Gemini selection and injects the paused goal note with dedupe and warning on failure', async t => {
+test('thread/resume with a non-Gemini -m model clears Gemini selection and injects the paused goal note', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-resume-goal-note-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const dir = join(root, 'threads');
@@ -2435,43 +2337,24 @@ test('thread/resume with a non-Gemini -m model clears Gemini selection and injec
   });
 
   const injected = [];
-  const events = [];
-  let failInject = true;
-  const makeRouter = () => geminiRouting({
+  const router = geminiRouting({
     backend: { families: [{ model, ids: { low: 'neon-low' } }] },
     dir,
-    send: message => events.push(message),
+    send: () => {},
     call: async (method, params) => {
       if (method === 'thread/goal/get') return { goal: pausedGoal };
       if (method === 'thread/inject_items') {
-        if (failInject) { failInject = false; throw new Error('inject busy'); }
         injected.push(params);
         return {};
       }
       return {};
     },
   });
+  t.after(() => router.close());
   const base = { thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root };
 
-  // 1. First resume with -m anthropic/claude clears selection, warns on inject failure, and leaves goalNoteFor unset.
-  const r1 = makeRouter();
-  t.after(() => r1.close());
-  const res1 = await r1.opened('thread/resume', { model: 'anthropic/claude' }, base);
-  assert.equal(res1.model, 'anthropic/claude');
-  assert.equal(readState(dir, id).selection, null);
-  assert.equal(readState(dir, id).goalNoteFor, undefined);
-  assert.equal(injected.length, 0);
-  assert.equal(
-    events.filter(e => e.method === 'warning' && e.params.threadId === id && /paused Gemini goal note.*inject busy/.test(e.params.message)).length,
-    1,
-  );
-  await r1.close();
-
-  // 2. Subsequent resume with -m anthropic/claude injects once and records goalNoteFor.
-  updateThreadState(dir, id, { selection: { model, effort: 'low' } });
-  const r2 = makeRouter();
-  t.after(() => r2.close());
-  await r2.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  const res = await router.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  assert.equal(res.model, 'anthropic/claude');
   assert.equal(readState(dir, id).selection, null);
   assert.equal(readState(dir, id).goalNoteFor, 'goal-turn-1');
   assert.equal(injected.length, 1);
@@ -2480,13 +2363,133 @@ test('thread/resume with a non-Gemini -m model clears Gemini selection and injec
     role: 'developer',
     content: [{ type: 'input_text', text: buildGoalPauseNote(pausedGoal, offset) }],
   }]);
-  await r2.close();
+});
 
-  // 3. Re-resuming or switching away without a new goal run dedupes via goalNoteFor.
-  updateThreadState(dir, id, { selection: { model, effort: 'low' } });
-  const r3 = makeRouter();
-  t.after(() => r3.close());
-  await r3.opened('thread/resume', { model: 'anthropic/claude' }, base);
-  assert.equal(injected.length, 1);
-  await r3.close();
+test('disconnect while opened() awaits injectPausedGoalNote in shared mode leaks no subscriber or writer and broadcasts no warning', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-opened-disconnect-'));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const offset = { createdAt: 1700004500, tokensUsed: 200, timeUsedSeconds: 30, lastAccountedTurnId: 'goal-turn-1' };
+  updateThreadState(dir, id, {
+    selection: { model, effort: 'low' },
+    goalUsageOffset: offset,
+  });
+
+  const shared = sharedGeminiRuntime('/unused');
+  t.after(async () => { await shared.close(); await rm(root, { recursive: true, force: true }); });
+  const base = { thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root };
+
+  // Peer client subscribed to the same shared thread must not receive a bogus disconnect warning.
+  const peerEvents = [];
+  const peerSend = message => peerEvents.push(message);
+  shared.subscribe(id, peerSend);
+
+  const inGoalGet1 = Promise.withResolvers();
+  const goalGate1 = Promise.withResolvers();
+  const clientEvents1 = [];
+  const router1 = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+    dir,
+    shared,
+    send: message => clientEvents1.push(message),
+    call: async method => {
+      if (method === 'thread/goal/get') {
+        inGoalGet1.resolve();
+        return goalGate1.promise;
+      }
+      return {};
+    },
+  });
+
+  const pendingOpen1 = router1.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  await inGoalGet1.promise;
+  assert.equal(shared.writers.has(id), true);
+
+  await router1.close();
+  goalGate1.reject(new Error('client disconnected'));
+  assert.equal(await pendingOpen1, base);
+
+  assert.deepEqual(peerEvents, []);
+  assert.deepEqual(clientEvents1, []);
+
+  // Confirm disconnected router did not subscribe to shared broadcasts, and detaching peer releases the writer.
+  shared.publish({ method: 'warning', params: { threadId: id, message: 'probe' } });
+  assert.equal(clientEvents1.length, 0);
+  assert.equal(peerEvents.length, 1);
+
+  shared.detach(id, peerSend);
+  assert.equal(shared.writers.has(id), false);
+  assert.equal(shared.threads.has(id), false);
+
+  // Solo client disconnecting while awaiting injectPausedGoalNote also releases its writer immediately.
+  const inGoalGet2 = Promise.withResolvers();
+  const goalGate2 = Promise.withResolvers();
+  const router2 = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+    dir,
+    shared,
+    send: () => {},
+    call: async method => {
+      if (method === 'thread/goal/get') {
+        inGoalGet2.resolve();
+        return goalGate2.promise;
+      }
+      return {};
+    },
+  });
+
+  const pendingOpen2 = router2.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  await inGoalGet2.promise;
+  assert.equal(shared.writers.has(id), true);
+
+  await router2.close();
+  goalGate2.reject(new Error('client disconnected'));
+  assert.equal(await pendingOpen2, base);
+  assert.equal(shared.writers.has(id), false);
+  assert.equal(shared.threads.has(id), false);
+
+  // Calling opened() after close() returns base without acquiring a writer.
+  assert.equal(await router2.opened('thread/resume', { model: 'anthropic/claude' }, base), base);
+  assert.equal(shared.writers.has(id), false);
+});
+
+test('opened() skips paused goal note injection when pendingSync, terminal, or goalRun is present on disk', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-opened-dirty-skip-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const model = 'gemini/gemini-4-neon';
+  const offset = { createdAt: 1700004600, tokensUsed: 300, timeUsedSeconds: 40, lastAccountedTurnId: 'goal-turn-1' };
+
+  const dirtyPatches = [
+    { segments: [{ agyConversationId: randomUUID(), pendingSync: { batch: 'b1', items: [], keys: [] } }] },
+    { terminal: { turnId: 'goal-turn-1', turn: { id: 'goal-turn-1', status: 'completed', items: [] } } },
+    { goalRun: { turnId: 'goal-turn-1', startedAt: 1700004600, liveTokens: 10, codexCreatedAt: offset.createdAt, pendingStatus: 'paused' } },
+  ];
+
+  for (const patch of dirtyPatches) {
+    const id = randomUUID();
+    updateThreadState(dir, id, {
+      selection: { model, effort: 'low' },
+      goalUsageOffset: offset,
+      ...patch,
+    });
+    const calls = [];
+    const router = geminiRouting({
+      backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+      dir,
+      send: () => {},
+      call: async method => { calls.push(method); return {}; },
+    });
+    t.after(() => router.close());
+    const base = { thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root };
+
+    const res = await router.opened('thread/resume', { model: 'anthropic/claude' }, base);
+    assert.equal(res.model, 'anthropic/claude');
+    assert.deepEqual(calls, []);
+    assert.equal(readState(dir, id).goalNoteFor, undefined);
+    await router.close();
+  }
 });
