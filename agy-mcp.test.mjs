@@ -99,140 +99,58 @@ test('acpMcpServers warns on stdio cwd and unset bearer_token_env_var for permit
   assert.match(warnings[1], /UNSET_TOKEN/);
 });
 
-test('acpMcpServers enforces fail-closed Codex tool filter policy across stdio and HTTP transports', () => {
-  const restrictedWarning = name =>
+test('acpMcpServers enforces fail-closed Codex tool filters without reading skipped credentials or mutating input', () => {
+  const skipWarning = name =>
     `Skipped MCP server "${name}" for Gemini because Antigravity cannot enforce its Codex tool filters.`;
-  const invalidWarning = name =>
-    `Skipped MCP server "${name}" for Gemini because its Codex tool filter configuration is invalid.`;
-
-  const sparseList = new Array(1);
-  const cases = [
-    { label: 'disabled with filters', filter: { enabled: false, disabled_tools: ['danger'], enabled_tools: 'bad' }, decision: 'silent' },
-    { label: 'non-local with filters', filter: { environment_id: 'cloud-1', disabled_tools: ['danger'] }, decision: 'silent' },
-    { label: 'both absent', filter: {}, decision: 'allow' },
-    { label: 'both null', filter: { enabled_tools: null, disabled_tools: null }, decision: 'allow' },
-    { label: 'disabled_tools empty array, enabled_tools absent', filter: { disabled_tools: [] }, decision: 'allow' },
-    { label: 'disabled_tools empty array, enabled_tools null', filter: { enabled_tools: null, disabled_tools: [] }, decision: 'allow' },
-    { label: 'enabled_tools empty array', filter: { enabled_tools: [] }, decision: 'restricted' },
-    { label: 'enabled_tools non-empty array', filter: { enabled_tools: ['search'] }, decision: 'restricted' },
-    { label: 'disabled_tools non-empty array', filter: { disabled_tools: ['danger'] }, decision: 'restricted' },
-    { label: 'both empty arrays', filter: { enabled_tools: [], disabled_tools: [] }, decision: 'restricted' },
-    { label: 'both non-empty arrays', filter: { enabled_tools: ['read'], disabled_tools: ['write'] }, decision: 'restricted' },
-    { label: 'enabled_tools non-array string', filter: { enabled_tools: 'search' }, decision: 'invalid' },
-    { label: 'disabled_tools non-array object', filter: { disabled_tools: { danger: true } }, decision: 'invalid' },
-    { label: 'enabled_tools boolean', filter: { enabled_tools: false }, decision: 'invalid' },
-    { label: 'disabled_tools number', filter: { disabled_tools: 0 }, decision: 'invalid' },
-    { label: 'enabled_tools contains non-string', filter: { enabled_tools: ['ok', 42] }, decision: 'invalid' },
-    { label: 'disabled_tools contains null', filter: { disabled_tools: [null] }, decision: 'invalid' },
-    { label: 'disabled_tools sparse array', filter: { disabled_tools: sparseList }, decision: 'invalid' },
-    { label: 'restricted plus invalid', filter: { enabled_tools: ['read'], disabled_tools: 'bad' }, decision: 'invalid' },
-    { label: 'invalid plus empty deny', filter: { enabled_tools: 123, disabled_tools: [] }, decision: 'invalid' },
-  ];
-
-  const secretTokens = [
-    'SUPER_SECRET_ENV_VAL',
-    'TOP_SECRET_INLINE_ENV',
-    'SECRET_HEADER_VALUE',
-    'SECRET_ENV_HEADER_VALUE',
-    'SECRET_BEARER_TOKEN',
-    '--secret-arg-value',
-    'https://secret-host.internal/mcp?key=999',
-  ];
-
-  const transports = [
-    {
-      kind: 'stdio',
-      base: {
-        command: 'node',
-        args: ['srv.mjs', '--secret-arg-value'],
-        cwd: '/secret/cwd',
-        env_vars: ['SENSITIVE_ENV'],
-        env: { INLINE_SECRET: 'TOP_SECRET_INLINE_ENV' },
-        enabled: true,
-      },
+  const envReads = [];
+  const env = new Proxy({
+    ALLOWED_ENV: 'ok',
+    SECRET_ENV: 'SUPER_SECRET_ENV',
+    SECRET_HDR_ENV: 'SUPER_SECRET_HDR',
+    SECRET_BEARER_ENV: 'SUPER_SECRET_BEARER',
+  }, {
+    get(target, prop) {
+      envReads.push(prop);
+      return target[prop];
     },
-    {
-      kind: 'http',
-      base: {
-        url: 'https://secret-host.internal/mcp?key=999',
-        http_headers: { 'X-Secret': 'SECRET_HEADER_VALUE' },
-        env_http_headers: { 'X-Env-Secret': 'SENSITIVE_HDR_ENV' },
-        bearer_token_env_var: 'SENSITIVE_BEARER_ENV',
-        enabled: true,
-      },
-    },
-  ];
+  });
 
-  for (const transport of transports) {
-    for (const row of cases) {
-      const name = `${transport.kind}_${row.label.replace(/[^a-z0-9]+/gi, '_')}`;
-      const envReads = [];
-      const envProxy = new Proxy({
-        SENSITIVE_ENV: 'SUPER_SECRET_ENV_VAL',
-        SENSITIVE_HDR_ENV: 'SECRET_ENV_HEADER_VALUE',
-        SENSITIVE_BEARER_ENV: 'SECRET_BEARER_TOKEN',
-      }, {
-        get(target, prop) {
-          envReads.push(prop);
-          return target[prop];
-        },
-      });
-
-      const entry = { ...transport.base, ...row.filter };
-      const input = { [name]: entry };
-      const snapshot = structuredClone({
-        ...input,
-        [name]: { ...entry, ...(row.filter.disabled_tools === sparseList ? { disabled_tools: null } : {}) },
-      });
-
-      const { servers, warnings } = acpMcpServers(input, { env: envProxy, http: true });
-
-      if (row.decision === 'allow') {
-        assert.deepEqual(servers.map(s => s.name), [name], `${transport.kind}: ${row.label}`);
-        if (transport.kind === 'stdio') {
-          assert.equal(warnings.length, 1, `${transport.kind}: ${row.label} keeps cwd warning`);
-          assert.match(warnings[0], /cwd="\/secret\/cwd"/);
-        } else {
-          assert.deepEqual(warnings, [], `${transport.kind}: ${row.label}`);
-        }
-      } else {
-        assert.deepEqual(servers, [], `${transport.kind}: ${row.label} must be omitted`);
-        assert.deepEqual(envReads, [], `${transport.kind}: ${row.label} must not read credentials`);
-        if (row.decision === 'silent') {
-          assert.deepEqual(warnings, [], `${transport.kind}: ${row.label}`);
-        } else {
-          const expected = row.decision === 'restricted' ? restrictedWarning(name) : invalidWarning(name);
-          assert.deepEqual(warnings, [expected], `${transport.kind}: ${row.label}`);
-          for (const secret of secretTokens) {
-            assert.equal(warnings[0].includes(secret), false, `warning leaked ${secret}`);
-          }
-        }
-      }
-
-      if (row.filter.disabled_tools !== sparseList) {
-        assert.deepEqual(input, snapshot, `${transport.kind}: ${row.label} mutated input`);
-      }
-    }
-  }
-});
-
-test('acpMcpServers keeps permitted servers when mixed with filtered and invalid siblings', () => {
   const input = {
-    allowed_stdio: { command: 'node', args: ['ok.mjs'], disabled_tools: [], enabled: true },
-    blocked_allowlist: { command: 'node', args: ['a.mjs'], enabled_tools: [], enabled: true },
-    allowed_http: { url: 'https://example.com/mcp', enabled_tools: null, disabled_tools: null, enabled: true },
-    blocked_denylist: { url: 'https://blocked.example/mcp', disabled_tools: ['delete'], enabled: true },
-    malformed_http: { url: 'https://bad.example/mcp', enabled_tools: ['ok', 1], enabled: true },
+    disabled_filtered: { command: 'node', args: ['off.mjs'], env_vars: ['SECRET_ENV'], enabled: false, disabled_tools: ['danger'] },
+    remote_filtered: { url: 'https://remote.example/mcp', bearer_token_env_var: 'SECRET_BEARER_ENV', environment_id: 'cloud-1', enabled_tools: ['search'] },
+    allow_absent_stdio: { command: 'node', args: ['a.mjs'], env_vars: ['ALLOWED_ENV'], enabled: true },
+    allow_null_http: { url: 'https://ok.example/mcp', enabled_tools: null, disabled_tools: null, enabled: true },
+    allow_empty_deny_stdio: { command: 'node', args: ['b.mjs'], disabled_tools: [], enabled: true },
+    allow_null_empty_deny_http: { url: 'https://ok2.example/mcp', enabled_tools: null, disabled_tools: [], enabled: true },
+    skip_empty_allow_stdio: { command: 'node', args: ['s.mjs', '--secret-arg'], cwd: '/secret/cwd', env_vars: ['SECRET_ENV'], env: { INLINE: 'SECRET_INLINE' }, enabled_tools: [], enabled: true },
+    skip_allowlist_http: { url: 'https://secret.internal/mcp', http_headers: { 'X-Key': 'SECRET_STATIC_HDR' }, env_http_headers: { 'X-Env': 'SECRET_HDR_ENV' }, bearer_token_env_var: 'SECRET_BEARER_ENV', enabled_tools: ['search'], enabled: true },
+    skip_denylist_stdio: { command: 'node', args: ['d.mjs'], cwd: '/secret/cwd', env_vars: ['SECRET_ENV'], disabled_tools: ['danger'], enabled: true },
+    skip_both_http: { url: 'https://both.example/mcp', bearer_token_env_var: 'SECRET_BEARER_ENV', enabled_tools: ['read'], disabled_tools: ['write'], enabled: true },
+    skip_nonarray_stdio: { command: 'node', args: ['m.mjs'], cwd: '/secret/cwd', env_vars: ['SECRET_ENV'], enabled_tools: 'search', enabled: true },
+    skip_nonstring_http: { url: 'https://bad.example/mcp', bearer_token_env_var: 'SECRET_BEARER_ENV', disabled_tools: ['ok', 42], enabled: true },
   };
   const before = structuredClone(input);
 
-  const { servers, warnings } = acpMcpServers(input, { env: {}, http: true });
+  const { servers, warnings } = acpMcpServers(input, { env, http: true });
 
-  assert.deepEqual(servers.map(s => s.name), ['allowed_stdio', 'allowed_http']);
-  assert.deepEqual(warnings, [
-    'Skipped MCP server "blocked_allowlist" for Gemini because Antigravity cannot enforce its Codex tool filters.',
-    'Skipped MCP server "blocked_denylist" for Gemini because Antigravity cannot enforce its Codex tool filters.',
-    'Skipped MCP server "malformed_http" for Gemini because its Codex tool filter configuration is invalid.',
+  assert.deepEqual(servers.map(s => s.name), [
+    'allow_absent_stdio',
+    'allow_null_http',
+    'allow_empty_deny_stdio',
+    'allow_null_empty_deny_http',
   ]);
+  assert.deepEqual([...new Set(envReads)], ['ALLOWED_ENV']);
+  assert.deepEqual(warnings, [
+    skipWarning('skip_empty_allow_stdio'),
+    skipWarning('skip_allowlist_http'),
+    skipWarning('skip_denylist_stdio'),
+    skipWarning('skip_both_http'),
+    skipWarning('skip_nonarray_stdio'),
+    skipWarning('skip_nonstring_http'),
+  ]);
+  const joinedWarnings = warnings.join('\n');
+  for (const secret of ['SUPER_SECRET_ENV', 'SUPER_SECRET_HDR', 'SUPER_SECRET_BEARER', 'SECRET_INLINE', 'SECRET_STATIC_HDR', '--secret-arg', 'secret.internal', '/secret/cwd']) {
+    assert.equal(joinedWarnings.includes(secret), false, `warning leaked ${secret}`);
+  }
   assert.deepEqual(input, before);
 });

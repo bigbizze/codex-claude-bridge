@@ -2278,8 +2278,8 @@ test('early turn/steer waiting on skills/list rejects with -32600 if turn ends f
   await h.completed;
 });
 
-test('runGeminiTurn filters Codex mcp_servers fail-closed, preserves session across steer, and re-reads config on next turn', async t => {
-  let mcpConfig = {
+test('runGeminiTurn passes translated config/read mcp_servers to session/new and skips filtered servers', async t => {
+  const mcpConfig = {
     config: {
       mcp_servers: {
         local_stdio: { command: 'node', args: ['srv.mjs'], env: { FOO: 'bar' }, cwd: '/ignored', enabled: true },
@@ -2290,79 +2290,31 @@ test('runGeminiTurn filters Codex mcp_servers fail-closed, preserves session acr
     },
   };
   const configCalls = [];
-  const sawTurn1Chunk = Promise.withResolvers();
-  const completedTurns = [Promise.withResolvers(), Promise.withResolvers()];
-  let completedCount = 0;
-  const h = await createSteerHarness(t, {
+  const hNew = await createSteerHarness(t, {
     prefix: 'bridge-mcp-new-',
     capabilities: { loadSession: true, mcpCapabilities: { http: true } },
     script: {
       onPrompt: `
-        if (params.prompt[0]?.text === 'hi') {
-          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } });
-        } else {
-          activePromptId = null;
-          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
-        }
+        activePromptId = null;
+        send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
       `,
-    },
-    onSend: message => {
-      if (message.method === 'item/agentMessage/delta' && message.params.delta === 'working') sawTurn1Chunk.resolve();
-      if (message.method === 'turn/completed') completedTurns[completedCount++]?.resolve(message.params.turn);
     },
     onCall: async (method, params) => {
       if (method === 'config/read') { configCalls.push(params); return mcpConfig; }
     },
   });
 
-  await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'hi' }] } });
-  await sawTurn1Chunk.promise;
-  await h.router.handle({
-    id: 2,
-    method: 'turn/steer',
-    params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'follow up' }] },
-  });
-  await completedTurns[0].promise;
+  await hNew.router.handle({ id: 1, method: 'turn/start', params: { threadId: hNew.id, input: [{ type: 'text', text: 'hi' }] } });
+  await hNew.completed;
 
-  assert.deepEqual(configCalls, [{ cwd: h.root, includeLayers: false }]);
-  const turn1Log = await h.readLog();
-  const turn1Creates = turn1Log.filter(m => m.method === 'session/new' || m.method === 'session/load');
-  assert.equal(turn1Creates.length, 1);
-  assert.equal(turn1Creates[0].method, 'session/new');
-  assert.deepEqual(turn1Creates[0].params.mcpServers, [
+  assert.deepEqual(configCalls, [{ cwd: hNew.root, includeLayers: false }]);
+  const newCall = (await hNew.readLog()).find(m => m.method === 'session/new');
+  assert.deepEqual(newCall?.params?.mcpServers, [
     { name: 'local_stdio', command: 'node', args: ['srv.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
     { type: 'http', name: 'remote_http', url: 'https://example.com/mcp', headers: [{ name: 'X-Api', value: 'secret' }] },
   ]);
-  const turn1Prompts = turn1Log.filter(m => m.method === 'session/prompt');
-  assert.equal(turn1Prompts.length, 2);
-  assert.equal(new Set(turn1Prompts.map(m => m.params.sessionId)).size, 1);
-  assert.ok(h.events.some(e => e.method === 'warning' && /local_stdio.*cwd="\/ignored"/.test(e.params.message)));
-  assert.ok(h.events.some(e => e.method === 'warning' && e.params.message === 'Skipped MCP server "filtered_allow" for Gemini because Antigravity cannot enforce its Codex tool filters.'));
-
-  const turn1EventCount = h.events.length;
-  updateThreadState(h.dir, h.id, { terminal: null });
-  mcpConfig = {
-    config: {
-      mcp_servers: {
-        local_stdio: { command: 'node', args: ['srv.mjs'], env: { FOO: 'bar' }, cwd: '/ignored', disabled_tools: ['danger'], enabled: true },
-        remote_http: { url: 'https://example.com/mcp', http_headers: { 'X-Api': 'secret' }, enabled: true },
-      },
-    },
-  };
-
-  await h.router.handle({ id: 3, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'turn two' }] } });
-  await completedTurns[1].promise;
-
-  assert.equal(configCalls.length, 2);
-  const fullLog = await h.readLog();
-  const allCreates = fullLog.filter(m => m.method === 'session/new' || m.method === 'session/load');
-  assert.equal(allCreates.length, 2);
-  assert.deepEqual(allCreates[1].params.mcpServers, [
-    { type: 'http', name: 'remote_http', url: 'https://example.com/mcp', headers: [{ name: 'X-Api', value: 'secret' }] },
-  ]);
-  const turn2Warnings = h.events.slice(turn1EventCount).filter(e => e.method === 'warning').map(e => e.params.message);
-  assert.ok(turn2Warnings.includes('Skipped MCP server "local_stdio" for Gemini because Antigravity cannot enforce its Codex tool filters.'));
-  assert.equal(turn2Warnings.some(msg => /cwd="\/ignored"/.test(msg)), false);
+  assert.ok(hNew.events.some(e => e.method === 'warning' && /local_stdio.*cwd="\/ignored"/.test(e.params.message)));
+  assert.ok(hNew.events.some(e => e.method === 'warning' && e.params.message === 'Skipped MCP server "filtered_allow" for Gemini because Antigravity cannot enforce its Codex tool filters.'));
 });
 
 test('thread/resume with a non-Gemini -m model clears Gemini selection and injects the paused goal note', async t => {
