@@ -1,3 +1,23 @@
+function isStringList(value) {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (typeof value[i] !== 'string') return false;
+  }
+  return true;
+}
+
+function toolFilterWarning(name, entry) {
+  const hasEnabled = entry.enabled_tools != null;
+  const hasDisabled = entry.disabled_tools != null;
+  if ((hasEnabled && !isStringList(entry.enabled_tools)) || (hasDisabled && !isStringList(entry.disabled_tools))) {
+    return `Skipped MCP server "${name}" for Gemini because its Codex tool filter configuration is invalid.`;
+  }
+  if (hasEnabled || (hasDisabled && entry.disabled_tools.length > 0)) {
+    return `Skipped MCP server "${name}" for Gemini because Antigravity cannot enforce its Codex tool filters.`;
+  }
+  return null;
+}
+
 export function acpMcpServers(codexMcpServers, { env = process.env, http = false } = {}) {
   const servers = [];
   const warnings = [];
@@ -7,6 +27,12 @@ export function acpMcpServers(codexMcpServers, { env = process.env, http = false
     if (!entry || typeof entry !== 'object') continue;
     if (entry.enabled === false) continue;
     if (entry.environment_id && entry.environment_id !== 'local') continue;
+
+    const filterWarning = toolFilterWarning(name, entry);
+    if (filterWarning) {
+      warnings.push(filterWarning);
+      continue;
+    }
 
     const explicitType = typeof entry.type === 'string' && entry.type ? entry.type : null;
 
@@ -67,10 +93,6 @@ export function acpMcpServers(codexMcpServers, { env = process.env, http = false
         warnings.push(`Skipping MCP server "${name}": unsupported transport type "${explicitType}".`);
       }
       continue;
-    }
-
-    if (entry.enabled_tools?.length || entry.disabled_tools?.length) {
-      warnings.push(`MCP server "${name}" has enabled_tools/disabled_tools in Codex config; Antigravity does not enforce per-tool MCP filters.`);
     }
   }
   return { servers, warnings };
