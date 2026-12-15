@@ -8,6 +8,13 @@ export function acpMcpServers(codexMcpServers, { env = process.env, http = false
     if (entry.enabled === false) continue;
     if (entry.environment_id && entry.environment_id !== 'local') continue;
 
+    const hasEnabled = entry.enabled_tools != null;
+    const hasDisabled = entry.disabled_tools != null && !(Array.isArray(entry.disabled_tools) && entry.disabled_tools.length === 0);
+    if (hasEnabled || hasDisabled) {
+      warnings.push(`Skipped MCP server "${name}" for Gemini because Antigravity cannot enforce its Codex tool filters.`);
+      continue;
+    }
+
     const explicitType = typeof entry.type === 'string' && entry.type ? entry.type : null;
 
     if (typeof entry.command === 'string' && entry.command) {
@@ -67,10 +74,6 @@ export function acpMcpServers(codexMcpServers, { env = process.env, http = false
         warnings.push(`Skipping MCP server "${name}": unsupported transport type "${explicitType}".`);
       }
       continue;
-    }
-
-    if (entry.enabled_tools?.length || entry.disabled_tools?.length) {
-      warnings.push(`MCP server "${name}" has enabled_tools/disabled_tools in Codex config; Antigravity does not enforce per-tool MCP filters.`);
     }
   }
   return { servers, warnings };

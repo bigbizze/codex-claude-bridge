@@ -28,7 +28,10 @@ test('project interrupted calls and keep Gemini reasoning, artifacts and refused
   const items = toInjectItems(history([...fixture.entries, { kind: 'reasoning' }, { kind: 'artifact' },
     { ...reply, content: text('whole refusal') }, { ...reply, content: [refusal, ...text('other text')] }]));
   assert.deepEqual(items.map(i => [i.type, i.role]), [['message', 'user'], ['message', 'assistant'], ['message', 'assistant']]);
-  assert.equal(items[1].content[0].text, '[Gemini tool call: read_file]\nArguments: {}\nResult (failed): The tool outcome is unknown.');
+  assert.equal(
+    items[1].content[0].text,
+    '[Gemini tool call: read_file]\nArguments: {}\nResult (unknown): Execution ended without confirmation. Verify the current state before retrying.',
+  );
   assert.deepEqual(items[2].content, [{ type: 'output_text', text: 'other text' }]);
 });
 

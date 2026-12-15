@@ -102,7 +102,9 @@ Enabled local MCP servers from your Codex config are forwarded to Antigravity
 over ACP (stdio, and HTTP when advertised). Antigravity spawns and connects to
 those MCP servers directly per turn, so stateful servers such as Playwright keep
 tab and DOM state across steers within one turn or `/goal` run and reset between
-separate turns. Image outputs from Gemini MCP tools sync to Claude and OpenAI as
+separate turns. MCP servers with Codex `enabled_tools` or `disabled_tools`
+filters are skipped for Gemini with a warning because Antigravity cannot enforce
+per-tool MCP filters. Image outputs from Gemini MCP tools sync to Claude and OpenAI as
 text references, and image outputs from Claude or OpenAI MCP tools import into
 Gemini as `[image omitted]` placeholders.
 Set `CODEX_BRIDGE_GEMINI=0` to use the direct Codex launcher.

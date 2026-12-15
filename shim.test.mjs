@@ -2278,12 +2278,13 @@ test('early turn/steer waiting on skills/list rejects with -32600 if turn ends f
   await h.completed;
 });
 
-test('runGeminiTurn passes translated config/read mcp_servers to session/new', async t => {
+test('runGeminiTurn passes translated config/read mcp_servers to session/new and skips filtered servers', async t => {
   const mcpConfig = {
     config: {
       mcp_servers: {
         local_stdio: { command: 'node', args: ['srv.mjs'], env: { FOO: 'bar' }, cwd: '/ignored', enabled: true },
         remote_http: { url: 'https://example.com/mcp', http_headers: { 'X-Api': 'secret' }, enabled: true },
+        filtered_allow: { command: 'node', args: ['blocked.mjs'], enabled_tools: [], enabled: true },
         disabled_srv: { command: 'node', args: ['off.mjs'], enabled: false },
       },
     },
@@ -2313,6 +2314,7 @@ test('runGeminiTurn passes translated config/read mcp_servers to session/new', a
     { type: 'http', name: 'remote_http', url: 'https://example.com/mcp', headers: [{ name: 'X-Api', value: 'secret' }] },
   ]);
   assert.ok(hNew.events.some(e => e.method === 'warning' && /local_stdio.*cwd="\/ignored"/.test(e.params.message)));
+  assert.ok(hNew.events.some(e => e.method === 'warning' && e.params.message === 'Skipped MCP server "filtered_allow" for Gemini because Antigravity cannot enforce its Codex tool filters.'));
 });
 
 test('thread/resume with a non-Gemini -m model clears Gemini selection and injects the paused goal note', async t => {

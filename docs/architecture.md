@@ -463,8 +463,8 @@ The filter:
 | --- | --- |
 | user `message` | yes, with its text and inline images. An image that `agy` stores by reference and media that is not an image are left out. If nothing is left, a short text note says how many attachments other models cannot see, so the message is never empty. |
 | assistant `message` | yes, unless it is a refusal (3.10) |
-| `tool_call` with its `tool_result` | yes, as one plain assistant text `message` (`[Gemini tool call: <name>]`, `Arguments:` capped at 200 characters plus `...`, and `Result (<ok|failed>):` capped at `CODEX_GEMINI_TOOL_RESULT_CAP`, default 2000, keeping `floor(cap * 0.75)` head characters and `cap - head` tail characters joined by `[... <n> characters omitted from Gemini tool output ...]`). Parallel calls produce one message per call in call order. Plain text prevents Claude and OpenAI from copying `agy`-only tool names as callable tools and keeps long Gemini runs from forcing immediate compaction. Direct Gemini resumes keep native `agy` history; a re-import after a Backend A turn sees the text form. |
-| `tool_call` with no result (interrupted, cancelled, error) | yes, as one plain assistant text `message` with `Result (failed):` and the unknown-outcome text (`The tool outcome is unknown.`). A call is never left without a result, and a step that did not finish is never shown as success. |
+| `tool_call` with its `tool_result` | yes, as one plain assistant text `message` (`[Gemini tool call: <name>]`, `Arguments:` capped at 200 characters plus `...`, and `Result (<ok|failed|unknown>):` with captured output capped at `CODEX_GEMINI_TOOL_RESULT_CAP`, default 2000, keeping `floor(cap * 0.75)` head characters and `cap - head` tail characters joined by `[... <n> characters omitted from Gemini tool output ...]`). Explicit `DONE` results render `Result (ok):`, explicit `ERROR` results render `Result (failed):` (falling back to `Tool reported failure without details.` when empty), and non-terminal or unrecognized statuses (such as `CANCELED` or `INTERRUPTED`) render `Result (unknown):` with the verification guidance (`Execution ended without confirmation. Verify the current state before retrying.`) plus any captured partial output on a separate `Output:` line without truncating the label or guidance. Parallel calls produce one message per call in call order. Plain text prevents Claude and OpenAI from copying `agy`-only tool names as callable tools and keeps long Gemini runs from forcing immediate compaction. Direct Gemini resumes keep native `agy` history; a re-import after a Backend A turn sees the text form. |
+| `tool_call` with no result (unpaired, interrupted, or cancelled) | yes, as one plain assistant text `message` with `Result (unknown):` and the verification guidance (`Execution ended without confirmation. Verify the current state before retrying.`). A call is never left without a result, and a step that did not finish is never shown as success or as a confirmed failure. |
 | `reasoning` (Gemini thinking) | no. `agy` stores no signature that another provider can use. |
 | `artifact` (system message, checkpoint, error message, unknown step types) | no. They stay in the `agy` database and, if useful to the user, in the display record. |
 
@@ -746,7 +746,12 @@ which process sees a tool call.
   not ship" decision in `gemini-subscription-spike.md` is about that prototype.)
 - The shim translates enabled local Codex `mcp_servers` from `config/read` into
   ACP `mcpServers` (`adapters/agy/mcp.mjs`) so `agy` spawns or connects to those
-  MCP servers directly over ACP (stdio and, when advertised, HTTP).
+  MCP servers directly over ACP (stdio and, when advertised, HTTP). Any server
+  that configures Codex `enabled_tools` or `disabled_tools` filters (or an
+  invalid filter value) is skipped for Gemini with a warning before resolving
+  credentials because Antigravity cannot enforce per-tool MCP filters (only
+  absent/`null` filters or an empty `disabled_tools: []` with no `enabled_tools`
+  are forwarded).
 - Codex receives Gemini tool calls only in two inert forms: display events for
   the TUI, and completed history items in the rollout (3.3). A test confirms
   that injection, load, cancel and resume cause zero tool runs in Codex.

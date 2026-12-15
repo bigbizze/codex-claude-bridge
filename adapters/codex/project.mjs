@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { toOpenAI } from '../../history.mjs';
-import { unknownOutcome } from '../agy/import.mjs';
+import { statuses } from '../agy/descriptors.mjs';
 
 const DEFAULT_TOOL_RESULT_CAP = 2000;
 const TOOL_ARGUMENTS_CAP = 200;
+const UNKNOWN_OUTCOME_GUIDANCE = 'Execution ended without confirmation. Verify the current state before retrying.';
+const EMPTY_FAILURE_DETAIL = 'Tool reported failure without details.';
 
 function toolResultCap(env = process.env) {
   const trimmed = String(env?.CODEX_GEMINI_TOOL_RESULT_CAP ?? '').trim();
@@ -40,17 +42,47 @@ function toolResultText(parts) {
   }).join('');
 }
 
-function formatToolCallMessage(call, result, cap) {
+function classifyToolResult(result, sourceRows) {
+  if (!result) {
+    return { outcome: 'unknown', text: '', guidance: UNKNOWN_OUTCOME_GUIDANCE };
+  }
+  const fallbackText = toolResultText(result.content);
+  const decodedGeneric = Number.isInteger(result.origin?.[0])
+    ? sourceRows?.[result.origin[0]]?.decoded?.generic
+    : null;
+  const text = decodedGeneric && typeof decodedGeneric === 'object'
+    ? (typeof decodedGeneric.result?.result === 'string' ? decodedGeneric.result.result : '')
+    : fallbackText;
+  if (result.status === statuses.CORTEX_STEP_STATUS_DONE) {
+    return { outcome: 'ok', text, guidance: null };
+  }
+  if (result.status === statuses.CORTEX_STEP_STATUS_ERROR) {
+    return { outcome: 'failed', text, guidance: null };
+  }
+  if (result.status != null) {
+    return { outcome: 'unknown', text, guidance: UNKNOWN_OUTCOME_GUIDANCE };
+  }
+  return { outcome: result.isError ? 'failed' : 'ok', text, guidance: null };
+}
+
+function formatToolCallMessage(call, result, cap, sourceRows) {
   const args = capArguments(call.arguments?.value ?? '{}');
-  const status = !result || result.isError ? 'failed' : 'ok';
-  const rawResult = result ? toolResultText(result.content) : unknownOutcome;
-  const body = capResult(rawResult, cap);
-  return `[Gemini tool call: ${call.name}]\nArguments: ${args}\nResult (${status}): ${body}`;
+  const { outcome, text, guidance } = classifyToolResult(result, sourceRows);
+  let body;
+  if (outcome === 'unknown') {
+    body = text ? `${guidance}\nOutput: ${capResult(text, cap)}` : guidance;
+  } else if (outcome === 'failed') {
+    body = text ? capResult(text, cap) : EMPTY_FAILURE_DETAIL;
+  } else {
+    body = capResult(text, cap);
+  }
+  return `[Gemini tool call: ${call.name}]\nArguments: ${args}\nResult (${outcome}): ${body}`;
 }
 
 export function toInjectItems(history, { env = process.env } = {}) {
   if (history.source.format !== 'agy-steps') throw new Error('Expected agy steps');
   const cap = toolResultCap(env);
+  const sourceRows = history.source.value;
   const entries = [];
   const calls = new Map();
   const answered = new Set();
@@ -65,7 +97,7 @@ export function toInjectItems(history, { env = process.env } = {}) {
       const message = {
         kind: 'message',
         role: 'assistant',
-        content: [{ kind: 'text', text: formatToolCallMessage(entry, null, cap) }],
+        content: [{ kind: 'text', text: formatToolCallMessage(entry, null, cap, sourceRows) }],
       };
       calls.set(entry.callId, { call: entry, message });
       entries.push(message);
@@ -73,7 +105,7 @@ export function toInjectItems(history, { env = process.env } = {}) {
       const pending = calls.get(entry.callId);
       if (!pending || answered.has(entry.callId)) throw new Error('Unpaired Gemini tool result');
       answered.add(entry.callId);
-      pending.message.content = [{ kind: 'text', text: formatToolCallMessage(pending.call, entry, cap) }];
+      pending.message.content = [{ kind: 'text', text: formatToolCallMessage(pending.call, entry, cap, sourceRows) }];
     } else throw new Error('Unsupported Gemini entry: ' + entry.kind);
   }
   return toOpenAI({ ...history, entries });

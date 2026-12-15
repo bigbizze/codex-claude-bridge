@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { create, toBinary } from '@bufbuild/protobuf';
 import { fromResponses } from './history.mjs';
+import { stepSchema, stepTypes, statuses } from './adapters/agy/descriptors.mjs';
+import { fromAgyRows } from './adapters/agy/export.mjs';
 import { planImport, unknownOutcome } from './adapters/agy/import.mjs';
 import { syncKey, toInjectItems } from './adapters/codex/project.mjs';
 import { importableConversation } from './session/gemini-turn.mjs';
 import { planInjectBatches } from './session/gemini-goal.mjs';
 import { createCodec, translate } from './proxy/bridge.mjs';
+
+const UNKNOWN_GUIDANCE = 'Execution ended without confirmation. Verify the current state before retrying.';
 
 const text = value => [{ kind: 'text', text: value }];
 const agyHistory = entries => ({
@@ -23,9 +28,10 @@ const toolCall = (callId, name, argsValue = '{}', stepIndex) => ({
   namespace: null,
   arguments: { encoding: 'json', value: argsValue },
 });
-const toolResult = (callId, body, { isError = false, stepIndex } = {}) => ({
+const toolResult = (callId, body, { isError = false, stepIndex, status } = {}) => ({
   kind: 'tool_result',
   ...(stepIndex !== undefined ? { stepIndex } : {}),
+  ...(status !== undefined ? { status } : {}),
   callId,
   toolKind: 'function',
   isError,
@@ -84,7 +90,7 @@ test('toInjectItems renders paired, failed, unpaired, and parallel agy tool call
   );
   assert.equal(
     items[3].content[0].text,
-    `[Gemini tool call: write_file]\nArguments: ${longArgs.slice(0, 200)}...\nResult (failed): ${unknownOutcome}`,
+    `[Gemini tool call: write_file]\nArguments: ${longArgs.slice(0, 200)}...\nResult (unknown): ${UNKNOWN_GUIDANCE}`,
   );
   assert.equal(
     items[4].content[0].text,
@@ -209,4 +215,64 @@ test('toInjectItems caps large tool results with head/tail marker, honors CODEX_
   assert.equal(batches.length, 1);
   assert.deepEqual([batches[0].start, batches[0].end, batches[0].final], [0, 3, true]);
   assert.equal(batches[0].items.length, 2);
+});
+
+test('fromAgyRows -> toInjectItems classifies ok, failed, and unknown protobuf outcomes and synthetic empty failure fallback', () => {
+  const row = (idx, step) => ({
+    idx,
+    step_type: step.type,
+    status: step.status,
+    step_payload: toBinary(stepSchema, step),
+  });
+  const generic = (id, status, resultText) => create(stepSchema, {
+    type: stepTypes.CORTEX_STEP_TYPE_GENERIC,
+    status,
+    metadata: { toolCall: { id, name: 'tool', argumentsJson: '{}' } },
+    generic: { result: { result: resultText } },
+  });
+
+  const planner = create(stepSchema, {
+    type: stepTypes.CORTEX_STEP_TYPE_PLANNER_RESPONSE,
+    status: statuses.CORTEX_STEP_STATUS_DONE,
+    plannerResponse: {
+      toolCalls: [
+        { id: 'c_done_empty', name: 'read_file', argumentsJson: '{"Path":"empty.txt"}' },
+        { id: 'c_done_literal', name: 'read_file', argumentsJson: '{"Path":"note.txt"}' },
+        { id: 'c_err_text', name: 'run_command', argumentsJson: '{"CommandLine":"false"}' },
+        { id: 'c_err_empty', name: 'run_command', argumentsJson: '{"CommandLine":"boom"}' },
+        { id: 'c_cancel_empty', name: 'write_file', argumentsJson: '{"Path":"b.txt"}' },
+        { id: 'c_interrupt', name: 'write_file', argumentsJson: '{"Path":"out.txt"}' },
+      ],
+    },
+  });
+
+  const longPartial = 'P'.repeat(30) + 'm'.repeat(40) + 'Q'.repeat(10);
+  const exported = fromAgyRows([
+    row(0, planner),
+    row(1, generic('c_done_empty', statuses.CORTEX_STEP_STATUS_DONE, '')),
+    row(2, generic('c_done_literal', statuses.CORTEX_STEP_STATUS_DONE, unknownOutcome)),
+    row(3, generic('c_err_text', statuses.CORTEX_STEP_STATUS_ERROR, 'permission denied')),
+    row(4, generic('c_err_empty', statuses.CORTEX_STEP_STATUS_ERROR, '')),
+    row(5, generic('c_cancel_empty', statuses.CORTEX_STEP_STATUS_CANCELED, '')),
+    row(6, generic('c_interrupt', statuses.CORTEX_STEP_STATUS_INTERRUPTED, longPartial)),
+  ]);
+
+  const items = toInjectItems(exported, { env: { CODEX_GEMINI_TOOL_RESULT_CAP: '40' } });
+  assert.deepEqual(items.map(item => item.content[0].text), [
+    '[Gemini tool call: read_file]\nArguments: {"Path":"empty.txt"}\nResult (ok): ',
+    `[Gemini tool call: read_file]\nArguments: {"Path":"note.txt"}\nResult (ok): ${unknownOutcome}`,
+    '[Gemini tool call: run_command]\nArguments: {"CommandLine":"false"}\nResult (failed): permission denied',
+    '[Gemini tool call: run_command]\nArguments: {"CommandLine":"boom"}\nResult (failed): Tool reported failure without details.',
+    `[Gemini tool call: write_file]\nArguments: {"Path":"b.txt"}\nResult (unknown): ${UNKNOWN_GUIDANCE}`,
+    `[Gemini tool call: write_file]\nArguments: {"Path":"out.txt"}\nResult (unknown): ${UNKNOWN_GUIDANCE}\nOutput: ${'P'.repeat(30)}[... 40 characters omitted from Gemini tool output ...]${'Q'.repeat(10)}`,
+  ]);
+
+  const [synthetic] = toInjectItems(agyHistory([
+    toolCall('syn_err', 'run_command', '{"CommandLine":"fail"}'),
+    toolResult('syn_err', '', { isError: true }),
+  ]));
+  assert.equal(
+    synthetic.content[0].text,
+    '[Gemini tool call: run_command]\nArguments: {"CommandLine":"fail"}\nResult (failed): Tool reported failure without details.',
+  );
 });
