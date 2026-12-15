@@ -129,7 +129,7 @@ for (const unsubscribe of [false, true]) test(
       return naming.promise;
     } });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
+  await router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: dir });
   await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, clientUserMessageId: 'client-msg-1', input: [{ type: 'text', text: 'hello' }] } });
   await started.promise;
   assert.deepEqual(userClientIds, [['item/started', 'client-msg-1'], ['item/completed', 'client-msg-1']]);
@@ -219,29 +219,30 @@ test('resume validates saved models and honors an explicit native selection unde
   const setup = { backend: { families }, dir, send: msg => sent.push(msg), async call() { return {}; } };
   const first = geminiRouting(setup);
   const second = geminiRouting(setup);
+  const third = geminiRouting(setup);
   try {
-    first.opened('thread/start', { model, effort: 'max' }, base);
+    await first.opened('thread/start', { model, effort: 'max' }, base);
     assert.equal(selectModel(families, model, 'max').effort, 'high');
-    assert.throws(() => second.opened('thread/resume', { model: base.model }, base), /Cannot own/);
+    await assert.rejects(() => second.opened('thread/resume', { model: base.model }, base), /Cannot own/);
     assert.equal(await second.handle({ id: 1, method: 'thread/settings/update', params: { threadId, model: base.model } }), false);
     assert.equal(readState(dir, threadId).selection.model, model);
     await first.close();
-    assert.equal(second.opened('thread/resume', { model: base.model }, base).model, base.model);
+    assert.equal((await second.opened('thread/resume', { model: base.model }, base)).model, base.model);
     assert.equal(readState(dir, threadId).selection, null);
     await second.close();
     updateThreadState(dir, threadId, { selection: { model: 'gemini/removed' } });
-    const resumed = first.opened('thread/resume', {}, base);
+    const resumed = await third.opened('thread/resume', {}, base);
     assert.equal(resumed.model, 'gemini/removed');
     assert.equal(resumed.collaborationMode.settings.model, resumed.model);
     assert.equal(readState(dir, threadId).selection.model, 'gemini/removed');
     sent.length = 0;
-    assert.equal(await first.handle({ id: 2, method: 'turn/start',
+    assert.equal(await third.handle({ id: 2, method: 'turn/start',
       params: { threadId, input: [{ type: 'text', text: 'continue' }] } }), true);
     assert.ok(sent.find(m => m.id === 2)?.result?.turn?.id);
     const failedTurn = sent.find(m => m.method === 'turn/completed')?.params?.turn;
     assert.equal(failedTurn?.status, 'failed');
     assert.match(failedTurn?.error?.message ?? '', /unavailable/);
-  } finally { await first.close(); await second.close(); }
+  } finally { await first.close(); await second.close(); await third.close(); }
 });
 
 test('pipelined turn uses the native model after a switch and receives one native settings notification', async t => {
@@ -293,7 +294,7 @@ test('a failed resume cannot receive or answer a Gemini approval; a successful r
   t.after(async () => { await router.close(); await shared.close(); await rm(dir, { recursive: true, force: true }); });
 
   const failed = shared.stageAttach(threadId, send);
-  assert.throws(() => router.opened('thread/resume', { model: 'gemini/missing' }, base), /unavailable/);
+  await assert.rejects(() => router.opened('thread/resume', { model: 'gemini/missing' }, base), /unavailable/);
   failed(false);
   const controller = new AbortController();
   t.after(() => controller.abort());
@@ -305,7 +306,7 @@ test('a failed resume cannot receive or answer a Gemini approval; a successful r
   assert.deepEqual(events, []);
 
   const retry = shared.stageAttach(threadId, send);
-  router.opened('thread/resume', {}, base);
+  await router.opened('thread/resume', {}, base);
   retry(true);
   assert.deepEqual(events.map(m => m.id), [requestId]);
   await router.handle(response);
@@ -384,7 +385,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   const blockTurn = Promise.withResolvers();
   const inRun = Promise.withResolvers();
 
-  const makeRouter = (supportsGoal, sandbox = { type: 'dangerFullAccess' }, approvalPolicy = 'on-request') => {
+  const makeRouter = async (supportsGoal, sandbox = { type: 'dangerFullAccess' }, approvalPolicy = 'on-request') => {
     const router = geminiRouting({
       backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal } },
       dir,
@@ -434,7 +435,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
         return {};
       },
     });
-    router.opened('thread/start', { model }, {
+    await router.opened('thread/start', { model }, {
       thread: { id },
       cwd: dir,
       sandbox,
@@ -444,7 +445,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   };
 
   // Pre-flight 1: unsupported agy rejects before Codex write.
-  const noGoal = makeRouter(false);
+  const noGoal = await makeRouter(false);
   t.after(async () => { await noGoal.close(); });
   await assert.rejects(
     noGoal.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Do work' } }),
@@ -454,7 +455,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   await noGoal.close();
 
   // Pre-flight 2: approvalPolicy 'never' without dangerFullAccess rejects before Codex write.
-  const badPolicy = makeRouter(true, { type: 'workspaceWrite' }, 'never');
+  const badPolicy = await makeRouter(true, { type: 'workspaceWrite' }, 'never');
   t.after(async () => { await badPolicy.close(); });
   await assert.rejects(
     badPolicy.handle({ id: 2, method: 'thread/goal/set', params: { threadId: id, objective: 'Do work' } }),
@@ -464,7 +465,7 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   await badPolicy.close();
 
   // Pre-flight 3: active native Codex turn rejects before Codex write.
-  const router = makeRouter(true);
+  const router = await makeRouter(true);
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
   turnsList = [{ id: 'codex-1', status: 'inProgress' }];
   await assert.rejects(
@@ -606,7 +607,7 @@ test('model switching guards active Codex goals and reconciles stale Gemini goal
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
 
-  router.opened('thread/start', {}, { thread: { id }, model: 'anthropic/claude', cwd: dir });
+  await router.opened('thread/start', {}, { thread: { id }, model: 'anthropic/claude', cwd: dir });
 
   await router.handle({ id: 'disabled', method: 'thread/settings/update', params: { threadId: id, model } });
   assert.equal(readState(dir, id).selection.model, model);
@@ -913,7 +914,7 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     },
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+  await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
 
   // session/new returns a random conversationId with no DB file -> exportConversation inside syncGeminiTurn fails (syncFailed = true).
   await router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Complete then fail sync', status: 'active' } });
@@ -970,7 +971,7 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     },
   });
   t.after(async () => { await router2.close(); });
-  router2.opened('thread/start', { model }, { thread: { id: id2, path: rollout2 }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+  await router2.opened('thread/start', { model }, { thread: { id: id2, path: rollout2 }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
   await router2.handle({ id: 2, method: 'thread/goal/set', params: { threadId: id2, objective: 'orig', status: 'active' } });
   await sawOutput.promise;
   await assert.rejects(
@@ -1224,7 +1225,7 @@ test('shared-service policy rejection on turn/start returns a clean failed turn'
     call: async () => ({}),
   });
   t.after(() => router.close());
-  router.opened('thread/start', { model }, {
+  await router.opened('thread/start', { model }, {
     thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root,
     sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request',
   });
@@ -1353,7 +1354,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
     },
   });
   t.after(async () => { naming.reject(new Error('done')); await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: root });
+  await router.opened('thread/start', { model }, { thread: { id, path: join(dir, 'rollout') }, cwd: root });
   await router.handle({ id: 1, method: 'turn/start', params: { threadId: id, input: [{ type: 'text', text: 'start' }] } });
   await skillsLoaded.promise;
   assert.equal(skillsCalls, 1);
@@ -1374,7 +1375,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
     router.handle({ id: 4, method: 'turn/steer', params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'localImage', path: 'ok.png' }] } }),
     error => error.code === -32600 && /does not accept images/.test(error.message),
   );
-  // Cached active.skillNames maps $my:skill without re-querying skills/list.
+  // Cached active.steer.skillNames maps $my:skill without re-querying skills/list.
   assert.equal(await router.handle({ id: 5, method: 'turn/steer',
     params: { threadId: id, expectedTurnId: turnId, input: [{ type: 'skill', name: 'my:skill', path: skillPath }] } }), true);
   assert.equal(skillsCalls, 1);
@@ -1387,7 +1388,7 @@ test('turn/steer validates inputs with -32600, rejects missing localImage ENOENT
   await assert.rejects(racingSteer, error => error.code === -32600 && /ended/.test(error.message));
 });
 
-async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, goal = null, script, onSend, onCall, recover }) {
+async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy = 'never', supportsGoal = false, capabilities = { loadSession: true }, goal = null, script, onSend, onCall, recover }) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -1410,7 +1411,7 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
       const msg = JSON.parse(line);
       log(msg);
       const { id, method, params } = msg;
-      if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: ${JSON.stringify(capabilities)} } });
       else if (method === 'session/new') send({ id, result: { sessionId } });
       else if (method === 'session/set_model') send({ id, result: {} });
       else if (method === 'session/prompt') { promptNum++; activePromptId = id; const myId = id; ${onPrompt} }
@@ -1462,7 +1463,7 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
     recover,
   });
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
-  router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
+  await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
   const readLog = async () => (await readFile(logFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
   return { root, dir, id, router, events, completed: completed.promise, readLog, get turnId() { return turnId; }, get goal() { return codexGoal; } };
 }
@@ -1560,7 +1561,7 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
   const permAllowReq = Promise.withResolvers();
   const permDenyReq = Promise.withResolvers();
   const userInputItemIds = [];
-  let prompt1Ready, allowReplied, gateStartup, gateAllowedTool;
+  let prompt1Ready, allowReplied, gateStartup, gateAllowedTool, skillPath;
   const h = await createSteerHarness(t, {
     prefix: 'bridge-steer-perm-',
     approvalPolicy: 'on-request',
@@ -1625,15 +1626,24 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
       }
     },
     onCall: async method => {
-      if (method === 'skills/list') { inSkills.resolve(); await skillsGate.promise; return { data: [] }; }
+      if (method === 'skills/list') {
+        inSkills.resolve();
+        await skillsGate.promise;
+        return { data: [{ cwd: h.root, skills: [{ name: 'my:skill', path: skillPath, enabled: true, scope: 'user' }] }] };
+      }
     },
   });
+  const skillDir = join(h.root, 'my-skill');
+  await mkdir(skillDir);
+  skillPath = join(skillDir, 'SKILL.md');
+  await writeFile(skillPath, '---\nname: my:skill\ndescription: test\n---\nbody\n');
 
-  // 1. Queue steer during startup window (before session/prompt starts).
+  // 1. Queue steer during startup window (before session/prompt starts); awaits skills/list so $my:skill maps to /my-skill.
   await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'p1' }] } });
   await inSkills.promise;
-  await h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'p2-from-startup' }] } });
+  const startupSteer = h.router.handle({ id: 2, method: 'turn/steer', params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'use $my:skill now' }] } });
   skillsGate.resolve();
+  await startupSteer;
   await waitExists(prompt1Ready);
   await new Promise(resolve => setTimeout(resolve, 25));
   // Prompt 1 must NOT have been cancelled during startup window (even after available_commands_update).
@@ -1657,7 +1667,9 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
   await h.completed;
 
   const fullLog = await h.readLog();
-  assert.equal(fullLog.filter(m => m.method === 'session/prompt').length, 4);
+  const prompts = fullLog.filter(m => m.method === 'session/prompt');
+  assert.equal(prompts.length, 4);
+  assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'use /my-skill now' }]);
   assert.deepEqual(userInputItemIds, ['approved-tool', 'denied-tool']);
   assert.equal(fullLog.some(m => !m.method && m.id === 'perm-crossing' && m.result?.outcome?.outcome === 'cancelled'), true);
   const terminal = readState(h.dir, h.id).terminal;
@@ -2123,4 +2135,361 @@ test('switching to Claude after a paused Gemini goal injects a developer note on
   assert.ok(noteMatch, injected[1].items[0].content[0].text);
   assert.ok(Number(noteMatch[1]) * 60 + Number(noteMatch[2]) >= 95);
   assert.equal(readState(h.dir, h.id).goalNoteFor, resumedTurnId);
+});
+
+test('fully silent prompt allows idle check-in and queued steer cancel after 2x idleMs', async t => {
+  withIdleMs(t, 120);
+  let prompt1At = 0, firstWarnAt = 0;
+  let prompt1Ready;
+  const h1 = await createSteerHarness(t, {
+    prefix: 'bridge-silent-checkin-',
+    script: root => {
+      prompt1Ready = join(root, 'p1-ready');
+      return {
+        onPrompt: `
+          if (promptNum === 1) {
+            fs.writeFileSync(${JSON.stringify(prompt1Ready)}, String(Date.now()));
+          } else if (promptNum === 2) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } });
+            activePromptId = null;
+            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+          }
+        `,
+      };
+    },
+    onSend: message => {
+      if (message.method === 'warning' && !firstWarnAt && /Gemini produced no output for \d+s\./.test(message.params.message)) {
+        firstWarnAt = Date.now();
+      }
+    },
+  });
+
+  await h1.router.handle({ id: 1, method: 'turn/start', params: { threadId: h1.id, input: [{ type: 'text', text: 'silent' }] } });
+  for (;;) {
+    try { prompt1At = Number(await readFile(prompt1Ready, 'utf8')); if (prompt1At) break; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await h1.completed;
+  assert.ok(firstWarnAt - prompt1At >= 220, `expected check-in after ~2x idleMs (240ms), got ${firstWarnAt - prompt1At}ms`);
+  const prompts1 = (await h1.readLog()).filter(m => m.method === 'session/prompt');
+  assert.equal(prompts1.length, 2);
+  assert.match(prompts1[1].params.prompt[0].text, /^\[bridge\] No output for \d+s\./);
+  assert.equal(readState(h1.dir, h1.id).terminal.turn.status, 'completed');
+
+  // A user steer queued during a fully silent prompt waits for the 2x idleMs window then cancels and delivers.
+  let p1Ready2, cancelAt = 0;
+  let p1Start2 = 0;
+  const h2 = await createSteerHarness(t, {
+    prefix: 'bridge-silent-steer-',
+    script: root => {
+      p1Ready2 = join(root, 'p1-ready-2');
+      return {
+        onPrompt: `
+          if (promptNum === 1) {
+            fs.writeFileSync(${JSON.stringify(p1Ready2)}, String(Date.now()));
+          } else if (promptNum === 2) {
+            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered ok' } });
+            activePromptId = null;
+            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+          }
+        `,
+        onCancel: `
+          log({ cancelledAt: Date.now() });
+          send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 5 } } });
+        `,
+      };
+    },
+  });
+
+  await h2.router.handle({ id: 10, method: 'turn/start', params: { threadId: h2.id, input: [{ type: 'text', text: 'silent-2' }] } });
+  for (;;) {
+    try { p1Start2 = Number(await readFile(p1Ready2, 'utf8')); if (p1Start2) break; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await h2.router.handle({
+    id: 11, method: 'turn/steer',
+    params: { threadId: h2.id, expectedTurnId: h2.turnId, clientUserMessageId: 'silent-steer', input: [{ type: 'text', text: 'wake up' }] },
+  });
+  await h2.completed;
+  const log2 = await h2.readLog();
+  cancelAt = log2.find(m => typeof m.cancelledAt === 'number')?.cancelledAt ?? 0;
+  assert.ok(cancelAt - p1Start2 >= 220, `expected steer cancel after ~2x idleMs (240ms), got ${cancelAt - p1Start2}ms`);
+  const prompts2 = log2.filter(m => m.method === 'session/prompt');
+  assert.equal(prompts2.length, 2);
+  assert.deepEqual(prompts2[1].params.prompt, [{ type: 'text', text: 'wake up' }]);
+  assert.equal(h2.events.some(e => e.method === 'warning' && /no output|still idle/.test(e.params.message)), false);
+});
+
+test('steer cancel racing with a refusal stopReason breaks out and preserves refused: true', async t => {
+  const sawChunk = Promise.withResolvers();
+  const h = await createSteerHarness(t, {
+    prefix: 'bridge-steer-refusal-race-',
+    script: {
+      onPrompt: `
+        if (promptNum === 1) {
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Cannot comply.' } });
+        }
+      `,
+      onCancel: `
+        send({ id: replyId, result: { stopReason: 'refusal', usage: { totalTokens: 15 } } });
+      `,
+    },
+    onSend: message => {
+      if (message.method === 'item/agentMessage/delta' && message.params.delta === 'Cannot comply.') sawChunk.resolve();
+    },
+  });
+
+  await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'restricted' }] } });
+  await sawChunk.promise;
+  await h.router.handle({
+    id: 2, method: 'turn/steer',
+    params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 'should-not-run', input: [{ type: 'text', text: 'follow up' }] },
+  });
+  await h.completed;
+
+  const prompts = (await h.readLog()).filter(m => m.method === 'session/prompt');
+  assert.equal(prompts.length, 1);
+  const terminal = readState(h.dir, h.id).terminal;
+  assert.equal(terminal.stopReason, 'refusal');
+  assert.equal(terminal.refused, true);
+  assert.equal(terminal.turn.status, 'completed');
+  assert.equal(h.events.some(e => e.params?.item?.clientId === 'should-not-run'), false);
+});
+
+test('early turn/steer waiting on skills/list rejects with -32600 if turn ends first', async t => {
+  const hungSkills = Promise.withResolvers();
+  const inSkills = Promise.withResolvers();
+  const h = await createSteerHarness(t, {
+    prefix: 'bridge-steer-early-abort-',
+    script: { onPrompt: '' },
+    onCall: async method => {
+      if (method === 'skills/list') { inSkills.resolve(); return hungSkills.promise; }
+    },
+  });
+  await h.router.handle({ id: 10, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'start' }] } });
+  await inSkills.promise;
+  const waitingSteer = h.router.handle({
+    id: 11, method: 'turn/steer',
+    params: { threadId: h.id, expectedTurnId: h.turnId, input: [{ type: 'text', text: 'too early' }] },
+  });
+  await h.router.handle({ id: 12, method: 'turn/interrupt', params: { threadId: h.id, turnId: h.turnId } });
+  await assert.rejects(waitingSteer, error => error.code === -32600 && /ended/.test(error.message));
+  hungSkills.reject(new Error('done'));
+  await h.completed;
+});
+
+test('runGeminiTurn passes translated config/read mcp_servers to session/new', async t => {
+  const mcpConfig = {
+    config: {
+      mcp_servers: {
+        local_stdio: { command: 'node', args: ['srv.mjs'], env: { FOO: 'bar' }, cwd: '/ignored', enabled: true },
+        remote_http: { url: 'https://example.com/mcp', http_headers: { 'X-Api': 'secret' }, enabled: true },
+        disabled_srv: { command: 'node', args: ['off.mjs'], enabled: false },
+      },
+    },
+  };
+  const configCalls = [];
+  const hNew = await createSteerHarness(t, {
+    prefix: 'bridge-mcp-new-',
+    capabilities: { loadSession: true, mcpCapabilities: { http: true } },
+    script: {
+      onPrompt: `
+        activePromptId = null;
+        send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } });
+      `,
+    },
+    onCall: async (method, params) => {
+      if (method === 'config/read') { configCalls.push(params); return mcpConfig; }
+    },
+  });
+
+  await hNew.router.handle({ id: 1, method: 'turn/start', params: { threadId: hNew.id, input: [{ type: 'text', text: 'hi' }] } });
+  await hNew.completed;
+
+  assert.deepEqual(configCalls, [{ cwd: hNew.root, includeLayers: false }]);
+  const newCall = (await hNew.readLog()).find(m => m.method === 'session/new');
+  assert.deepEqual(newCall?.params?.mcpServers, [
+    { name: 'local_stdio', command: 'node', args: ['srv.mjs'], env: [{ name: 'FOO', value: 'bar' }] },
+    { type: 'http', name: 'remote_http', url: 'https://example.com/mcp', headers: [{ name: 'X-Api', value: 'secret' }] },
+  ]);
+  assert.ok(hNew.events.some(e => e.method === 'warning' && /local_stdio.*cwd="\/ignored"/.test(e.params.message)));
+});
+
+test('thread/resume with a non-Gemini -m model clears Gemini selection and injects the paused goal note', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-resume-goal-note-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const pausedGoal = {
+    objective: 'Finish migration',
+    status: 'paused',
+    tokensUsed: 120,
+    timeUsedSeconds: 10,
+    createdAt: 1700004400,
+    updatedAt: 1700004410,
+  };
+  const offset = { createdAt: pausedGoal.createdAt, tokensUsed: 350, timeUsedSeconds: 45, lastAccountedTurnId: 'goal-turn-1' };
+  updateThreadState(dir, id, {
+    selection: { model, effort: 'low' },
+    goalUsageOffset: offset,
+  });
+
+  const injected = [];
+  const router = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+    dir,
+    send: () => {},
+    call: async (method, params) => {
+      if (method === 'thread/goal/get') return { goal: pausedGoal };
+      if (method === 'thread/inject_items') {
+        injected.push(params);
+        return {};
+      }
+      return {};
+    },
+  });
+  t.after(() => router.close());
+  const base = { thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root };
+
+  const res = await router.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  assert.equal(res.model, 'anthropic/claude');
+  assert.equal(readState(dir, id).selection, null);
+  assert.equal(readState(dir, id).goalNoteFor, 'goal-turn-1');
+  assert.equal(injected.length, 1);
+  assert.deepEqual(injected[0].items, [{
+    type: 'message',
+    role: 'developer',
+    content: [{ type: 'input_text', text: buildGoalPauseNote(pausedGoal, offset) }],
+  }]);
+});
+
+test('disconnect while opened() awaits injectPausedGoalNote in shared mode leaks no subscriber or writer and broadcasts no warning', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-opened-disconnect-'));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const offset = { createdAt: 1700004500, tokensUsed: 200, timeUsedSeconds: 30, lastAccountedTurnId: 'goal-turn-1' };
+  updateThreadState(dir, id, {
+    selection: { model, effort: 'low' },
+    goalUsageOffset: offset,
+  });
+
+  const shared = sharedGeminiRuntime('/unused');
+  t.after(async () => { await shared.close(); await rm(root, { recursive: true, force: true }); });
+  const base = { thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root };
+
+  // Peer client subscribed to the same shared thread must not receive a bogus disconnect warning.
+  const peerEvents = [];
+  const peerSend = message => peerEvents.push(message);
+  shared.subscribe(id, peerSend);
+
+  const inGoalGet1 = Promise.withResolvers();
+  const goalGate1 = Promise.withResolvers();
+  const clientEvents1 = [];
+  const router1 = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+    dir,
+    shared,
+    send: message => clientEvents1.push(message),
+    call: async method => {
+      if (method === 'thread/goal/get') {
+        inGoalGet1.resolve();
+        return goalGate1.promise;
+      }
+      return {};
+    },
+  });
+
+  const pendingOpen1 = router1.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  await inGoalGet1.promise;
+  assert.equal(shared.writers.has(id), true);
+
+  await router1.close();
+  goalGate1.reject(new Error('client disconnected'));
+  assert.equal(await pendingOpen1, base);
+
+  assert.deepEqual(peerEvents, []);
+  assert.deepEqual(clientEvents1, []);
+
+  // Confirm disconnected router did not subscribe to shared broadcasts, and detaching peer releases the writer.
+  shared.publish({ method: 'warning', params: { threadId: id, message: 'probe' } });
+  assert.equal(clientEvents1.length, 0);
+  assert.equal(peerEvents.length, 1);
+
+  shared.detach(id, peerSend);
+  assert.equal(shared.writers.has(id), false);
+  assert.equal(shared.threads.has(id), false);
+
+  // Solo client disconnecting while awaiting injectPausedGoalNote also releases its writer immediately.
+  const inGoalGet2 = Promise.withResolvers();
+  const goalGate2 = Promise.withResolvers();
+  const router2 = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+    dir,
+    shared,
+    send: () => {},
+    call: async method => {
+      if (method === 'thread/goal/get') {
+        inGoalGet2.resolve();
+        return goalGate2.promise;
+      }
+      return {};
+    },
+  });
+
+  const pendingOpen2 = router2.opened('thread/resume', { model: 'anthropic/claude' }, base);
+  await inGoalGet2.promise;
+  assert.equal(shared.writers.has(id), true);
+
+  await router2.close();
+  goalGate2.reject(new Error('client disconnected'));
+  assert.equal(await pendingOpen2, base);
+  assert.equal(shared.writers.has(id), false);
+  assert.equal(shared.threads.has(id), false);
+
+  // Calling opened() after close() returns base without acquiring a writer.
+  assert.equal(await router2.opened('thread/resume', { model: 'anthropic/claude' }, base), base);
+  assert.equal(shared.writers.has(id), false);
+});
+
+test('opened() skips paused goal note injection when pendingSync, terminal, or goalRun is present on disk', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-opened-dirty-skip-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const model = 'gemini/gemini-4-neon';
+  const offset = { createdAt: 1700004600, tokensUsed: 300, timeUsedSeconds: 40, lastAccountedTurnId: 'goal-turn-1' };
+
+  const dirtyPatches = [
+    { segments: [{ agyConversationId: randomUUID(), pendingSync: { batch: 'b1', items: [], keys: [] } }] },
+    { terminal: { turnId: 'goal-turn-1', turn: { id: 'goal-turn-1', status: 'completed', items: [] } } },
+    { goalRun: { turnId: 'goal-turn-1', startedAt: 1700004600, liveTokens: 10, codexCreatedAt: offset.createdAt, pendingStatus: 'paused' } },
+  ];
+
+  for (const patch of dirtyPatches) {
+    const id = randomUUID();
+    updateThreadState(dir, id, {
+      selection: { model, effort: 'low' },
+      goalUsageOffset: offset,
+      ...patch,
+    });
+    const calls = [];
+    const router = geminiRouting({
+      backend: { families: [{ model, ids: { low: 'neon-low' } }] },
+      dir,
+      send: () => {},
+      call: async method => { calls.push(method); return {}; },
+    });
+    t.after(() => router.close());
+    const base = { thread: { id, path: join(root, 'rollout.jsonl') }, model: 'anthropic/claude', cwd: root };
+
+    const res = await router.opened('thread/resume', { model: 'anthropic/claude' }, base);
+    assert.equal(res.model, 'anthropic/claude');
+    assert.deepEqual(calls, []);
+    assert.equal(readState(dir, id).goalNoteFor, undefined);
+    await router.close();
+  }
 });

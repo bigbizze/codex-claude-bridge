@@ -130,7 +130,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     const catalog = (await ctx.call('skills/list', { cwds: [ctx.cwd], forceReload: true })).data.find(entry => entry.cwd === ctx.cwd)?.skills ?? [];
     // ctx.dir is the threads folder in the bridge state folder.
     const skills = geminiSkills(catalog, ctx.cwd, { stateDir: dirname(ctx.dir) });
-    steer.skillNames = skills.names;
+    steer.resolveSkillNames?.(skills.names);
     for (const message of skills.warnings) {
       warnings.push(message);
       emit('warning', { message });
@@ -184,13 +184,19 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
           const inFlightTools = new Map();
           const canInterrupt = () => steer.notify === triggerSteerCancel && !signal.aborted &&
             !promptController.signal.aborted && inFlightTools.size === 0 && openPermissions === 0;
-          const triggerSteerCancel = () => {
-            if (!canInterrupt() || (!sawUpdate && idleCheckIns === 0) || !steer.queue.length) return;
+          const startupSilent = now => !sawUpdate && idleCheckIns === 0 && now - lastContentAt < idleMs * 2;
+          const triggerSteerCancel = (now = Date.now()) => {
+            if (!canInterrupt() || startupSilent(now) || !steer.queue.length) return;
             promptController.abort(new Error('Gemini turn steered'));
           };
           const checkIdle = () => {
-            if (!canInterrupt() || (!sawUpdate && idleCheckIns === 0) || steer.queue.length > 0) return;
+            if (!canInterrupt()) return;
             const now = Date.now();
+            if (startupSilent(now)) return;
+            if (steer.queue.length > 0) {
+              triggerSteerCancel(now);
+              return;
+            }
             if (now - lastContentAt < idleMs) return;
             if (idleCheckIns === 0) {
               idleCheckIns = 1;
@@ -204,7 +210,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
                 clientId: null,
                 acpBlocks: [{ type: 'text', text: checkInText }],
               });
-              triggerSteerCancel();
+              triggerSteerCancel(now);
               return;
             }
             const warning = 'Gemini is still idle after a check-in. Ending the turn.';
@@ -313,7 +319,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
             goal.abort(new Error('Gemini goal reached its token budget.'));
           }
           const shouldSteer = !signal.aborted && Boolean(steer.queue.length) &&
-            (promptController.signal.aborted || stopReason === 'end_turn');
+            (stopReason === 'end_turn' || (promptController.signal.aborted && stopReason === 'cancelled'));
           if (!shouldSteer) break;
           const pending = steer.queue.splice(0);
           stopReason = undefined;
@@ -332,7 +338,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
       }
     }, false, signal, [...(ctx.bypass ? ['--dangerously-skip-permissions'] : []), '--add-dir', skills.dir]);
   } catch (cause) { error = cause; }
-  finally { steer.closed = true; }
+  finally { steer.closed = true; steer.rejectSkillNames?.(); }
   if (signal.aborted && cancelReason === 'idleTimeout') cancelReason = null;
   const terminalStatus = signal.aborted || (stopReason === 'cancelled' && cancelReason !== 'idleTimeout')
     ? 'interrupted'

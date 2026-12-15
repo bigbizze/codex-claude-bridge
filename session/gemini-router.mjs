@@ -27,7 +27,21 @@ export function isMutatingMethod(method) {
 const selected = params => params.collaborationMode?.settings?.model ?? params.model;
 const isGemini = model => model?.startsWith('gemini/');
 const effortOf = params => params.collaborationMode?.settings?.reasoning_effort ?? params.effort;
-const createSteer = () => ({ queue: [], closed: false, notify: null, skillNames: null });
+function createSteer(signal) {
+  const ready = Promise.withResolvers();
+  const reject = () => ready.reject(new Error('Active Gemini turn ended before steer could be queued'));
+  ready.promise.catch(() => {});
+  if (signal?.aborted) reject();
+  else signal?.addEventListener('abort', reject, { once: true });
+  return {
+    queue: [],
+    closed: false,
+    notify: null,
+    skillNames: ready.promise,
+    resolveSkillNames: ready.resolve,
+    rejectSkillNames: reject,
+  };
+}
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
   return { ...base, model: choice.model, effort: choice.effort,
@@ -42,6 +56,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   const publish = shared?.publish ?? send;
   const helpers = new Map();
   const writers = shared?.writers ?? new Map();
+  let closed = false;
   function own(threadId) {
     if (!writers.has(threadId)) writers.set(threadId, acquireWriter(dir, threadId));
   }
@@ -211,7 +226,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
     const cwd = params.cwd ?? thread.settings.cwd;
     const controller = new AbortController();
-    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, cwd, steer: createSteer() };
+    const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, cwd, steer: createSteer(controller.signal) };
     running.set(threadId, active);
     shared?.starting.delete(threadId);
     reply(id, { turn: { ...turn, items: [] } });
@@ -301,7 +316,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
       const cwd = thread.settings.cwd;
       const controller = new AbortController();
-      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true, cwd, steer: createSteer() };
+      const active = { controller, id: turn.id, choice, sandbox, approvalPolicy, isGoal: true, cwd, steer: createSteer(controller.signal) };
       running.set(threadId, active);
       started = true;
       activatingGoals.delete(threadId);
@@ -429,7 +444,28 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
   }
 
-  function opened(method, params, base) {
+  async function injectPausedGoalNote(threadId) {
+    const state = readState(dir, threadId);
+    if (pendingSegment(dir, threadId) || state.terminal || state.goalRun) return null;
+    const offset = state.goalUsageOffset;
+    if (!offset?.createdAt || !offset.lastAccountedTurnId || state.goalNoteFor === offset.lastAccountedTurnId) return null;
+    try {
+      const goal = await readOptionalGoal(call, threadId);
+      if (goal?.status === 'paused' && offset.createdAt === goal.createdAt) {
+        await call('thread/inject_items', {
+          threadId,
+          items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: buildGoalPauseNote(goal, offset) }] }],
+        });
+        if (!(closed && !shared)) updateThreadState(dir, threadId, { goalNoteFor: offset.lastAccountedTurnId });
+      }
+      return null;
+    } catch (error) {
+      return 'Could not add the paused Gemini goal note for other models' + (error?.message ? ': ' + error.message : '.');
+    }
+  }
+
+  async function opened(method, params, base) {
+    if (closed) return base;
     if (helper(params) || helper(base.thread)) {
       helpers.set(base.thread.id, base.model);
       return base;
@@ -463,10 +499,16 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const threadSettings = { ...base, thread: undefined, sandboxPolicy: base.sandbox, effort: base.reasoningEffort,
       environments: null, summary: null, collaborationMode: base.collaborationMode ?? { mode: 'default', settings: { model: base.model, reasoning_effort: base.reasoningEffort, developer_instructions: null } },
       personality: null };
-    if (choice || saved || state.segments.length || state.terminal || state.goalRun) own(threadId);
+    if (choice || saved || state.segments.length || state.terminal || state.goalRun || state.goalUsageOffset) own(threadId);
     if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
     threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
+    const warning = !choice ? await injectPausedGoalNote(threadId) : null;
+    if (closed) {
+      shared?.release(threadId);
+      return base;
+    }
     subscribe();
+    if (warning && !closed) notify('warning', { threadId, message: warning });
     return result(choice, threadSettings);
   }
   // Return true only when this connection owns the reply.
@@ -609,8 +651,9 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             throw new Error('Active Gemini turn ended before steer could be queued');
           }
           if (!Array.isArray(params.input)) throw new Error('Gemini needs a prompt');
+          const skillNames = await active.steer.skillNames;
           const stored = storeInlineImages(dir, params.input);
-          const acpBlocks = await acpPrompt(stored, active.cwd, active.steer.skillNames ?? new Map());
+          const acpBlocks = await acpPrompt(stored, active.cwd, skillNames);
           if (backend.images === false && acpBlocks.some(block => block.type === 'image')) {
             throw new Error('This Antigravity version does not accept images');
           }
@@ -670,25 +713,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         try { result = await call(method, params); }
         catch (error) { thread.choice = previous; throw error; }
         updateThreadState(dir, params.threadId, { selection: null });
-        const state = readState(dir, params.threadId);
-        const offset = state.goalUsageOffset;
-        if (offset?.createdAt && offset.lastAccountedTurnId && state.goalNoteFor !== offset.lastAccountedTurnId) {
-          try {
-            const goal = await readOptionalGoal(call, params.threadId);
-            if (goal?.status === 'paused' && offset.createdAt === goal.createdAt) {
-              await call('thread/inject_items', {
-                threadId: params.threadId,
-                items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: buildGoalPauseNote(goal, offset) }] }],
-              });
-              updateThreadState(dir, params.threadId, { goalNoteFor: offset.lastAccountedTurnId });
-            }
-          } catch (error) {
-            notify('warning', {
-              threadId: params.threadId,
-              message: 'Could not add the paused Gemini goal note for other models' + (error?.message ? ': ' + error.message : '.'),
-            });
-          }
-        }
+        const warning = await injectPausedGoalNote(params.threadId);
+        if (warning && !closed) notify('warning', { threadId: params.threadId, message: warning });
         reply(id, result); return true;
       }
     }
@@ -726,6 +752,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     isBusy: id => running.has(id) || activatingGoals.has(id),
     isHelper: id => helpers.has(id),
     async close() {
+    closed = true;
     if (shared) { for (const id of attached) shared.detach(id, send); attached.clear(); return; }
     for (const { controller } of running.values()) controller.abort();
     await Promise.allSettled([...running.values()].map(turn => turn.done));
