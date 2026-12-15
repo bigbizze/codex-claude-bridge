@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { toOpenAI } from '../../history.mjs';
-import { unknownOutcome } from '../agy/import.mjs';
+import { statuses } from '../agy/descriptors.mjs';
 
 const DEFAULT_TOOL_RESULT_CAP = 2000;
 const TOOL_ARGUMENTS_CAP = 200;
+const UNKNOWN_OUTCOME_GUIDANCE = 'Execution ended without confirmation. Verify the current state before retrying.';
+const EMPTY_FAILURE_DETAIL = 'Tool reported failure without details.';
 
 function toolResultCap(env = process.env) {
   const trimmed = String(env?.CODEX_GEMINI_TOOL_RESULT_CAP ?? '').trim();
@@ -40,12 +42,35 @@ function toolResultText(parts) {
   }).join('');
 }
 
+function classifyToolResult(result) {
+  if (!result) {
+    return { outcome: 'unknown', text: '', guidance: UNKNOWN_OUTCOME_GUIDANCE };
+  }
+  const text = toolResultText(result.content);
+  if (result.status === statuses.CORTEX_STEP_STATUS_DONE) {
+    return { outcome: 'ok', text, guidance: null };
+  }
+  if (result.status === statuses.CORTEX_STEP_STATUS_ERROR) {
+    return { outcome: 'failed', text, guidance: null };
+  }
+  if (result.status != null) {
+    return { outcome: 'unknown', text, guidance: UNKNOWN_OUTCOME_GUIDANCE };
+  }
+  return { outcome: result.isError ? 'failed' : 'ok', text, guidance: null };
+}
+
 function formatToolCallMessage(call, result, cap) {
   const args = capArguments(call.arguments?.value ?? '{}');
-  const status = !result || result.isError ? 'failed' : 'ok';
-  const rawResult = result ? toolResultText(result.content) : unknownOutcome;
-  const body = capResult(rawResult, cap);
-  return `[Gemini tool call: ${call.name}]\nArguments: ${args}\nResult (${status}): ${body}`;
+  const { outcome, text, guidance } = classifyToolResult(result);
+  let body;
+  if (outcome === 'unknown') {
+    body = text ? `${guidance}\nOutput: ${capResult(text, cap)}` : guidance;
+  } else if (outcome === 'failed') {
+    body = text ? capResult(text, cap) : EMPTY_FAILURE_DETAIL;
+  } else {
+    body = capResult(text, cap);
+  }
+  return `[Gemini tool call: ${call.name}]\nArguments: ${args}\nResult (${outcome}): ${body}`;
 }
 
 export function toInjectItems(history, { env = process.env } = {}) {

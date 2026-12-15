@@ -340,9 +340,9 @@ test('planInjectBatches keeps answered call/result pairs together, splits unansw
   assert.deepEqual([batches[1].start, batches[1].end, batches[1].final], [1, 3, false]);
   assert.deepEqual(batches[1].items.map(i => [i.type, i.role]), [['message', 'assistant']]);
   assert.match(batches[1].items[0].content[0].text, /Result \(ok\): content-1/);
-  // Batch 2: step 3 (unanswered call c2 projected as 1 assistant text message with unknownOutcome)
+  // Batch 2: step 3 (unanswered call c2 projected as 1 assistant text message with unknown outcome guidance)
   assert.deepEqual([batches[2].start, batches[2].end, batches[2].final], [3, 4, false]);
-  assert.match(batches[2].items[0].content[0].text, /Result \(failed\): The tool outcome is unknown\./);
+  assert.match(batches[2].items[0].content[0].text, /Result \(unknown\): Execution ended without confirmation\. Verify the current state before retrying\./);
   // Batch 3: step 4 (assistant, 1 item) -- split after unanswered call succeeded
   assert.deepEqual([batches[3].start, batches[3].end, batches[3].final], [4, 5, true]);
 
