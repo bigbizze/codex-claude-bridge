@@ -153,7 +153,6 @@ test('a launch switches a configured MCP server for the threads it opens', {
   assert.notEqual(await status(enabled, thread.id), 'disabled');
   const started = await enabled.call('thread/start', { cwd: dir });
   assert.notEqual(await status(enabled, started.thread.id), 'disabled');
-  assert.throws(() => launchPolicy(['-c', 'mcp_servers.fixture.enabled=yes']), /true or false/);
 });
 
 test('a late subscriber can approve one command after the initiating client disconnects', {

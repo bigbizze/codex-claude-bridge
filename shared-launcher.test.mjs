@@ -92,3 +92,10 @@ test('launcher renews a dropped lease at the same path and stops renewing when C
   assert.deepEqual(await once(launcher, 'exit'), [7, null]);
   assert.ok(Date.now() - started < 900);
 });
+
+test('launch policy takes MCP enable switches and refuses other MCP keys', async () => {
+  const { launchPolicy, mcpConfig } = await import('./session/launch-policy.mjs');
+  assert.deepEqual(mcpConfig(launchPolicy(['-c', 'mcp_servers.fixture.enabled=true']).policy.mcp), { 'mcp_servers.fixture.enabled': true });
+  assert.throws(() => launchPolicy(['-c', 'mcp_servers.fixture.enabled=yes']), /true or false/);
+  assert.throws(() => launchPolicy(['-c', 'mcp_servers.fixture.command=x']), /shared service/);
+});

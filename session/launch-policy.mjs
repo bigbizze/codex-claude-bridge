@@ -49,7 +49,7 @@ export function launchPolicy(args, { direct = false } = {}) {
       else if (server) {
         if (value !== 'true' && value !== 'false') throw new Error('Expected true or false for ' + key);
         mcp[server[1]] = value === 'true';
-      } else if (/^(approval|sandbox|permission|profile|default_permissions)/.test(key)) {
+      } else if (/^(approval|sandbox|permission|profile|default_permissions|mcp_servers\.)/.test(key)) {
         unsupported = 'Apply ' + key + ' to the shared service or use --no-daemon';
       } else client.push(flag, option);
       continue;
