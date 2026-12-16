@@ -13,6 +13,7 @@ import { activeTurnMessage, geminiRouting, isMutatingMethod } from '../../sessio
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
 import { createWarnings } from '../../warnings.mjs';
+import { mcpConfig } from '../../session/launch-policy.mjs';
 
 const warnOnError = new Set(['thread/goal/set', 'thread/goal/clear', 'thread/settings/update']);
 const fatalOnError = new Set(['thread/compact/start', 'review/start']);
@@ -29,8 +30,27 @@ function userThread(params) {
 function launchParams(params, launch) {
   if (!launch || !userThread(params)) return params;
   const { approvalPolicy, approvalsReviewer } = launch.settings;
-  return { ...params, ...(launch.sandbox && { permissions: null, sandbox: launch.sandbox }),
+  return { ...mcpParams(params, launch), ...(launch.sandbox && { permissions: null, sandbox: launch.sandbox }),
     ...(approvalPolicy && { approvalPolicy }), ...(approvalsReviewer && { approvalsReviewer }) };
+}
+
+function mcpParams(params, launch) {
+  if (!launch?.mcp || !userThread(params)) return params;
+  return { ...params, config: { ...params.config, ...mcpConfig(launch.mcp) } };
+}
+
+// Codex ignores a config override when another client still subscribes to the loaded thread.
+async function verifyMcp(mcp, threadId, call) {
+  for (const [serverName, enabled] of Object.entries(mcp ?? {})) {
+    const { data } = await call('mcpServerStatus/list', { threadId, serverName, detail: 'toolsAndAuthOnly' });
+    const status = data?.find(server => server.name === serverName)?.runtimeStatus;
+    if (!status) throw new Error(`MCP server ${serverName} is not configured`);
+    if ((status !== 'disabled') !== enabled) {
+      // Do not keep the thread subscribed, so this client's own subscription cannot block a retry.
+      await call('thread/unsubscribe', { threadId }).catch(() => {});
+      throw new Error(`MCP server ${serverName} is still ${enabled ? 'disabled' : 'enabled'} in this thread. Close the other session that has it open, then resume again`);
+    }
+  }
 }
 
 function verifyPermissions(settings, result) {
@@ -185,7 +205,7 @@ export function routeCodex(socket, options, transport) {
           // A launcher lease records the options the user actually passed.
           const launch = starting && options.launch && options.fullAccessDefault
             ? { sandbox: options.launch.sandbox ?? 'danger-full-access',
-                settings: { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...options.launch.settings } }
+                settings: { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...options.launch.settings }, mcp: options.launch.mcp }
             : options.launch;
           const settings = userThread(forwarded) && launch?.settings;
           const active = method === 'thread/resume' && options.shared?.running.get(params.threadId);
@@ -203,8 +223,9 @@ export function routeCodex(socket, options, transport) {
             holdThreadId = params.threadId;
             heldGoalUpdates.set(holdThreadId, { latest: null });
           }
-          const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : forwarded);
+          const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : mcpParams(forwarded, launch));
           openedId = base.thread.id;
+          if (userThread(base.thread)) await verifyMcp(launch?.mcp, base.thread.id, call);
           if (method === 'thread/resume' && !holdThreadId) {
             holdThreadId = openedId;
             heldGoalUpdates.set(holdThreadId, { latest: null });
@@ -286,6 +307,7 @@ export function routeCodex(socket, options, transport) {
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
+            if (userThread(params)) await verifyMcp(options.launch?.mcp, openedId, call);
             paths.set(openedId, base.thread.path);
             // Add the fork's Gemini turns to the reply, as thread/resume does. Read them before
             // gemini.opened takes the thread, so a failed read leaves no lock or subscription.

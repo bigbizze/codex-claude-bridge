@@ -81,7 +81,7 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
           if (previous) { previous.client.terminate(); await previous.lease; }
           if (client.readyState !== WebSocket.OPEN) return;
           const socket = join(dirname(path), id);
-          const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { settings, sandbox: policy.sandbox } }, false);
+          const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { settings, sandbox: policy.sandbox, mcp: policy.mcp } }, false);
           try {
             if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket }));
             await closed;
