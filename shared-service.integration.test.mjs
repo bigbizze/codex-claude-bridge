@@ -96,6 +96,79 @@ test('two clients share a loaded native thread when Gemini is disabled', {
   release();
 });
 
+test('a launch switches a configured MCP server for the threads it opens', {
+  skip: process.env.CODEX_ROUTING_INTEGRATION !== '1', timeout: 45000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-mcp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const home = join(dir, 'codex');
+  await mkdir(home);
+  await writeFile(join(home, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture' }));
+  const server = `require('readline').createInterface({ input: process.stdin }).on('line', line => {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) return;
+    const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '0' } }
+      : method === 'tools/list' ? { tools: [] } : {};
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+  });`;
+  await writeFile(join(home, 'config.toml'), `[mcp_servers.fixture]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ["-e", ${JSON.stringify(server)}]\nenabled = false\n`);
+  const socket = join(dir, 'bridge.sock');
+  async function serve() {
+    const service = spawn(process.execPath, [new URL('./launch.mjs', import.meta.url).pathname, '--serve', socket, '--yolo'], {
+      cwd: dir, stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: join(dir, 'state'), CODEX_BRIDGE_GEMINI: '0',
+        PI_CODING_AGENT_DIR: join(dir, 'pi'), ANTHROPIC_API_KEY: 'fixture', OPENAI_API_KEY: 'fixture' },
+    });
+    const closed = once(service, 'close');
+    const stop = async () => { service.kill(); await closed; };
+    t.after(stop);
+    let ready = false, log = '';
+    for await (const line of createInterface({ input: service.stderr })) {
+      log += line + '\n';
+      if (line === 'Shared app-server listening on ' + socket) { ready = true; break; }
+    }
+    assert.ok(ready, log);
+    return stop;
+  }
+  const stopService = await serve();
+  async function launcher(args) {
+    const lease = new WebSocket('ws+unix://' + socket + ':/launch');
+    t.after(() => lease.close());
+    await once(lease, 'open');
+    const leased = once(lease, 'message');
+    lease.send(JSON.stringify({ lease: randomBytes(8).toString('base64url'), ...launchPolicy(args).policy }));
+    const client = await socketClient(JSON.parse((await leased)[0]).socket);
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  }
+  const status = async (client, threadId) => (await client.call('mcpServerStatus/list',
+    { threadId, serverName: 'fixture', detail: 'toolsAndAuthOnly' })).data[0].runtimeStatus;
+  const on = ['-c', 'mcp_servers.fixture.enabled=true'];
+  const plain = await launcher([]);
+  const { thread } = await plain.call('thread/start', { cwd: dir });
+  await plain.call('thread/inject_items', { threadId: thread.id, items: [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'MCP fixture' }] },
+  ] });
+  assert.equal(await status(plain, thread.id), 'disabled');
+  const enabled = await launcher(on);
+  await assert.rejects(enabled.call('thread/resume', { threadId: thread.id }), /fixture is still disabled.*Close the other session/);
+  await plain.close();
+  await enabled.call('thread/resume', { threadId: thread.id });
+  assert.notEqual(await status(enabled, thread.id), 'disabled');
+  const started = await enabled.call('thread/start', { cwd: dir });
+  assert.notEqual(await status(enabled, started.thread.id), 'disabled');
+  // After a restart, a client without a launch (codex-phone) loads the thread first. It keeps the MCP switch.
+  await stopService();
+  await serve();
+  const background = await socketClient(socket);
+  t.after(() => background.close());
+  await background.initialize();
+  await background.call('thread/resume', { threadId: thread.id, excludeTurns: true });
+  assert.notEqual(await status(background, thread.id), 'disabled');
+  await launcher(on).then(client => client.call('thread/resume', { threadId: thread.id }));
+});
+
 test('a late subscriber can approve one command after the initiating client disconnects', {
   skip: process.env.CODEX_ROUTING_INTEGRATION !== '1', timeout: 45000,
 }, async t => {

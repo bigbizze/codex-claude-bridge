@@ -4,7 +4,7 @@ import { appendFileSync, closeSync, openSync, renameSync, statSync } from 'node:
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { changeHistory } from '../../session/ledger-events.mjs';
-import { displaySegments, readState, syncInProgress } from '../../session/sync.mjs';
+import { displaySegments, readState, syncInProgress, updateThreadState } from '../../session/sync.mjs';
 import { stopProcessGroup } from '../../session/process-group.mjs';
 import { validId } from '../../session/ledger.mjs';
 import { pickerPage, revertedTimeline, timelineRequest } from './timeline.mjs';
@@ -13,6 +13,7 @@ import { activeTurnMessage, geminiRouting, isMutatingMethod } from '../../sessio
 import { recoverTerminal } from '../../session/gemini-turn.mjs';
 
 import { createWarnings } from '../../warnings.mjs';
+import { mcpConfig } from '../../session/launch-policy.mjs';
 
 const warnOnError = new Set(['thread/goal/set', 'thread/goal/clear', 'thread/settings/update']);
 const fatalOnError = new Set(['thread/compact/start', 'review/start']);
@@ -29,8 +30,34 @@ function userThread(params) {
 function launchParams(params, launch) {
   if (!launch || !userThread(params)) return params;
   const { approvalPolicy, approvalsReviewer } = launch.settings;
-  return { ...params, ...(launch.sandbox && { permissions: null, sandbox: launch.sandbox }),
+  return { ...mcpParams(params, launch), ...(launch.sandbox && { permissions: null, sandbox: launch.sandbox }),
     ...(approvalPolicy && { approvalPolicy }), ...(approvalsReviewer && { approvalsReviewer }) };
+}
+
+function mcpParams(params, launch) {
+  if (!launch?.mcp || !userThread(params)) return params;
+  return { ...params, config: { ...params.config, ...mcpConfig(launch.mcp) } };
+}
+
+// Codex ignores a config override when another client still subscribes to the loaded thread.
+async function verifyMcp(mcp, threadId, call, method) {
+  try {
+    for (const [serverName, enabled] of Object.entries(mcp ?? {})) {
+      const { data } = await call('mcpServerStatus/list', { threadId, serverName, detail: 'toolsAndAuthOnly' });
+      const server = data?.find(entry => entry.name === serverName);
+      if (!server) throw new Error(`MCP server ${serverName} is not configured`);
+      if (!server.runtimeStatus) throw new Error(`Codex did not report a status for MCP server ${serverName}`);
+      if ((server.runtimeStatus !== 'disabled') !== enabled) {
+        const next = method === 'thread/resume' ? 'Close the other session that has it open, then resume again'
+          : 'Codex did not apply the override to the new thread';
+        throw new Error(`MCP server ${serverName} is still ${enabled ? 'disabled' : 'enabled'} in this thread. ${next}`);
+      }
+    }
+  } catch (error) {
+    // Do not keep the thread subscribed, so this client's own subscription cannot block a retry.
+    await call('thread/unsubscribe', { threadId }).catch(() => {});
+    throw error;
+  }
 }
 
 function verifyPermissions(settings, result) {
@@ -93,6 +120,20 @@ export function routeCodex(socket, options, transport) {
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
   const gemini = ledgerDir && options.gemini && geminiRouting({ shared: options.shared, writerGroup: options.writerGroup, backend: options.gemini, dir: ledgerDir, ownerId, call, send,
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN, recover });
+  // A launch records its MCP switches on each thread it opens. A client without a launch, such as codex-phone,
+  // then loads the thread with the same MCP servers, for example when it resumes the thread after a service restart.
+  // Only the shared service passes MCP switches per launch. In direct mode, Codex gets them as its own flags.
+  function savedMcp(threadId) {
+    return options.shared && ledgerDir && validId(threadId) ? readState(ledgerDir, threadId).mcp : undefined;
+  }
+  function rememberMcp(threadId, mcp) {
+    if (!options.shared || !ledgerDir || !options.launch) return;
+    try {
+      if (JSON.stringify(savedMcp(threadId)) !== JSON.stringify(mcp)) updateThreadState(ledgerDir, threadId, { mcp });
+    } catch (error) {
+      process.stderr.write('[codex-bridge] could not save MCP switches for ' + threadId + ': ' + sanitizeLogMessage(error) + '\n');
+    }
+  }
   function call(method, params) {
     if (!transport.available()) return Promise.reject(new Error('Codex writer disconnected'));
     const id = 'bridge-inject-' + randomUUID();
@@ -185,13 +226,13 @@ export function routeCodex(socket, options, transport) {
           // A launcher lease records the options the user actually passed.
           const launch = starting && options.launch && options.fullAccessDefault
             ? { sandbox: options.launch.sandbox ?? 'danger-full-access',
-                settings: { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...options.launch.settings } }
+                settings: { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', ...options.launch.settings }, mcp: options.launch.mcp }
             : options.launch;
           const settings = userThread(forwarded) && launch?.settings;
           const active = method === 'thread/resume' && options.shared?.running.get(params.threadId);
           if (active) {
             const readFields = ['threadId', 'excludeTurns', 'initialTurnsPage', 'historyMode', 'persistExtendedHistory'];
-            if (settings?.approvalsReviewer || (settings?.sandboxPolicy && settings.sandboxPolicy.type !== active.sandbox?.type) ||
+            if (launch?.mcp || settings?.approvalsReviewer || (settings?.sandboxPolicy && settings.sandboxPolicy.type !== active.sandbox?.type) ||
                 (settings?.approvalPolicy && settings.approvalPolicy !== active.approvalPolicy) ||
                 Object.entries(selection).some(([key, value]) => value != null && !readFields.includes(key))) {
               throw new Error('Resume the active Gemini thread by ID without overrides');
@@ -203,8 +244,14 @@ export function routeCodex(socket, options, transport) {
             holdThreadId = params.threadId;
             heldGoalUpdates.set(holdThreadId, { latest: null });
           }
-          const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : forwarded);
+          const mcp = options.launch || method !== 'thread/resume' ? launch?.mcp : savedMcp(params?.threadId);
+          const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : mcpParams(forwarded, { mcp }));
           openedId = base.thread.id;
+          if (userThread(forwarded) && userThread(base.thread)) {
+            if (options.launch) await verifyMcp(mcp, base.thread.id, call, method);
+            // A launch that attaches to an active Gemini turn is read-only and must keep the turn's switches.
+            if (!active) rememberMcp(base.thread.id, mcp);
+          }
           if (method === 'thread/resume' && !holdThreadId) {
             holdThreadId = openedId;
             heldGoalUpdates.set(holdThreadId, { latest: null });
@@ -242,7 +289,7 @@ export function routeCodex(socket, options, transport) {
           const merged = method === 'thread/resume' && await timelineRequest(ledgerDir, method, { ...params, threadId: thread.id },
             (name, args) => name === method ? base : call(name, args), () => {});
           if (socket.readyState !== socket.OPEN) return;
-          const result = gemini ? await gemini.opened(method, openSelection, base) : base;
+          const result = gemini ? await gemini.opened(method, openSelection, base, userThread(forwarded) ? mcp : undefined) : base;
           if (socket.readyState !== socket.OPEN) return;
           if (method === 'thread/resume' && userThread(base.thread)) resumeModel = undefined;
           if (merged) {
@@ -286,13 +333,17 @@ export function routeCodex(socket, options, transport) {
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
+            if (userThread(params) && userThread(base.thread)) {
+              await verifyMcp(options.launch?.mcp, openedId, call, method);
+              rememberMcp(openedId, options.launch?.mcp);
+            }
             paths.set(openedId, base.thread.path);
             // Add the fork's Gemini turns to the reply, as thread/resume does. Read them before
             // gemini.opened takes the thread, so a failed read leaves no lock or subscription.
             const merged = await timelineRequest(ledgerDir, 'thread/read', { threadId: openedId, includeTurns: !params.excludeTurns },
               (name, args) => name === 'thread/read' ? { thread: base.thread } : call(name, args));
             if (socket.readyState !== socket.OPEN) return;
-            const result = gemini ? await gemini.opened(method, params, base) : base;
+            const result = gemini ? await gemini.opened(method, params, base, userThread(params) ? options.launch?.mcp : undefined) : base;
             if (socket.readyState !== socket.OPEN) return;
             if (gemini && params.deferGoalContinuation && result.model?.startsWith('gemini/')) {
               const goal = await readOptionalGoal(call, openedId);

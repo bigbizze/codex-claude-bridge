@@ -238,7 +238,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       let finished;
       try {
         own(threadId);
-        const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd,
+        const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd, mcp: thread.mcp,
           approvalPolicy, bypass: approvalPolicy === 'never' && sandbox?.type === 'dangerFullAccess', url, token,
           reconcileGoalRun: () => reconcileGoalRun(threadId, writer?.call ?? call) };
         ({ turn: finished } = await runGeminiTurn(ctx, turnBackend, choice, turn, controller.signal, emit,
@@ -332,7 +332,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         let outcome;
         const ctx = {
           threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup,
-          call: writer?.call ?? call, path: thread.path, cwd,
+          call: writer?.call ?? call, path: thread.path, cwd, mcp: thread.mcp,
           approvalPolicy, bypass: approvalPolicy === 'never' && sandbox?.type === 'dangerFullAccess', url, token,
         };
         try {
@@ -464,7 +464,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
   }
 
-  async function opened(method, params, base) {
+  async function opened(method, params, base, mcp) {
     if (closed) return base;
     if (helper(params) || helper(base.thread)) {
       helpers.set(base.thread.id, base.model);
@@ -501,7 +501,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       personality: null };
     if (choice || saved || state.segments.length || state.terminal || state.goalRun || state.goalUsageOffset) own(threadId);
     if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
-    threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice });
+    threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice, mcp });
     const warning = !choice ? await injectPausedGoalNote(threadId) : null;
     if (closed) {
       shared?.release(threadId);

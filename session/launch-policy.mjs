@@ -8,7 +8,7 @@ const sandbox = { 'read-only': { type: 'readOnly', networkAccess: false },
 // The direct launch path passes profiles and other permission config to its own backend.
 // Only the shared service needs them refused.
 export function launchPolicy(args, { direct = false } = {}) {
-  const client = [], config = {}, flags = {};
+  const client = [], config = {}, flags = {}, mcp = {};
   let seen = new Set();
   let invalid;
   function recordFlag(name, value) {
@@ -43,9 +43,13 @@ export function launchPolicy(args, { direct = false } = {}) {
       if (split <= 0) throw new Error('Expected key=value for ' + flag);
       const key = option.slice(0, split).trim().replace(/["']/g, '');
       const value = option.slice(split + 1).trim().replace(/^(["'])(.*)\1$/, '$2');
+      const server = /^mcp_servers\.([\w-]+)\.enabled$/.exec(key);
       if (key === 'sandbox_mode') config.sandbox = value;
       else if (key === 'approval_policy') config.approval = value;
-      else if (/^(approval|sandbox|permission|profile|default_permissions)/.test(key)) {
+      else if (server) {
+        if (value !== 'true' && value !== 'false') throw new Error('Expected true or false for ' + key);
+        mcp[server[1]] = value === 'true';
+      } else if (/^(approval|sandbox|permission|profile|default_permissions|mcp_servers\.)/.test(key)) {
         unsupported = 'Apply ' + key + ' to the shared service or use --no-daemon';
       } else client.push(flag, option);
       continue;
@@ -88,6 +92,7 @@ export function launchPolicy(args, { direct = false } = {}) {
   const policy = { ...config, ...dedicated };
   if (autoReview) Object.assign(policy, { sandbox: 'workspace-write', approval: 'on-request', reviewer: 'auto_review' });
   if (bypass) Object.assign(policy, { sandbox: 'danger-full-access', approval: 'never' });
+  if (Object.keys(mcp).length) policy.mcp = mcp;
   validatePolicy(policy);
   const resumePicker = resumeSubcommand && !resumeTarget;
   if ((!resume || resumePicker) && !explicitCwd) client.unshift('-C', process.cwd());
@@ -96,9 +101,21 @@ export function launchPolicy(args, { direct = false } = {}) {
 
 export function validatePolicy(policy) {
   if (!policy || typeof policy !== 'object' || Array.isArray(policy) ||
-      Object.keys(policy).some(k => !['sandbox','approval','reviewer'].includes(k)) ||
+      Object.keys(policy).some(k => !['sandbox','approval','reviewer','mcp'].includes(k)) ||
+      policy.mcp !== undefined && !validMcp(policy.mcp) ||
       policy.sandbox !== undefined && !Object.hasOwn(sandbox, policy.sandbox) ||
       policy.reviewer !== undefined && policy.reviewer !== 'auto_review' ||
       policy.approval !== undefined && !['on-request','never'].includes(policy.approval)) throw new Error('Invalid launch permission override');
   return { ...(policy.reviewer && { approvalsReviewer: policy.reviewer }), ...(policy.sandbox && { sandboxPolicy: sandbox[policy.sandbox] }), ...(policy.approval && { approvalPolicy: policy.approval }) };
+}
+
+function validMcp(mcp) {
+  return mcp && typeof mcp === 'object' && !Array.isArray(mcp) && Object.keys(mcp).length > 0 &&
+    Object.entries(mcp).every(([name, enabled]) => /^[\w-]+$/.test(name) && typeof enabled === 'boolean');
+}
+
+// The shared service loads one config for every session. A launch can only switch configured MCP servers on or off,
+// and Codex applies the switch when a thread loads or when a resume has no other subscriber.
+export function mcpConfig(mcp) {
+  return Object.fromEntries(Object.entries(mcp ?? {}).map(([name, enabled]) => [`mcp_servers.${name}.enabled`, enabled]));
 }

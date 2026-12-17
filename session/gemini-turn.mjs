@@ -3,6 +3,16 @@ import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { acpPrompt } from '../adapters/agy/prompt.mjs';
 import { acpMcpServers } from '../adapters/agy/mcp.mjs';
+
+function launchMcp(configured, mcp) {
+  if (!mcp) return configured;
+  const servers = { ...configured };
+  for (const [name, enabled] of Object.entries(mcp)) {
+    if (!Object.hasOwn(servers, name)) throw new Error(`MCP server ${name} is not configured`);
+    servers[name] = { ...servers[name], enabled };
+  }
+  return servers;
+}
 import { geminiSkills } from '../adapters/agy/skills.mjs';
 import { acpCheck } from '../adapters/agy/acp-check.mjs';
 import { assertResumable, exportConversation, importConversation } from '../adapters/agy/guard.mjs';
@@ -152,7 +162,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
     if (segment.startedEmpty) warnings.push('Started with no earlier history.');
     signal.throwIfAborted();
     const codexConfig = await ctx.call('config/read', { cwd: ctx.cwd, includeLayers: false });
-    const configuredMcp = codexConfig?.config?.mcp_servers ?? null;
+    const configuredMcp = launchMcp(codexConfig?.config?.mcp_servers ?? null, ctx.mcp);
     await acpCheck(backend.facts, homedir(), ctx.cwd, async (call, capabilities) => {
       if (prompt.some(block => block.type === 'image') && !capabilities.promptCapabilities?.image) {
         throw new Error('This Antigravity version does not accept images');
