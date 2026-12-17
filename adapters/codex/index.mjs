@@ -122,13 +122,17 @@ export function routeCodex(socket, options, transport) {
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN, recover });
   // A launch records its MCP switches on each thread it opens. A client without a launch, such as codex-phone,
   // then loads the thread with the same MCP servers, for example when it resumes the thread after a service restart.
+  // Only the shared service passes MCP switches per launch. In direct mode, Codex gets them as its own flags.
   function savedMcp(threadId) {
-    return ledgerDir && validId(threadId) ? readState(ledgerDir, threadId).mcp : undefined;
+    return options.shared && ledgerDir && validId(threadId) ? readState(ledgerDir, threadId).mcp : undefined;
   }
   function rememberMcp(threadId, mcp) {
-    if (!ledgerDir || !options.launch || JSON.stringify(savedMcp(threadId)) === JSON.stringify(mcp)) return;
-    try { updateThreadState(ledgerDir, threadId, { mcp }); }
-    catch (error) { process.stderr.write('[codex-bridge] could not save MCP switches for ' + threadId + ': ' + sanitizeLogMessage(error) + '\n'); }
+    if (!options.shared || !ledgerDir || !options.launch) return;
+    try {
+      if (JSON.stringify(savedMcp(threadId)) !== JSON.stringify(mcp)) updateThreadState(ledgerDir, threadId, { mcp });
+    } catch (error) {
+      process.stderr.write('[codex-bridge] could not save MCP switches for ' + threadId + ': ' + sanitizeLogMessage(error) + '\n');
+    }
   }
   function call(method, params) {
     if (!transport.available()) return Promise.reject(new Error('Codex writer disconnected'));
@@ -245,7 +249,8 @@ export function routeCodex(socket, options, transport) {
           openedId = base.thread.id;
           if (userThread(forwarded) && userThread(base.thread)) {
             if (options.launch) await verifyMcp(mcp, base.thread.id, call, method);
-            rememberMcp(base.thread.id, mcp);
+            // A launch that attaches to an active Gemini turn is read-only and must keep the turn's switches.
+            if (!active) rememberMcp(base.thread.id, mcp);
           }
           if (method === 'thread/resume' && !holdThreadId) {
             holdThreadId = openedId;
@@ -328,7 +333,7 @@ export function routeCodex(socket, options, transport) {
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
             if (userThread(params)) verifyPermissions(options.launch?.settings, base);
-            if (userThread(params)) {
+            if (userThread(params) && userThread(base.thread)) {
               await verifyMcp(options.launch?.mcp, openedId, call, method);
               rememberMcp(openedId, options.launch?.mcp);
             }
