@@ -246,6 +246,11 @@ thread open, the resume stops with an error that tells you to close that
 session. A sub-agent that is still running keeps its earlier MCP servers until
 it ends.
 
+The bridge saves the switches of the last launch that opened each thread. A
+client without a launch, such as codex-phone, loads the thread with the same
+MCP servers. This keeps a later `codex-playwright resume` working when another
+client loaded the thread first, for example after a service restart.
+
 On Linux, run it as a systemd user unit, for example
 `~/.config/systemd/user/codex-bridge.service`:
 

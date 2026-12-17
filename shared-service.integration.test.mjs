@@ -113,19 +113,24 @@ test('a launch switches a configured MCP server for the threads it opens', {
   });`;
   await writeFile(join(home, 'config.toml'), `[mcp_servers.fixture]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ["-e", ${JSON.stringify(server)}]\nenabled = false\n`);
   const socket = join(dir, 'bridge.sock');
-  const service = spawn(process.execPath, [new URL('./launch.mjs', import.meta.url).pathname, '--serve', socket, '--yolo'], {
-    cwd: dir, stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: join(dir, 'state'), CODEX_BRIDGE_GEMINI: '0',
-      PI_CODING_AGENT_DIR: join(dir, 'pi'), ANTHROPIC_API_KEY: 'fixture', OPENAI_API_KEY: 'fixture' },
-  });
-  const closed = once(service, 'close');
-  t.after(async () => { service.kill(); await closed; });
-  let ready = false, log = '';
-  for await (const line of createInterface({ input: service.stderr })) {
-    log += line + '\n';
-    if (line === 'Shared app-server listening on ' + socket) { ready = true; break; }
+  async function serve() {
+    const service = spawn(process.execPath, [new URL('./launch.mjs', import.meta.url).pathname, '--serve', socket, '--yolo'], {
+      cwd: dir, stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, CODEX_HOME: home, XDG_STATE_HOME: join(dir, 'state'), CODEX_BRIDGE_GEMINI: '0',
+        PI_CODING_AGENT_DIR: join(dir, 'pi'), ANTHROPIC_API_KEY: 'fixture', OPENAI_API_KEY: 'fixture' },
+    });
+    const closed = once(service, 'close');
+    const stop = async () => { service.kill(); await closed; };
+    t.after(stop);
+    let ready = false, log = '';
+    for await (const line of createInterface({ input: service.stderr })) {
+      log += line + '\n';
+      if (line === 'Shared app-server listening on ' + socket) { ready = true; break; }
+    }
+    assert.ok(ready, log);
+    return stop;
   }
-  assert.ok(ready, log);
+  const stopService = await serve();
   async function launcher(args) {
     const lease = new WebSocket('ws+unix://' + socket + ':/launch');
     t.after(() => lease.close());
@@ -153,6 +158,15 @@ test('a launch switches a configured MCP server for the threads it opens', {
   assert.notEqual(await status(enabled, thread.id), 'disabled');
   const started = await enabled.call('thread/start', { cwd: dir });
   assert.notEqual(await status(enabled, started.thread.id), 'disabled');
+  // After a restart, a client without a launch (codex-phone) loads the thread first. It keeps the MCP switch.
+  await stopService();
+  await serve();
+  const background = await socketClient(socket);
+  t.after(() => background.close());
+  await background.initialize();
+  await background.call('thread/resume', { threadId: thread.id, excludeTurns: true });
+  assert.notEqual(await status(background, thread.id), 'disabled');
+  await launcher(on).then(client => client.call('thread/resume', { threadId: thread.id }));
 });
 
 test('a late subscriber can approve one command after the initiating client disconnects', {
