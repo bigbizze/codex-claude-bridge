@@ -958,7 +958,7 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeBlock, binaryHash: blockHash, supportsGoal: true } },
     dir,
     ownerId: randomUUID(),
-    send: message => { if (message.method === 'item/agentMessage/delta') sawOutput.resolve(); },
+    send: message => { console.error(JSON.stringify(message).slice(0,300)); if (message.method === "item/agentMessage/delta") sawOutput.resolve(); },
     call: async (method, params) => {
       if (method === 'skills/list') return { data: [] };
       if (method === 'thread/turns/list') return { data: [] };
@@ -2776,4 +2776,97 @@ test('routeCodex allows active Gemini thread resume with matching cwd and reject
   assert.equal(ok.result.model, model);
   assert.equal(resumeForwarded.length, 1);
   assert.equal(resumeForwarded[0].cwd, undefined);
+});
+
+test('Gemini /goal waits for a stopping or normal Gemini turn and a running Codex turn instead of failing', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-goal-race-'));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const model = 'gemini/gemini-4-neon';
+  const fakeAgy = join(root, 'fake-agy');
+  const agyScript = `#!/usr/bin/env node
+    let activeId;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') console.log(JSON.stringify({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+      else if (method === 'session/new') console.log(JSON.stringify({ id, result: { sessionId: '${randomUUID()}' } }));
+      else if (method === 'session/load') console.log(JSON.stringify({ id, result: {} }));
+      else if (method === 'session/list') console.log(JSON.stringify({ id, result: { sessions: [] } }));
+      else if (method === 'session/set_model') console.log(JSON.stringify({ id, result: {} }));
+      else if (method === 'session/prompt') {
+        activeId = id;
+        console.log(JSON.stringify({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } }));
+        if (!JSON.stringify(params.prompt).includes('/goal')) setTimeout(() => console.log(JSON.stringify({ id, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } })), 300);
+      } else if (method === 'session/cancel' && activeId !== undefined) {
+        setTimeout(() => console.log(JSON.stringify({ id: activeId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } })), 100);
+      }
+    });
+  `;
+  await writeFile(fakeAgy, agyScript, { mode: 0o700 });
+  const binaryHash = createHash('sha256').update(agyScript).digest('hex');
+  const makeRouter = (codexTurns) => {
+    let codexGoal = null;
+    const outputs = [];
+    const router = geminiRouting({
+      backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, supportsGoal: true } },
+      dir,
+      ownerId: randomUUID(),
+      codexTurnWaitMs: 5_000,
+      send: message => { if (message.method === "turn/started") outputs.shift()?.resolve(); },
+      call: async (method, params) => {
+        if (method === 'skills/list') return { data: [] };
+        if (method === 'thread/turns/list') return { data: codexTurns.length ? [{ status: codexTurns.shift() }] : [] };
+        if (method === 'thread/goal/get') return { goal: codexGoal };
+        if (method === 'thread/goal/set') {
+          codexGoal = { objective: params.objective ?? codexGoal?.objective, tokenBudget: null, status: params.status ?? 'paused',
+            tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700001000, updatedAt: 1700001000 };
+          return { goal: codexGoal };
+        }
+        return {};
+      },
+    });
+    const nextOutput = () => { const output = Promise.withResolvers(); outputs.push(output); return output.promise; };
+    return { router, nextOutput };
+  };
+  const open = async router => {
+    const id = randomUUID();
+    const rolloutPath = join(root, id + '.jsonl');
+    await writeFile(rolloutPath, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+    await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
+    return id;
+  };
+
+  // The TUI interrupts the goal turn and sends /goal resume before the turn finishes syncing.
+  const first = makeRouter([]);
+  t.after(() => first.router.close());
+  const id = await open(first.router);
+  let started = first.nextOutput();
+  await first.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Work', status: 'active' } });
+  await started;
+  const turnId = readState(dir, id).goalRun.turnId;
+  await first.router.handle({ id: 2, method: 'turn/interrupt', params: { threadId: id, turnId } });
+  started = first.nextOutput();
+  await first.router.handle({ id: 3, method: 'thread/goal/set', params: { threadId: id, status: 'active' } });
+  await started;
+
+  // Codex is still compacting when /goal resume arrives.
+  const second = makeRouter(['inProgress', 'inProgress', 'completed']);
+  t.after(() => second.router.close());
+  const id2 = await open(second.router);
+  started = second.nextOutput();
+  await second.router.handle({ id: 4, method: 'thread/goal/set', params: { threadId: id2, objective: 'Work', status: 'active' } });
+  await started;
+
+  // A /goal request during a normal Gemini turn starts the goal after that turn ends.
+  const third = makeRouter([]);
+  t.after(() => third.router.close());
+  const id3 = await open(third.router);
+  started = third.nextOutput();
+  await third.router.handle({ id: 5, method: 'turn/start', params: { threadId: id3, input: [{ type: 'text', text: 'hello' }] } });
+  await started;
+  started = third.nextOutput();
+  await third.router.handle({ id: 6, method: 'thread/goal/set', params: { threadId: id3, objective: 'Work', status: 'active' } });
+  await started;
+  assert.ok(readState(dir, id3).goalRun);
 });

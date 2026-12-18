@@ -61,7 +61,7 @@ function settings(base, choice) {
       model: choice.model, reasoning_effort: choice.effort } } };
 }
 
-export function geminiRouting({ backend, dir, ownerId, call, send, url, token, shared, writerGroup, recover }) {
+export function geminiRouting({ backend, dir, ownerId, call, send, url, token, shared, writerGroup, recover, codexTurnWaitMs = 60_000 }) {
   const threads = shared?.threads ?? new Map(), running = shared?.running ?? new Map();
   const questions = shared?.questions ?? new Map(), attached = new Set();
   const activatingGoals = shared?.activatingGoals ?? new Set();
@@ -158,6 +158,14 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     } catch (error) {
       if (/not materialized yet/i.test(error?.message ?? '')) return null;
       throw error;
+    }
+  }
+  // Codex can still be compacting when the TUI sends /goal resume. Wait for that turn instead of failing.
+  async function waitForCodexTurn(threadId, timeoutMs = codexTurnWaitMs) {
+    const deadline = Date.now() + timeoutMs;
+    while ((await lastCodexTurn(threadId, call))?.status === 'inProgress') {
+      if (closed || Date.now() >= deadline) throw new Error('Wait for the Codex turn to finish.');
+      await new Promise(resolve => setTimeout(resolve, 250));
     }
   }
   async function guardActiveCodexGoal(threadId, callFn = call) {
@@ -302,9 +310,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     }
     assertSharedPolicy({ sandbox, approvalPolicy, reviewer });
     if (shared?.closing) throw new Error('Shared service is shutting down');
-    if ((await lastCodexTurn(threadId, call))?.status === 'inProgress') {
-      throw new Error('Wait for the Codex turn to finish.');
-    }
+    await waitForCodexTurn(threadId);
     if (closed) return;
     if (!existing && !params.objective) {
       throw new Error('Goal objective is required');
@@ -663,6 +669,11 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       return false;
     }
     if (method === 'thread/goal/set') {
+      // Codex accepts a goal during a normal turn and runs it after that turn. Do the same for Gemini.
+      if (active?.controller.signal.aborted || (active && !active.isGoal && params.status !== 'paused')) {
+        await active.done;
+        return handle(message);
+      }
       if (active) {
         if (active.isGoal && params.status === 'paused') {
           active.controller.abort();
