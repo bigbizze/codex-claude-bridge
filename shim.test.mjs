@@ -2562,10 +2562,14 @@ test('turn/start replies immediately during refreshGemini, lets Escape interrupt
   await router.close();
 
   // Disconnecting while awaiting openSharedWriter must not start an orphaned Gemini turn.
+  const writerEntered = Promise.withResolvers();
   const writerGate = Promise.withResolvers();
   let writerClosed = false;
   const shared = sharedGeminiRuntime(join(root, 'unused.sock'));
-  shared.openWriter = () => writerGate.promise;
+  shared.openWriter = () => {
+    writerEntered.resolve();
+    return writerGate.promise;
+  };
   const sharedSent = [];
   const sharedRouter = geminiRouting({
     backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: {} },
@@ -2579,7 +2583,7 @@ test('turn/start replies immediately during refreshGemini, lets Escape interrupt
     id: 4, method: 'turn/start',
     params: { threadId: id, input: [{ type: 'text', text: 'closed mid-start' }] },
   });
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await writerEntered.promise;
   assert.equal(shared.starting.has(id), true);
   await sharedRouter.close();
   writerGate.resolve({ call: async () => ({}), close: () => { writerClosed = true; } });
@@ -2588,6 +2592,141 @@ test('turn/start replies immediately during refreshGemini, lets Escape interrupt
   assert.equal(shared.starting.has(id), false);
   assert.equal(shared.running.has(id), false);
   assert.equal(sharedSent.length, 0);
+});
+
+test('startGoalTurn handles pending refreshGemini with stale supportsGoal and publishes paused goal on mid-activation disconnect', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-goal-refresh-disconnect-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const model = 'gemini/gemini-4-neon';
+  const id = randomUUID();
+  const rollout = join(root, 'rollout.jsonl');
+  await writeFile(rollout, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+
+  // Cached supportsGoal is false, but a refresh is pending. Activation must reply immediately and allow Escape.
+  const refreshGate = Promise.withResolvers();
+  const backend = { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal: false }, refreshing: refreshGate.promise };
+  const sent = [];
+  let codexGoal = null;
+  const router = geminiRouting({
+    backend, dir,
+    send: msg => sent.push(msg),
+    call: async (method, params) => {
+      if (method === 'thread/goal/get') return { goal: codexGoal };
+      if (method === 'thread/turns/list') return { data: [] };
+      if (method === 'thread/goal/set') {
+        codexGoal = {
+          objective: params.objective ?? codexGoal?.objective ?? 'Obj',
+          status: params.status ?? 'paused',
+          tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700000000, updatedAt: 1700000000,
+        };
+        return { goal: codexGoal };
+      }
+      return {};
+    },
+  });
+  t.after(async () => { refreshGate.resolve(); await router.close(); });
+
+  await router.opened('thread/start', { model }, {
+    thread: { id, path: rollout }, model: 'anthropic/claude', cwd: root,
+    sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never',
+  });
+
+  await router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: id, objective: 'Run goal', status: 'active' } });
+  const goalReply = sent.find(m => m.id === 1);
+  assert.equal(goalReply?.result?.goal?.status, 'active');
+  const started = sent.find(m => m.method === 'turn/started');
+  assert.ok(started?.params?.turn?.id);
+
+  // Interrupting during pending refresh pauses the goal and completes the turn as interrupted.
+  await router.handle({ id: 2, method: 'turn/interrupt', params: { threadId: id, turnId: started.params.turn.id } });
+  const deadline = Date.now() + 2000;
+  let completed;
+  while (!completed && Date.now() < deadline) {
+    completed = sent.find(m => m.method === 'turn/completed');
+    if (!completed) await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(completed?.params?.turn?.status, 'interrupted');
+  assert.equal(codexGoal?.status, 'paused');
+  assert.equal(readState(dir, id).goalRun, null);
+  assert.equal(router.isBusy(id), false);
+
+  // A refresh failure during goal activation fails the turn and pauses the goal.
+  const failRefresh = Promise.withResolvers();
+  failRefresh.promise.catch(() => {});
+  backend.refreshing = failRefresh.promise;
+  sent.length = 0;
+  await router.handle({ id: 3, method: 'thread/goal/set', params: { threadId: id, status: 'active' } });
+  assert.equal(sent.find(m => m.id === 3)?.result?.goal?.status, 'active');
+  failRefresh.reject(new Error('Goal refresh failed'));
+  let failed;
+  const failDeadline = Date.now() + 2000;
+  while (!failed && Date.now() < failDeadline) {
+    failed = sent.find(m => m.method === 'turn/completed');
+    if (!failed) await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(failed?.params?.turn?.status, 'failed');
+  assert.match(failed?.params?.turn?.error?.message ?? '', /Goal refresh failed/);
+  assert.equal(codexGoal?.status, 'paused');
+  assert.equal(readState(dir, id).goalRun, null);
+  await router.close();
+
+  // Disconnecting during pending thread/goal/set publishes the paused goal to remaining subscribers.
+  const id2 = randomUUID();
+  const rollout2 = join(root, 'rollout2.jsonl');
+  await writeFile(rollout2, JSON.stringify({ type: 'session_meta', payload: { id: id2 } }) + '\n');
+  const shared = sharedGeminiRuntime(join(root, 'unused2.sock'));
+  const goalSetEntered = Promise.withResolvers();
+  const goalSetGate = Promise.withResolvers();
+  let writerClosed = false;
+  shared.openWriter = async () => ({
+    call: async (method, params) => {
+      if (method === 'thread/goal/set') {
+        goalSetEntered.resolve();
+        const saved = await goalSetGate.promise;
+        return { goal: saved };
+      }
+      return {};
+    },
+    close: () => { writerClosed = true; },
+  });
+  const sharedBackend = { families: [{ model, ids: { low: 'neon-low' } }], facts: { supportsGoal: true } };
+  const peerEvents = [];
+  const base2 = {
+    thread: { id: id2, path: rollout2 }, model: 'anthropic/claude', cwd: root,
+    sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never',
+  };
+  const owner = geminiRouting({
+    backend: sharedBackend, dir, shared, send: () => {},
+    call: async method => {
+      if (method === 'thread/goal/get') return { goal: null };
+      if (method === 'thread/turns/list') return { data: [] };
+      return {};
+    },
+  });
+  const peer = geminiRouting({ backend: sharedBackend, dir, shared, send: msg => peerEvents.push(msg), call: async () => ({}) });
+  t.after(() => peer.close());
+
+  await owner.opened('thread/start', { model }, base2);
+  await peer.opened('thread/resume', {}, base2);
+
+  const activating = owner.handle({ id: 10, method: 'thread/goal/set', params: { threadId: id2, objective: 'Shared goal', status: 'active' } });
+  await goalSetEntered.promise;
+  assert.equal(shared.activatingGoals.has(id2), true);
+  await owner.close();
+  goalSetGate.resolve({
+    objective: 'Shared goal', status: 'paused', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1700000100, updatedAt: 1700000100,
+  });
+  await activating;
+
+  assert.equal(writerClosed, true);
+  assert.equal(shared.activatingGoals.has(id2), false);
+  assert.equal(shared.starting.has(id2), false);
+  assert.equal(shared.running.has(id2), false);
+  assert.equal(readState(dir, id2).goalRun, null);
+  const pausedUpdate = peerEvents.findLast(m => m.method === 'thread/goal/updated');
+  assert.equal(pausedUpdate?.params?.goal?.status, 'paused');
 });
 
 test('routeCodex allows active Gemini thread resume with matching cwd and rejects mismatched cwd', async t => {

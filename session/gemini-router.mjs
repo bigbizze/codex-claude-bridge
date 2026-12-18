@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { setImmediate as yieldImmediate } from 'node:timers/promises';
 import { beginTurn, endTurn } from '../adapters/agy/events.mjs';
-import { refreshGemini, selectModel } from '../adapters/agy/models.mjs';
+import { needsGeminiRefresh, refreshGemini, selectModel } from '../adapters/agy/models.mjs';
 import { acpPrompt } from '../adapters/agy/prompt.mjs';
 import { storeInlineImages } from '../image-data.mjs';
 import { validId } from './ledger.mjs';
@@ -220,9 +221,15 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
     const reviewer = params.approvalsReviewer ?? thread.settings.approvalsReviewer;
     let choice, turn, writer;
+    const requestedEffort = effortOf(params) ?? thread.choice?.effort;
     try {
       assertSharedPolicy({ sandbox, approvalPolicy, reviewer, permissions: params.permissions });
-      choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+      try {
+        choice = selectModel(backend.families, model, requestedEffort);
+      } catch (error) {
+        if (!needsGeminiRefresh(backend)) throw error;
+        choice = { model, effort: requestedEffort ?? 'low' };
+      }
       if (!thread.choice) await guardActiveCodexGoal(threadId, call);
       if (closed) return;
       turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now(), params.clientUserMessageId ?? null);
@@ -253,10 +260,12 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       let finished;
       try {
         own(threadId);
+        // Yield once so turn/start and turn/started flush before any synchronous binary checks in refreshGemini.
+        await yieldImmediate(undefined, { signal: controller.signal });
         // Verify an updated agy inside the turn so turn/start replies immediately and Escape can cancel it.
         await waitWithAbort(refreshGemini(backend), controller.signal);
         controller.signal.throwIfAborted();
-        const turnChoice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+        const turnChoice = selectModel(backend.families, model, requestedEffort);
         active.choice = turnChoice;
         // A later refresh must not change the facts of a turn that already started.
         const turnBackend = { facts: backend.facts };
@@ -278,10 +287,16 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const sandbox = thread.settings.sandboxPolicy;
     const approvalPolicy = thread.settings.approvalPolicy;
     const reviewer = thread.settings.approvalsReviewer;
-    if (!backend?.facts?.supportsGoal) {
+    if (!backend?.facts?.supportsGoal && !needsGeminiRefresh(backend)) {
       throw new Error('Installed Antigravity does not advertise /goal support');
     }
-    const choice = selectModel(backend.families, thread.choice.model, thread.choice.effort);
+    let choice;
+    try {
+      choice = selectModel(backend.families, thread.choice.model, thread.choice.effort);
+    } catch (error) {
+      if (!needsGeminiRefresh(backend)) throw error;
+      choice = { model: thread.choice.model, effort: thread.choice.effort ?? 'low' };
+    }
     if (approvalPolicy === 'never' && sandbox?.type !== 'dangerFullAccess') {
       throw new Error('Gemini /goal requires --yolo or on-request approvals');
     }
@@ -338,11 +353,19 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       });
       if (closed) {
         activatingGoals.delete(threadId);
-        try { updateThreadState(dir, threadId, { goalRun: null }); } catch {}
-        shared?.starting.delete(threadId);
-        writer?.close();
-        releaseIfDetached(threadId);
-        shared?.release(threadId);
+        try {
+          try { updateThreadState(dir, threadId, { goalRun: null }); } catch {}
+          if (shared) {
+            const state = readState(dir, threadId);
+            const goal = projectGoal(saved.goal, null, state.goalUsageOffset, Date.now());
+            notify('thread/goal/updated', { threadId, turnId: null, goal });
+          }
+        } finally {
+          shared?.starting.delete(threadId);
+          writer?.close();
+          releaseIfDetached(threadId);
+          shared?.release(threadId);
+        }
         return;
       }
       const savedGoal = saved.goal;
@@ -382,6 +405,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         };
         try {
           own(threadId);
+          await yieldImmediate(undefined, { signal: controller.signal });
           await waitWithAbort(refreshGemini(backend), controller.signal);
           controller.signal.throwIfAborted();
           if (!backend?.facts?.supportsGoal) {
