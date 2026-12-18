@@ -2778,7 +2778,7 @@ test('routeCodex allows active Gemini thread resume with matching cwd and reject
   assert.equal(resumeForwarded[0].cwd, undefined);
 });
 
-test('Gemini /goal resume waits for an interrupted goal turn and a running Codex turn instead of failing', async t => {
+test('Gemini /goal waits for a stopping or normal Gemini turn and a running Codex turn instead of failing', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-goal-race-'));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -2797,6 +2797,7 @@ test('Gemini /goal resume waits for an interrupted goal turn and a running Codex
       else if (method === 'session/prompt') {
         activeId = id;
         console.log(JSON.stringify({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } }));
+        if (!JSON.stringify(params.prompt).includes('/goal')) setTimeout(() => console.log(JSON.stringify({ id, result: { stopReason: 'end_turn', usage: { totalTokens: 5 } } })), 300);
       } else if (method === 'session/cancel' && activeId !== undefined) {
         setTimeout(() => console.log(JSON.stringify({ id: activeId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } })), 100);
       }
@@ -2856,4 +2857,16 @@ test('Gemini /goal resume waits for an interrupted goal turn and a running Codex
   started = second.nextOutput();
   await second.router.handle({ id: 4, method: 'thread/goal/set', params: { threadId: id2, objective: 'Work', status: 'active' } });
   await started;
+
+  // A /goal request during a normal Gemini turn starts the goal after that turn ends.
+  const third = makeRouter([]);
+  t.after(() => third.router.close());
+  const id3 = await open(third.router);
+  started = third.nextOutput();
+  await third.router.handle({ id: 5, method: 'turn/start', params: { threadId: id3, input: [{ type: 'text', text: 'hello' }] } });
+  await started;
+  started = third.nextOutput();
+  await third.router.handle({ id: 6, method: 'thread/goal/set', params: { threadId: id3, objective: 'Work', status: 'active' } });
+  await started;
+  assert.ok(readState(dir, id3).goalRun);
 });

@@ -669,7 +669,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       return false;
     }
     if (method === 'thread/goal/set') {
-      if (active?.controller.signal.aborted) {
+      // Codex accepts a goal during a normal turn and runs it after that turn. Do the same for Gemini.
+      if (active?.controller.signal.aborted || (active && !active.isGoal && params.status !== 'paused')) {
         await active.done;
         return handle(message);
       }
