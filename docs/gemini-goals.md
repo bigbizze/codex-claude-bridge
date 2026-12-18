@@ -147,6 +147,7 @@ goalNoteFor?: string | null
 ### 5.3 `thread/goal/set`
 - **Before any bridge goal mutation:** run `recover(threadId)` (if `pendingSync` or `terminal` exists) and `reconcileGoalRun` (if stale `goalRun` exists). Reject if `syncInProgress(dir, threadId)`.
 - **While a Gemini turn is running (`running.has(threadId)` or `activatingGoals.has(threadId)`):**
+  - If the running turn is already aborted (for example, the TUI interrupted it and then sent `/goal resume`), await `active.done` and handle the request again as if the thread were idle.
   - If `running.get(threadId)?.isGoal && params.status === 'paused'`: abort `active.controller`, await `active.done`; if `params.objective != null || params.tokenBudget !== undefined` and no `pendingSync` exists after `active.done`, apply those edits via `thread/goal/set({ threadId, ...(params.objective != null && { objective: params.objective }), ...(params.tokenBudget !== undefined && { tokenBudget: params.tokenBudget }), status: 'paused', origin: 'automatic' })`; return `{ goal }` projected with `goalUsageOffset`.
   - Any other `thread/goal/set` while a Gemini turn is running or activating: throw `'Finish or interrupt the active Gemini turn first (press Esc)'` (handled by `routeCodex`'s error boundary; see `docs/architecture.md` section 3.8).
 - **While idle and `!thread.choice` (native model):**
@@ -159,7 +160,7 @@ goalNoteFor?: string | null
        - Validate `!backend?.facts?.supportsGoal` (`'Installed Antigravity does not advertise /goal support'`).
        - Validate `selectModel(backend.families, thread.choice.model, thread.choice.effort)` (rejects removed models cleanly).
        - Validate permission policy: reject if `approvalPolicy === 'never' && sandbox?.type !== 'dangerFullAccess'` (`'Gemini /goal requires --yolo or on-request approvals'`), and in shared mode run the same policy checks as `start()` (`approvalsReviewer`, `dangerFullAccess`, `['never', 'on-request']`, `!shared.closing`).
-       - Check `thread/turns/list (limit: 1)`: reject with `'Wait for the Codex turn to finish.'` if Backend A has an `inProgress` turn.
+       - Check `thread/turns/list (limit: 1)`: while Backend A has an `inProgress` turn (for example, a compaction), poll every 250 ms. Reject with `'Wait for the Codex turn to finish.'` only after `codexTurnWaitMs` (default 60 s).
        - If `!existing && !params.objective`, reject (objective required).
     2. Acquire `own(threadId)`. If the thread has no rollout yet (untouched new thread), call `thread/name/set` with `threadName(params.objective ?? existing.objective)` *before* `thread/goal/set` creates the rollout.
     3. In shared mode, open `writer = await shared.openWriter(threadId)` (after `shared.starting.add(threadId)`).
