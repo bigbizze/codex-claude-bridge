@@ -42,6 +42,17 @@ function createSteer(signal) {
     rejectSkillNames: reject,
   };
 }
+function waitWithAbort(promise, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      error => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
 const helper = params => params.ephemeral || (params.threadSource && params.threadSource !== 'user');
 function settings(base, choice) {
   return { ...base, model: choice.model, effort: choice.effort,
@@ -208,19 +219,23 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const sandbox = params.sandboxPolicy ?? thread.settings.sandboxPolicy;
     const approvalPolicy = params.approvalPolicy ?? thread.settings.approvalPolicy;
     const reviewer = params.approvalsReviewer ?? thread.settings.approvalsReviewer;
-    let choice, turnBackend, turn, writer;
+    let choice, turn, writer;
     try {
       assertSharedPolicy({ sandbox, approvalPolicy, reviewer, permissions: params.permissions });
-      await refreshGemini(backend);
       choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
-      // A later refresh must not change the facts of a turn that already started.
-      turnBackend = { facts: backend.facts };
       if (!thread.choice) await guardActiveCodexGoal(threadId, call);
+      if (closed) return;
       turn = beginTurn(randomUUID(), storeInlineImages(dir, params.input), randomUUID(), Date.now(), params.clientUserMessageId ?? null);
       writer = await openSharedWriter(threadId, () =>
         prepareSyncThread({ path: thread.path, threadId, call }, threadName(turn.items[0].content.map(part => part.text).join(' '))));
+      if (closed) {
+        shared?.starting.delete(threadId);
+        writer?.close();
+        shared?.release(threadId);
+        return;
+      }
     } catch (error) {
-      failTurn(id, threadId, params, error);
+      if (!closed) failTurn(id, threadId, params, error);
       return;
     }
     const emit = (method, fields) => notify(method, { threadId, ...(method !== 'warning' && { turnId: turn.id }), ...fields });
@@ -238,13 +253,23 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       let finished;
       try {
         own(threadId);
+        // Verify an updated agy inside the turn so turn/start replies immediately and Escape can cancel it.
+        await waitWithAbort(refreshGemini(backend), controller.signal);
+        controller.signal.throwIfAborted();
+        const turnChoice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+        active.choice = turnChoice;
+        // A later refresh must not change the facts of a turn that already started.
+        const turnBackend = { facts: backend.facts };
         const ctx = { threadId, dir, ownerId, sharedServer: Boolean(shared), writerGroup, call: writer?.call ?? call, path: thread.path, cwd, mcp: thread.mcp,
           approvalPolicy, bypass: approvalPolicy === 'never' && sandbox?.type === 'dangerFullAccess', url, token,
           reconcileGoalRun: () => reconcileGoalRun(threadId, writer?.call ?? call) };
-        ({ turn: finished } = await runGeminiTurn(ctx, turnBackend, choice, turn, controller.signal, emit,
+        ({ turn: finished } = await runGeminiTurn(ctx, turnBackend, turnChoice, turn, controller.signal, emit,
           (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args), null, active.steer));
-      } catch (error) { finished = endTurn(turn, 'failed', error, Date.now()).turn; }
-      finally { running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
+      } catch (error) {
+        const aborted = controller.signal.aborted;
+        finished = endTurn(turn, aborted ? 'interrupted' : 'failed', aborted ? null : error, Date.now()).turn;
+      }
+      finally { active.steer.closed = true; running.delete(threadId); controller.abort(); writer?.close(); shared?.release(threadId); }
       emit('turn/completed', { turn: finished });
     })();
   }
@@ -253,12 +278,10 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     const sandbox = thread.settings.sandboxPolicy;
     const approvalPolicy = thread.settings.approvalPolicy;
     const reviewer = thread.settings.approvalsReviewer;
-    await refreshGemini(backend);
     if (!backend?.facts?.supportsGoal) {
       throw new Error('Installed Antigravity does not advertise /goal support');
     }
     const choice = selectModel(backend.families, thread.choice.model, thread.choice.effort);
-    const turnBackend = { facts: backend.facts };
     if (approvalPolicy === 'never' && sandbox?.type !== 'dangerFullAccess') {
       throw new Error('Gemini /goal requires --yolo or on-request approvals');
     }
@@ -267,6 +290,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     if ((await lastCodexTurn(threadId, call))?.status === 'inProgress') {
       throw new Error('Wait for the Codex turn to finish.');
     }
+    if (closed) return;
     if (!existing && !params.objective) {
       throw new Error('Goal objective is required');
     }
@@ -278,7 +302,19 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     own(threadId);
     const objectiveForName = params.objective ?? existing.objective;
     if (thread.path) await prepareSyncThread({ path: thread.path, threadId, call }, threadName(objectiveForName));
+    if (closed) {
+      releaseIfDetached(threadId);
+      shared?.release(threadId);
+      return;
+    }
     const writer = await openSharedWriter(threadId);
+    if (closed) {
+      shared?.starting.delete(threadId);
+      writer?.close();
+      releaseIfDetached(threadId);
+      shared?.release(threadId);
+      return;
+    }
     const turnId = randomUUID();
     const now = Date.now();
     const goalCall = writer?.call ?? call;
@@ -300,6 +336,15 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         status: 'paused',
         origin: 'automatic',
       });
+      if (closed) {
+        activatingGoals.delete(threadId);
+        try { updateThreadState(dir, threadId, { goalRun: null }); } catch {}
+        shared?.starting.delete(threadId);
+        writer?.close();
+        releaseIfDetached(threadId);
+        shared?.release(threadId);
+        return;
+      }
       const savedGoal = saved.goal;
       const goalRun = { ...initialGoalRun, codexCreatedAt: savedGoal.createdAt };
       const current = readState(dir, threadId);
@@ -337,8 +382,16 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         };
         try {
           own(threadId);
+          await waitWithAbort(refreshGemini(backend), controller.signal);
+          controller.signal.throwIfAborted();
+          if (!backend?.facts?.supportsGoal) {
+            throw new Error('Installed Antigravity does not advertise /goal support');
+          }
+          const turnChoice = selectModel(backend.families, thread.choice.model, thread.choice.effort);
+          active.choice = turnChoice;
+          const turnBackend = { facts: backend.facts };
           outcome = await runGeminiTurn(
-            ctx, turnBackend, choice, turn, controller.signal, emit,
+            ctx, turnBackend, turnChoice, turn, controller.signal, emit,
             (...args) => askQuestion(questions, publish, threadId, turn.id, controller.signal, ...args),
             {
               acpText: promptInfo.acpText,
@@ -350,13 +403,14 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             active.steer,
           );
         } catch (error) {
+          const aborted = controller.signal.aborted;
           outcome = {
-            turn: endTurn(turn, 'failed', error, Date.now()).turn,
+            turn: endTurn(turn, aborted ? 'interrupted' : 'failed', aborted ? null : error, Date.now()).turn,
             stopReason: undefined,
             usage: null,
             liveTokens: readState(dir, threadId).goalRun?.liveTokens ?? 0,
-            cancelReason: null,
-            error,
+            cancelReason: active.userInterrupted ? 'userInterrupt' : null,
+            error: aborted ? null : error,
             syncFailed: false,
           };
         }
@@ -425,6 +479,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
             notify('thread/goal/updated', { threadId, turnId: null, goal: fallbackGoal });
           }
         } finally {
+          active.steer.closed = true;
           running.delete(threadId);
           controller.abort();
           writer?.close();

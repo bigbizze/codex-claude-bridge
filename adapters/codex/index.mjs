@@ -232,9 +232,10 @@ export function routeCodex(socket, options, transport) {
           const active = method === 'thread/resume' && options.shared?.running.get(params.threadId);
           if (active) {
             const readFields = ['threadId', 'excludeTurns', 'initialTurnsPage', 'historyMode', 'persistExtendedHistory'];
+            const override = ([key, value]) => value != null && !readFields.includes(key) && !(key === 'cwd' && value === active.cwd);
             if (launch?.mcp || settings?.approvalsReviewer || (settings?.sandboxPolicy && settings.sandboxPolicy.type !== active.sandbox?.type) ||
                 (settings?.approvalPolicy && settings.approvalPolicy !== active.approvalPolicy) ||
-                Object.entries(selection).some(([key, value]) => value != null && !readFields.includes(key))) {
+                Object.entries(selection).some(override)) {
               throw new Error('Resume the active Gemini thread by ID without overrides');
             }
           }
@@ -245,7 +246,8 @@ export function routeCodex(socket, options, transport) {
             heldGoalUpdates.set(holdThreadId, { latest: null });
           }
           const mcp = options.launch || method !== 'thread/resume' ? launch?.mcp : savedMcp(params?.threadId);
-          const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : mcpParams(forwarded, { mcp }));
+          const resumeParams = active ? (({ cwd: _ignored, ...rest }) => rest)(forwarded) : forwarded;
+          const base = await call(method, starting ? launchParams({ ...forwarded, ...defaults }, launch) : mcpParams(resumeParams, { mcp }));
           openedId = base.thread.id;
           if (userThread(forwarded) && userThread(base.thread)) {
             if (options.launch) await verifyMcp(mcp, base.thread.id, call, method);

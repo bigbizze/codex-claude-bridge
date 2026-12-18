@@ -1007,7 +1007,7 @@ test('refreshGemini shares one concurrent discovery, updates backend in place, a
   assert.equal(backend.facts.binaryHash, 'new');
 });
 
-function createRouteHarness({ env, gemini, explicitModel, onWrite }) {
+function createRouteHarness({ env, gemini, explicitModel, shared, launch, onWrite }) {
   const socket = new EventEmitter();
   const sent = [];
   socket.readyState = WebSocket.OPEN;
@@ -1035,7 +1035,7 @@ function createRouteHarness({ env, gemini, explicitModel, onWrite }) {
     if (pull) { const resolve = pull; pull = null; resolve({ value: line, done: false }); }
     else lineQueue.push(line);
   };
-  const done = routeCodex(socket, { env, gemini, explicitModel }, {
+  const done = routeCodex(socket, { env, gemini, explicitModel, shared, launch }, {
     lines,
     exited: Promise.resolve(),
     available: () => !closed,
@@ -2494,4 +2494,147 @@ test('opened() skips paused goal note injection when pendingSync, terminal, or g
     assert.equal(readState(dir, id).goalNoteFor, undefined);
     await router.close();
   }
+});
+
+test('turn/start replies immediately during refreshGemini, lets Escape interrupt it, and aborts turn start if the client closes during setup', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-turn-start-refresh-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'threads');
+  await mkdir(dir);
+  const model = 'gemini/gemini-4-neon';
+  const id = randomUUID();
+  const rollout = join(root, 'rollout.jsonl');
+  await writeFile(rollout, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+
+  const refreshGate = Promise.withResolvers();
+  const backend = { families: [{ model, ids: { low: 'neon-low' } }], facts: {}, refreshing: refreshGate.promise };
+  const sent = [];
+  const router = geminiRouting({ backend, dir, send: msg => sent.push(msg), call: async () => ({}) });
+  t.after(async () => { refreshGate.resolve(); await router.close(); });
+
+  await router.opened('thread/start', { model }, {
+    thread: { id, path: rollout }, model: 'anthropic/claude', cwd: root,
+    sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never',
+  });
+
+  // turn/start must reply before refreshGemini settles so the TUI does not freeze.
+  const handled = await router.handle({
+    id: 1, method: 'turn/start',
+    params: { threadId: id, input: [{ type: 'text', text: 'hello' }] },
+  });
+  assert.equal(handled, true);
+  const reply = sent.find(m => m.id === 1);
+  assert.ok(reply?.result?.turn?.id);
+  assert.equal(router.isBusy(id), true);
+
+  // Interrupting while refreshGemini is pending ends the turn as interrupted without waiting for refreshGemini.
+  await router.handle({ id: 2, method: 'turn/interrupt', params: { threadId: id, turnId: reply.result.turn.id } });
+  const deadline = Date.now() + 2000;
+  let completed;
+  while (!completed && Date.now() < deadline) {
+    completed = sent.find(m => m.method === 'turn/completed');
+    if (!completed) await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(completed?.params?.turn?.status, 'interrupted');
+  assert.equal(completed?.params?.turn?.error, null);
+  assert.equal(router.isBusy(id), false);
+
+  // A failed refreshGemini completes the turn as failed after replying to turn/start.
+  const failRefresh = Promise.withResolvers();
+  failRefresh.promise.catch(() => {});
+  backend.refreshing = failRefresh.promise;
+  sent.length = 0;
+  await router.handle({
+    id: 3, method: 'turn/start',
+    params: { threadId: id, input: [{ type: 'text', text: 'fail refresh' }] },
+  });
+  assert.ok(sent.find(m => m.id === 3)?.result?.turn?.id);
+  failRefresh.reject(new Error('Verification failed'));
+  let failed;
+  const failDeadline = Date.now() + 2000;
+  while (!failed && Date.now() < failDeadline) {
+    failed = sent.find(m => m.method === 'turn/completed');
+    if (!failed) await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(failed?.params?.turn?.status, 'failed');
+  assert.match(failed?.params?.turn?.error?.message ?? '', /Verification failed/);
+  assert.equal(router.isBusy(id), false);
+  await router.close();
+
+  // Disconnecting while awaiting openSharedWriter must not start an orphaned Gemini turn.
+  const writerGate = Promise.withResolvers();
+  let writerClosed = false;
+  const shared = sharedGeminiRuntime(join(root, 'unused.sock'));
+  shared.openWriter = () => writerGate.promise;
+  const sharedSent = [];
+  const sharedRouter = geminiRouting({
+    backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: {} },
+    dir, shared, send: msg => sharedSent.push(msg), call: async () => ({}),
+  });
+  await sharedRouter.opened('thread/start', { model }, {
+    thread: { id, path: rollout }, model: 'anthropic/claude', cwd: root,
+    sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never',
+  });
+  const starting = sharedRouter.handle({
+    id: 4, method: 'turn/start',
+    params: { threadId: id, input: [{ type: 'text', text: 'closed mid-start' }] },
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(shared.starting.has(id), true);
+  await sharedRouter.close();
+  writerGate.resolve({ call: async () => ({}), close: () => { writerClosed = true; } });
+  await starting;
+  assert.equal(writerClosed, true);
+  assert.equal(shared.starting.has(id), false);
+  assert.equal(shared.running.has(id), false);
+  assert.equal(sharedSent.length, 0);
+});
+
+test('routeCodex allows active Gemini thread resume with matching cwd and rejects mismatched cwd', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-active-resume-cwd-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'threads'));
+  const id = randomUUID();
+  const rollout = join(root, 'rollout.jsonl');
+  await writeFile(rollout, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
+  const model = 'gemini/gemini-4-neon';
+  const shared = sharedGeminiRuntime(join(root, 'unused.sock'));
+  const choice = { model, effort: 'low', acpModel: 'neon-low' };
+  const threadSettings = {
+    model: 'anthropic/claude', cwd: root, sandbox: { type: 'dangerFullAccess' }, sandboxPolicy: { type: 'dangerFullAccess' },
+    approvalPolicy: 'never', reasoningEffort: 'low',
+    collaborationMode: { mode: 'default', settings: { model: 'anthropic/claude', reasoning_effort: 'low', developer_instructions: null } },
+  };
+  shared.threads.set(id, { path: rollout, settings: threadSettings, choice });
+  shared.running.set(id, {
+    id: 'active-turn', choice, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never', cwd: root,
+    controller: new AbortController(), steer: { queue: [], closed: false },
+  });
+
+  const resumeForwarded = [];
+  const h = createRouteHarness({
+    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key') },
+    gemini: { families: [{ model, ids: { low: 'neon-low' } }], facts: {} },
+    shared,
+    launch: { sandbox: 'danger-full-access', settings: { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' } },
+    onWrite(msg, reply) {
+      if (msg.method === 'thread/resume') {
+        resumeForwarded.push(msg.params);
+        reply({ id: msg.id, result: { ...threadSettings, thread: { id, path: rollout, turns: [] } } });
+      } else {
+        reply({ id: msg.id, result: {} });
+      }
+    },
+  });
+  t.after(() => h.close());
+
+  const mismatch = await h.rpc(1, 'thread/resume', { threadId: id, cwd: join(root, 'other') });
+  assert.match(mismatch.error?.message ?? '', /Resume the active Gemini thread by ID without overrides/);
+  assert.equal(resumeForwarded.length, 0);
+
+  const ok = await h.rpc(2, 'thread/resume', { threadId: id, cwd: root });
+  assert.equal(ok.error, undefined);
+  assert.equal(ok.result.model, model);
+  assert.equal(resumeForwarded.length, 1);
+  assert.equal(resumeForwarded[0].cwd, undefined);
 });
