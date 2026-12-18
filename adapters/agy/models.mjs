@@ -54,6 +54,11 @@ export async function discoverGemini() {
     }, true);
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
+export function needsGeminiRefresh(backend, { stamp = executableStamp } = {}) {
+  if (backend?.refreshing) return true;
+  if (!backend?.stamp) return false;
+  try { return stamp() !== backend.stamp; } catch { return true; }
+}
 // Verify an updated agy before a new turn uses it. Concurrent callers share one discovery.
 export async function refreshGemini(backend, { discover = discoverGemini, stamp = executableStamp } = {}) {
   if (backend?.refreshing) return backend.refreshing;
