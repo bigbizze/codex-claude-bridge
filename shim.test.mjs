@@ -2778,7 +2778,7 @@ test('routeCodex allows active Gemini thread resume with matching cwd and reject
   assert.equal(resumeForwarded[0].cwd, undefined);
 });
 
-test('Gemini /goal waits for a stopping or normal Gemini turn and a running Codex turn instead of failing', async t => {
+test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, and replies during a normal Gemini turn', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-goal-race-'));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -2808,12 +2808,13 @@ test('Gemini /goal waits for a stopping or normal Gemini turn and a running Code
   const makeRouter = (codexTurns) => {
     let codexGoal = null;
     const outputs = [];
+    const sent = [];
     const router = geminiRouting({
       backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, supportsGoal: true } },
       dir,
       ownerId: randomUUID(),
       codexTurnWaitMs: 5_000,
-      send: message => { if (message.method === "turn/started") outputs.shift()?.resolve(); },
+      send: message => { sent.push(message); if (message.method === "turn/started") outputs.shift()?.resolve(); },
       call: async (method, params) => {
         if (method === 'skills/list') return { data: [] };
         if (method === 'thread/turns/list') return { data: codexTurns.length ? [{ status: codexTurns.shift() }] : [] };
@@ -2827,7 +2828,7 @@ test('Gemini /goal waits for a stopping or normal Gemini turn and a running Code
       },
     });
     const nextOutput = () => { const output = Promise.withResolvers(); outputs.push(output); return output.promise; };
-    return { router, nextOutput };
+    return { router, nextOutput, sent };
   };
   const open = async router => {
     const id = randomUUID();
@@ -2858,7 +2859,7 @@ test('Gemini /goal waits for a stopping or normal Gemini turn and a running Code
   await second.router.handle({ id: 4, method: 'thread/goal/set', params: { threadId: id2, objective: 'Work', status: 'active' } });
   await started;
 
-  // A /goal request during a normal Gemini turn starts the goal after that turn ends.
+  // The TUI is frozen until it gets the reply, so the reply must arrive while the normal turn still runs.
   const third = makeRouter([]);
   t.after(() => third.router.close());
   const id3 = await open(third.router);
@@ -2867,6 +2868,25 @@ test('Gemini /goal waits for a stopping or normal Gemini turn and a running Code
   await started;
   started = third.nextOutput();
   await third.router.handle({ id: 6, method: 'thread/goal/set', params: { threadId: id3, objective: 'Work', status: 'active' } });
+  assert.equal(third.sent.find(message => message.id === 6)?.result.goal.status, 'active');
+  assert.ok(!third.sent.some(message => message.method === 'turn/completed'));
   await started;
   assert.ok(readState(dir, id3).goalRun);
+
+  // Pausing, clearing or interrupting before the normal turn ends cancels the waiting goal.
+  for (const cancel of ['pause', 'clear', 'interrupt']) {
+    const waiting = makeRouter([]);
+    t.after(() => waiting.router.close());
+    const threadId = await open(waiting.router);
+    await waiting.router.handle({ id: 7, method: 'turn/start', params: { threadId, input: [{ type: 'text', text: 'hello' }] } });
+    const activeTurnId = waiting.sent.find(message => message.id === 7).result.turn.id;
+    await waiting.router.handle({ id: 8, method: 'thread/goal/set', params: { threadId, objective: 'Work', status: 'active' } });
+    const request = cancel === 'pause' ? { method: 'thread/goal/set', params: { threadId, status: 'paused' } }
+      : cancel === 'clear' ? { method: 'thread/goal/clear', params: { threadId } }
+        : { method: 'turn/interrupt', params: { threadId, turnId: activeTurnId } };
+    await waiting.router.handle({ id: 9, ...request });
+    while (waiting.router.isBusy(threadId)) await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal(waiting.sent.filter(message => message.method === 'turn/started').length, 1, cancel);
+  }
 });

@@ -119,7 +119,19 @@ export function routeCodex(socket, options, transport) {
   const ownerId = randomUUID();
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
   const gemini = ledgerDir && options.gemini && geminiRouting({ shared: options.shared, writerGroup: options.writerGroup, backend: options.gemini, dir: ledgerDir, ownerId, call, send,
-    url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN, recover });
+    url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN, recover, enqueue });
+  function enqueue(threadId, task) {
+    const previous = pending.get(threadId);
+    const next = previous ? previous.then(task) : task();
+    pending.set(threadId, next);
+    void next.finally(() => {
+      if (pending.get(threadId) === next) {
+        pending.delete(threadId);
+        options.shared?.release(threadId);
+      }
+    });
+    return next;
+  }
   // A launch records its MCP switches on each thread it opens. A client without a launch, such as codex-phone,
   // then loads the thread with the same MCP servers, for example when it resumes the thread after a service restart.
   // Only the shared service passes MCP switches per launch. In direct mode, Codex gets them as its own flags.
@@ -398,15 +410,7 @@ export function routeCodex(socket, options, transport) {
       }
       // Order state changes on one thread without blocking replies, interrupts or other threads.
       if (message.method === 'thread/unsubscribe') gemini?.beginUnsubscribe(key);
-      const previous = pending.get(key);
-      const next = previous ? previous.then(() => dispatch(line, message)) : dispatch(line, message);
-      pending.set(key, next);
-      next.finally(() => {
-        if (pending.get(key) === next) {
-          pending.delete(key);
-          options.shared?.release(key);
-        }
-      });
+      void enqueue(key, () => dispatch(line, message));
     } catch { disconnect(); }
   });
   void (async () => {
