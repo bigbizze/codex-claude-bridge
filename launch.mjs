@@ -14,7 +14,7 @@ import { validatePolicy } from './session/launch-policy.mjs';
 import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-5';
+const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-6';
 const userArgs = process.argv.slice(2);
 const children = [];
 let runtimeDir;

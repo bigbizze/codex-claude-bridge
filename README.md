@@ -3,7 +3,7 @@
 Use Claude, OpenAI and Gemini in the stock Codex TUI. Choose a model with
 `/model` and continue in the same thread. Claude uses your Pi login, OpenAI
 uses your Codex login, and Gemini runs through the official Antigravity CLI.
-The default model is `anthropic/claude-opus-5-5` with medium reasoning effort.
+The default model is `anthropic/claude-opus-5-6` with medium reasoning effort.
 
 ## Installation
 
