@@ -957,7 +957,7 @@ test('Gemini /goal sync failure preserves pendingStatus=complete on GOAL_COMPLET
     backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeBlock, binaryHash: blockHash, supportsGoal: true } },
     dir,
     ownerId: randomUUID(),
-    send: message => { console.error(JSON.stringify(message).slice(0,300)); if (message.method === "item/agentMessage/delta") sawOutput.resolve(); },
+    send: message => { if (message.method === 'item/agentMessage/delta') sawOutput.resolve(); },
     call: async (method, params) => {
       if (method === 'skills/list') return { data: [] };
       if (method === 'thread/turns/list') return { data: [] };

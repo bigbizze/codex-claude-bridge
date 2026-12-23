@@ -122,7 +122,7 @@ export function routeCodex(socket, options, transport) {
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN, recover, enqueue });
   function enqueue(threadId, task) {
     const previous = pending.get(threadId);
-    const next = previous ? previous.then(task) : task();
+    const next = previous ? previous.then(task, task) : task();
     pending.set(threadId, next);
     void next.finally(() => {
       if (pending.get(threadId) === next) {
