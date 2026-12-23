@@ -654,8 +654,9 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   or goal guardrails) always preempts queued steers. Mutating `thread/queue/*`
   methods remain rejected during an active Gemini turn, while read-only
   `thread/queue/list` passes through.
-- Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`, default `180000`; `2x`
-  `CODEX_GEMINI_IDLE_MS` if a prompt receives no `session/update` at all) reuse
+- Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`; otherwise `600000` ms for
+  ordinary silent generation and `180000` ms after a backgrounded `run_command`;
+  `2x` that threshold if a prompt receives no `session/update` at all) reuse
   this steer loop; see `docs/gemini-goals.md` (sections 6.2 and 6.4).
 
 ### 3.7 Permissions and approvals

@@ -119,7 +119,12 @@ export function createBridge({ adapters = [], registry, token, codec, ledgerDir,
       };
       for (;;) {
         const route = resolve(request.model);
-        if (!route) throw new RequestError('Model is unavailable. Check Pi login and the selected model.', 404);
+        if (!route) {
+          if (typeof request.model === 'string' && request.model.startsWith('gemini/')) {
+            throw new RequestError('Gemini models run through Antigravity ACP and cannot be called via /v1/responses (for example Codex spawn_agent). Select Gemini on a top-level thread instead.', 400);
+          }
+          throw new RequestError('Model is unavailable. Check Pi login and the selected model.', 404);
+        }
         const { adapter, model } = route;
         const projected = withProviderParts(history ?? fromResponses(request.input ?? []), ledgerDir, codec, adapter.provider, request.model);
         const result = await adapter.run({ request, history: projected, headers: req.headers, response: res, controller, resetIdleTimeout,

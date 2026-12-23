@@ -789,7 +789,7 @@ test('cold resume holds thread/goal/updated until after reconcile, keeps native 
   // and the held update must reflect reconciled status ('complete') + projected tokens (50 + 300 = 350).
   const res1 = await rpc(1, 'thread/resume', { threadId: id1, excludeTurns: true });
   assert.equal(res1.result.model, model);
-  await new Promise(resolve => setTimeout(resolve, 40));
+  await until(() => received.some(m => m.method === 'thread/goal/updated' && m.params.threadId === id1));
   const reply1Idx = received.findIndex(m => m.id === 1);
   const goalUpdate1Idx = received.findIndex(m => m.method === 'thread/goal/updated' && m.params.threadId === id1);
   assert.ok(reply1Idx >= 0 && goalUpdate1Idx > reply1Idx);
@@ -800,14 +800,13 @@ test('cold resume holds thread/goal/updated until after reconcile, keeps native 
   // keeps native model and emits a warning.
   const res2 = await rpc(2, 'thread/resume', { threadId: id2, excludeTurns: true });
   assert.equal(res2.result.model, 'anthropic/claude');
-  await new Promise(resolve => setTimeout(resolve, 40));
-  assert.ok(received.some(m => m.method === 'warning' && m.params.threadId === id2 && /active Codex goal/.test(m.params.message)));
+  await until(() => received.some(m => m.method === 'warning' && m.params.threadId === id2 && /active Codex goal/.test(m.params.message)));
 
   // Fork with deferGoalContinuation: true opened on Gemini pauses the copied active goal with origin: 'automatic'
   // and holds thread/goal/updated until AFTER the thread/fork reply is delivered.
   const res3 = await rpc(3, 'thread/fork', { threadId: id2, model, deferGoalContinuation: true });
   assert.equal(res3.result.model, model);
-  await new Promise(resolve => setTimeout(resolve, 40));
+  await until(() => received.some(m => m.method === 'thread/goal/updated' && m.params.threadId === forkId));
   const reply3Idx = received.findIndex(m => m.id === 3);
   const forkGoalUpdateIdx = received.findIndex(m => m.method === 'thread/goal/updated' && m.params.threadId === forkId);
   assert.ok(reply3Idx >= 0 && forkGoalUpdateIdx > reply3Idx);
@@ -1405,6 +1404,8 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
     const waitFile = file => new Promise(resolve => { const timer = setInterval(() => { if (fs.existsSync(file)) { clearInterval(timer); resolve(); } }, 5); });
     const send = msg => console.log(JSON.stringify(msg));
     const emitUpdate = update => send({ method: 'session/update', params: { sessionId, update } });
+    // The bridge answers a request for another session without touching the turn. Its reply proves that it read everything sent before.
+    const sendBarrier = id => send({ id, method: 'session/request_permission', params: { sessionId: 'other', toolCall: { toolCallId: id }, options: [] } });
     const sessionId = '${randomUUID()}', state = {};
     let promptNum = 0, activePromptId = null;
     require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
@@ -1465,7 +1466,21 @@ async function createSteerHarness(t, { prefix = 'bridge-steer-', approvalPolicy 
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
   await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy });
   const readLog = async () => (await readFile(logFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
-  return { root, dir, id, router, events, completed: completed.promise, readLog, get turnId() { return turnId; }, get goal() { return codexGoal; } };
+  const beforeTurnEnds = check => until(async () => {
+    if (await check()) return true;
+    const ended = events.find(e => e.method === 'turn/completed');
+    if (ended) throw new Error(`The turn ended early: ${JSON.stringify(ended.params.turn.error ?? ended.params.turn.status)}`);
+    return false;
+  });
+  const logged = check => beforeTurnEnds(async () => {
+    try { return check(await readLog()); } catch { return false; }
+  });
+  const promptReceived = count => logged(log => log.filter(m => m.method === 'session/prompt').length >= count);
+  const barrierPassed = barrierId => logged(log => log.some(m => !m.method && m.id === barrierId));
+  const sawDelta = delta => beforeTurnEnds(() => events.some(e => e.method === 'item/agentMessage/delta' && e.params.delta === delta));
+  const idleWarnings = () => events.filter(e => e.method === 'warning' && /no output for|still idle/.test(e.params.message)).map(e => e.params.message);
+  return { root, dir, id, router, events, completed: completed.promise, readLog, promptReceived, barrierPassed, sawDelta, idleWarnings,
+    get turnId() { return turnId; }, get goal() { return codexGoal; } };
 }
 
 test('turn/steer waits for parallel tools, coalesces steers, echoes clientIds, and cancels mid-stream closing agentMessage', async t => {
@@ -1743,6 +1758,15 @@ test('Gemini /goal steer sends plain follow-up, resets stopReason and preserves 
   assert.equal(h2.events.some(e => e.params?.item?.clientId === 'dropped-steer'), false);
 });
 
+async function until(check, timeoutMs = 90000) {
+  const deadline = performance.now() + timeoutMs;
+  while (!await check()) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for: ${check}`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+// The idle clock moves only when the test calls the returned function, so a slow machine cannot trigger or delay a check-in.
 function withIdleMs(t, ms) {
   const prev = process.env.CODEX_GEMINI_IDLE_MS;
   process.env.CODEX_GEMINI_IDLE_MS = String(ms);
@@ -1750,54 +1774,65 @@ function withIdleMs(t, ms) {
     if (prev === undefined) delete process.env.CODEX_GEMINI_IDLE_MS;
     else process.env.CODEX_GEMINI_IDLE_MS = prev;
   });
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  return elapsed => t.mock.timers.tick(elapsed);
 }
 
 test('idle check-in resets on content chunks, ignores metadata heartbeats, and times out a silent check-in', async t => {
-  withIdleMs(t, 160);
-  let firstChunkAt = 0, lastContentAt = 0, firstWarnAt = 0;
+  const tick = withIdleMs(t, 160);
+  let gateC1, gateC2, gateMeta;
   const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-ordinary-',
-    script: {
-      onPrompt: `
-        if (promptNum === 1) {
-          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'c0' } });
-          for (const [i, delay] of [70, 140, 210].entries()) {
-            setTimeout(() => {
-              if (activePromptId !== myId) return;
-              emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' c' + (i + 1) } });
-              if (i === 2) {
-                state.metaCount = 0;
-                state.metaTimer = setInterval(() => {
-                  if (activePromptId !== myId) { clearInterval(state.metaTimer); return; }
-                  state.metaCount++;
-                  emitUpdate({ sessionUpdate: 'usage_update', used: 10 });
-                  emitUpdate({ sessionUpdate: 'session_info_update', title: 'Heartbeat ' + state.metaCount });
-                }, 50);
+    script: root => {
+      gateC1 = join(root, 'gate-c1');
+      gateC2 = join(root, 'gate-c2');
+      gateMeta = join(root, 'gate-meta');
+      return {
+        onPrompt: `
+          if (promptNum === 1) {
+            const chunk = text => emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+            chunk('c0');
+            waitFile(${JSON.stringify(gateC1)}).then(() => {
+              chunk(' c1');
+              return waitFile(${JSON.stringify(gateC2)});
+            }).then(() => {
+              chunk(' c2');
+              return waitFile(${JSON.stringify(gateMeta)});
+            }).then(() => {
+              for (let beat = 1; beat <= 2; beat++) {
+                emitUpdate({ sessionUpdate: 'usage_update', used: 10 });
+                emitUpdate({ sessionUpdate: 'session_info_update', title: 'Heartbeat ' + beat });
               }
-            }, delay);
+              sendBarrier('heartbeats-read');
+            });
           }
-        }
-      `,
-      onCancel: `
-        if (promptNum === 1) {
-          clearInterval(state.metaTimer);
-          log({ metaCount: state.metaCount ?? 0 });
-        }
-        send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 10 } } });
-      `,
-    },
-    onSend: message => {
-      if (message.method === 'item/agentMessage/delta') {
-        if (message.params.delta === 'c0') firstChunkAt = Date.now();
-        if (message.params.delta === ' c3') lastContentAt = Date.now();
-      }
-      if (message.method === 'warning' && !firstWarnAt && /Gemini produced no output for \d+s\./.test(message.params.message)) {
-        firstWarnAt = Date.now();
-      }
+        `,
+      };
     },
   });
 
   await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'start' }] } });
+  // Content arrives every 80ms, so 240ms pass with no check-in.
+  await h.sawDelta('c0');
+  tick(80);
+  await writeFile(gateC1, '');
+  await h.sawDelta(' c1');
+  tick(80);
+  await writeFile(gateC2, '');
+  await h.sawDelta(' c2');
+  tick(80);
+  assert.deepEqual(h.idleWarnings(), []);
+
+  // Heartbeats halfway through the idle window do not restart it.
+  await writeFile(gateMeta, '');
+  await h.barrierPassed('heartbeats-read');
+  tick(80);
+  assert.equal(h.idleWarnings().length, 1);
+  assert.match(h.idleWarnings()[0], /^Gemini produced no output for \d+s\./);
+
+  await h.promptReceived(2);
+  tick(160);
+  assert.equal(h.idleWarnings()[1], 'Gemini is still idle after a check-in. Ending the turn.');
   await h.completed;
 
   const terminal = readState(h.dir, h.id).terminal;
@@ -1808,18 +1843,6 @@ test('idle check-in resets on content chunks, ignores metadata heartbeats, and t
   assert.equal(new Set(prompts.map(p => p.params.sessionId)).size, 1);
   assert.match(prompts[1].params.prompt[0].text, /^\[bridge\] No output for \d+s\. If you are waiting on a background command, check its status now\. Run long commands in the foreground\.$/);
 
-  // Content chunks spanned past idleMs (210ms > 160ms) before the first warning, and the warning fired only after c3 + idleMs.
-  assert.ok(lastContentAt - firstChunkAt >= 180);
-  assert.ok(firstWarnAt - lastContentAt >= 150);
-  // Metadata heartbeats arrived during the silence window without resetting the idle timer.
-  const metaEntry = fullLog.find(m => typeof m.metaCount === 'number');
-  assert.ok(metaEntry && metaEntry.metaCount >= 2);
-
-  const lastContentIdx = h.events.findIndex(e => e.method === 'item/agentMessage/delta' && e.params.delta === ' c3');
-  const firstWarnIdx = h.events.findIndex(e => e.method === 'warning' && /Gemini produced no output for \d+s\./.test(e.params.message));
-  const secondWarnIdx = h.events.findIndex(e => e.method === 'warning' && e.params.message === 'Gemini is still idle after a check-in. Ending the turn.');
-  assert.ok(lastContentIdx > 0 && firstWarnIdx > lastContentIdx && secondWarnIdx > firstWarnIdx);
-
   const bridgeUsers = h.events.filter(e => e.method === 'item/completed' && e.params.item.type === 'userMessage' &&
     e.params.item.content?.[0]?.text?.startsWith('[bridge] '));
   assert.equal(bridgeUsers.length, 1);
@@ -1827,7 +1850,7 @@ test('idle check-in resets on content chunks, ignores metadata heartbeats, and t
 });
 
 test('idle check-in triggers on backgrounded run_command and pauses Gemini /goal turn with idleTimeout warning on second silence', async t => {
-  withIdleMs(t, 120);
+  const tick = withIdleMs(t, 120);
   const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-goal-',
     supportsGoal: true,
@@ -1846,6 +1869,10 @@ test('idle check-in triggers on backgrounded run_command and pauses Gemini /goal
   });
 
   await h.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: h.id, objective: 'Run tests', status: 'active' } });
+  await h.sawDelta('Waiting for background command');
+  tick(120);
+  await h.sawDelta('Still idle');
+  tick(120);
   await h.completed;
 
   assert.equal(h.goal.status, 'paused');
@@ -1857,7 +1884,7 @@ test('idle check-in triggers on backgrounded run_command and pauses Gemini /goal
 });
 
 test('idle check is blocked by an in-flight foreground tool and an open permission prompt', async t => {
-  withIdleMs(t, 100);
+  const tick = withIdleMs(t, 100);
   const toolStarted = Promise.withResolvers();
   const permReq = Promise.withResolvers();
   let gateTool;
@@ -1893,14 +1920,14 @@ test('idle check is blocked by an in-flight foreground tool and an open permissi
 
   await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'run' }] } });
   await toolStarted.promise;
-  await new Promise(resolve => setTimeout(resolve, 260));
-  assert.equal(h.events.some(e => e.method === 'warning' && /no output|still idle/.test(e.params.message)), false);
+  tick(300);
+  assert.deepEqual(h.idleWarnings(), []);
   assert.equal((await h.readLog()).some(m => m.method === 'session/cancel'), false);
 
   await writeFile(gateTool, '');
   const reqId = await permReq.promise;
-  await new Promise(resolve => setTimeout(resolve, 260));
-  assert.equal(h.events.some(e => e.method === 'warning' && /no output|still idle/.test(e.params.message)), false);
+  tick(300);
+  assert.deepEqual(h.idleWarnings(), []);
   assert.equal((await h.readLog()).some(m => m.method === 'session/cancel'), false);
 
   // Closing the permission prompt with a queued user steer delivers the steer with no idle warning.
@@ -1909,15 +1936,14 @@ test('idle check is blocked by an in-flight foreground tool and an open permissi
   await h.completed;
 
   assert.equal(readState(h.dir, h.id).terminal.turn.status, 'completed');
-  assert.equal(h.events.some(e => e.method === 'warning' && /no output|still idle/.test(e.params.message)), false);
+  assert.deepEqual(h.idleWarnings(), []);
   const prompts = (await h.readLog()).filter(m => m.method === 'session/prompt');
   assert.equal(prompts.length, 2);
   assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: 'user steer' }]);
 });
 
 test('Esc during check-in prompt yields interrupted with no second idle warning', async t => {
-  withIdleMs(t, 120);
-  const sawPrompt2 = Promise.withResolvers();
+  const tick = withIdleMs(t, 120);
   const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-esc-',
     script: {
@@ -1930,13 +1956,12 @@ test('Esc during check-in prompt yields interrupted with no second idle warning'
         }
       `,
     },
-    onSend: message => {
-      if (message.method === 'item/agentMessage/delta' && message.params.delta === 'p2-checking') sawPrompt2.resolve();
-    },
   });
 
   await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'start' }] } });
-  await sawPrompt2.promise;
+  await h.sawDelta('p1');
+  tick(120);
+  await h.sawDelta('p2-checking');
   await h.router.handle({ id: 2, method: 'turn/interrupt', params: { threadId: h.id, turnId: h.turnId } });
   await h.completed;
 
@@ -1945,32 +1970,26 @@ test('Esc during check-in prompt yields interrupted with no second idle warning'
 });
 
 test('user steer during a silent check-in prompt cancels the check-in and delivers the steer without hanging', async t => {
-  withIdleMs(t, 250);
-  let prompt2Ready;
+  const tick = withIdleMs(t, 250);
   const h = await createSteerHarness(t, {
     prefix: 'bridge-idle-steer-silent-',
-    script: root => {
-      prompt2Ready = join(root, 'prompt2-ready');
-      return {
-        onPrompt: `
-          if (promptNum === 1) {
-            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p1' } });
-          } else if (promptNum === 2) {
-            fs.writeFileSync(${JSON.stringify(prompt2Ready)}, '');
-          } else if (promptNum === 3) {
-            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered after silent check-in' } });
-            activePromptId = null;
-            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 15 } } });
-          }
-        `,
-      };
+    script: {
+      onPrompt: `
+        if (promptNum === 1) {
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'p1' } });
+        } else if (promptNum === 3) {
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered after silent check-in' } });
+          activePromptId = null;
+          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 15 } } });
+        }
+      `,
     },
   });
 
   await h.router.handle({ id: 1, method: 'turn/start', params: { threadId: h.id, input: [{ type: 'text', text: 'start' }] } });
-  for (;;) {
-    try { await readFile(prompt2Ready); break; } catch { await new Promise(resolve => setTimeout(resolve, 10)); }
-  }
+  await h.sawDelta('p1');
+  tick(250);
+  await h.promptReceived(2);
   await h.router.handle({
     id: 2, method: 'turn/steer',
     params: { threadId: h.id, expectedTurnId: h.turnId, clientUserMessageId: 'unblock-steer', input: [{ type: 'text', text: 'user follow-up' }] },
@@ -2138,86 +2157,69 @@ test('switching to Claude after a paused Gemini goal injects a developer note on
 });
 
 test('fully silent prompt allows idle check-in and queued steer cancel after 2x idleMs', async t => {
-  withIdleMs(t, 120);
-  let prompt1At = 0, firstWarnAt = 0;
-  let prompt1Ready;
+  const tick = withIdleMs(t, 120);
   const h1 = await createSteerHarness(t, {
     prefix: 'bridge-silent-checkin-',
-    script: root => {
-      prompt1Ready = join(root, 'p1-ready');
-      return {
-        onPrompt: `
-          if (promptNum === 1) {
-            fs.writeFileSync(${JSON.stringify(prompt1Ready)}, String(Date.now()));
-          } else if (promptNum === 2) {
-            emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } });
-            activePromptId = null;
-            send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
-          }
-        `,
-      };
-    },
-    onSend: message => {
-      if (message.method === 'warning' && !firstWarnAt && /Gemini produced no output for \d+s\./.test(message.params.message)) {
-        firstWarnAt = Date.now();
-      }
+    script: {
+      onPrompt: `
+        if (promptNum === 2) {
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } });
+          activePromptId = null;
+          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+        }
+      `,
     },
   });
 
   await h1.router.handle({ id: 1, method: 'turn/start', params: { threadId: h1.id, input: [{ type: 'text', text: 'silent' }] } });
-  for (;;) {
-    try { prompt1At = Number(await readFile(prompt1Ready, 'utf8')); if (prompt1At) break; } catch {}
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+  await h1.promptReceived(1);
+  tick(180);
+  assert.deepEqual(h1.idleWarnings(), []);
+  tick(60);
+  assert.equal(h1.idleWarnings().length, 1);
   await h1.completed;
-  assert.ok(firstWarnAt - prompt1At >= 220, `expected check-in after ~2x idleMs (240ms), got ${firstWarnAt - prompt1At}ms`);
   const prompts1 = (await h1.readLog()).filter(m => m.method === 'session/prompt');
   assert.equal(prompts1.length, 2);
   assert.match(prompts1[1].params.prompt[0].text, /^\[bridge\] No output for \d+s\./);
   assert.equal(readState(h1.dir, h1.id).terminal.turn.status, 'completed');
 
   // A user steer queued during a fully silent prompt waits for the 2x idleMs window then cancels and delivers.
-  let p1Ready2, cancelAt = 0;
-  let p1Start2 = 0;
+  let gateBarrier;
   const h2 = await createSteerHarness(t, {
     prefix: 'bridge-silent-steer-',
     script: root => {
-      p1Ready2 = join(root, 'p1-ready-2');
+      gateBarrier = join(root, 'gate-barrier');
       return {
         onPrompt: `
           if (promptNum === 1) {
-            fs.writeFileSync(${JSON.stringify(p1Ready2)}, String(Date.now()));
+            waitFile(${JSON.stringify(gateBarrier)}).then(() => sendBarrier('still-silent'));
           } else if (promptNum === 2) {
             emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered ok' } });
             activePromptId = null;
             send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
           }
         `,
-        onCancel: `
-          log({ cancelledAt: Date.now() });
-          send({ id: replyId, result: { stopReason: 'cancelled', usage: { totalTokens: 5 } } });
-        `,
       };
     },
   });
 
   await h2.router.handle({ id: 10, method: 'turn/start', params: { threadId: h2.id, input: [{ type: 'text', text: 'silent-2' }] } });
-  for (;;) {
-    try { p1Start2 = Number(await readFile(p1Ready2, 'utf8')); if (p1Start2) break; } catch {}
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+  await h2.promptReceived(1);
   await h2.router.handle({
     id: 11, method: 'turn/steer',
     params: { threadId: h2.id, expectedTurnId: h2.turnId, clientUserMessageId: 'silent-steer', input: [{ type: 'text', text: 'wake up' }] },
   });
+  tick(180);
+  await writeFile(gateBarrier, '');
+  await h2.barrierPassed('still-silent');
+  assert.equal((await h2.readLog()).some(m => m.method === 'session/cancel'), false);
+  tick(60);
   await h2.completed;
   const log2 = await h2.readLog();
-  cancelAt = log2.find(m => typeof m.cancelledAt === 'number')?.cancelledAt ?? 0;
-  assert.ok(cancelAt - p1Start2 >= 220, `expected steer cancel after ~2x idleMs (240ms), got ${cancelAt - p1Start2}ms`);
   const prompts2 = log2.filter(m => m.method === 'session/prompt');
   assert.equal(prompts2.length, 2);
   assert.deepEqual(prompts2[1].params.prompt, [{ type: 'text', text: 'wake up' }]);
-  assert.equal(h2.events.some(e => e.method === 'warning' && /no output|still idle/.test(e.params.message)), false);
+  assert.deepEqual(h2.idleWarnings(), []);
 });
 
 test('steer cancel racing with a refusal stopReason breaks out and preserves refused: true', async t => {

@@ -32,7 +32,6 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
   async function call(method, params, live) {
     const id = ++sequence;
     const updates = [];
-    const startupMs = ['session/new', 'session/load'].includes(method) && params?.mcpServers?.length ? 60000 : 20000;
     let cancelTimer;
     function terminate(reason) {
       clearTimeout(timer);
@@ -43,7 +42,7 @@ export async function acpCheck(facts, home, cwd, operation, isolated, signal, ex
       }
     }
     const timer = !live && setTimeout(() => terminate(new Error('Antigravity timeout: ' + method)),
-      method === 'session/prompt' ? 90000 : startupMs);
+      method === 'session/prompt' ? 90000 : 60000);
     const callSignal = live?.signal ?? signal;
     function cancel() {
       clearTimeout(timer);

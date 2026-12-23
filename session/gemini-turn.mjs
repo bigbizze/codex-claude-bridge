@@ -90,21 +90,24 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
   }
 }
 
-const defaultIdleMs = 180000;
+const defaultIdleMs = 600000;
+const backgroundIdleMs = 180000;
 const contentUpdates = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update']);
 
 function geminiIdleMs() {
   const raw = process.env.CODEX_GEMINI_IDLE_MS;
-  if (raw === undefined || raw === '') return defaultIdleMs;
+  if (raw === undefined || raw === '') return { ordinary: defaultIdleMs, background: backgroundIdleMs };
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultIdleMs;
+  if (Number.isFinite(parsed) && parsed > 0) return { ordinary: parsed, background: parsed };
+  return { ordinary: defaultIdleMs, background: backgroundIdleMs };
 }
 
 export async function runGeminiTurn(ctx, backend, selection, initial, signal, emit, ask, goal = null, steer) {
-  const idleMs = geminiIdleMs();
-  const idleCheckMs = Math.min(5000, Math.max(10, Math.floor(idleMs / 2)));
+  const { ordinary: ordinaryIdleMs, background: bgIdleMs } = geminiIdleMs();
+  const idleCheckMs = Math.min(5000, Math.max(10, Math.floor(Math.min(ordinaryIdleMs, bgIdleMs) / 2)));
   let turn = initial, segment, lastTurn, error, stopReason, usage = null, cancelReason = null, syncFailed = false, prompted = false;
   let idleCheckIns = 0;
+  let backgroundedCommand = false;
   let monitor = goal ? createGoalMonitor(goal.baseTokensUsed ?? 0, goal.tokenBudget ?? null) : null;
   let lastCheckpointAt = 0;
   const warnings = [];
@@ -194,7 +197,8 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
           const inFlightTools = new Map();
           const canInterrupt = () => steer.notify === triggerSteerCancel && !signal.aborted &&
             !promptController.signal.aborted && inFlightTools.size === 0 && openPermissions === 0;
-          const startupSilent = now => !sawUpdate && idleCheckIns === 0 && now - lastContentAt < idleMs * 2;
+          const activeIdleMs = () => (backgroundedCommand ? bgIdleMs : ordinaryIdleMs);
+          const startupSilent = now => !sawUpdate && idleCheckIns === 0 && now - lastContentAt < activeIdleMs() * 2;
           const triggerSteerCancel = (now = Date.now()) => {
             if (!canInterrupt() || startupSilent(now) || !steer.queue.length) return;
             promptController.abort(new Error('Gemini turn steered'));
@@ -207,7 +211,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
               triggerSteerCancel(now);
               return;
             }
-            if (now - lastContentAt < idleMs) return;
+            if (now - lastContentAt < activeIdleMs()) return;
             if (idleCheckIns === 0) {
               idleCheckIns = 1;
               const seconds = Math.max(1, Math.round((now - lastContentAt) / 1000));
@@ -256,7 +260,10 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
                   // agy 1.5.30 keeps backgrounded run_command in_progress with no tool_call_update;
                   // a subsequent model chunk proves the command moved to the background.
                   for (const [id, isRunCommand] of inFlightTools) {
-                    if (isRunCommand) inFlightTools.delete(id);
+                    if (isRunCommand) {
+                      inFlightTools.delete(id);
+                      backgroundedCommand = true;
+                    }
                   }
                 }
                 let force = false;
