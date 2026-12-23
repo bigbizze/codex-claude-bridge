@@ -507,3 +507,11 @@ test('an OpenAI usage limit waits only when enabled and otherwise reaches Codex 
     }
   }
 });
+
+test('Gemini models requested via /v1/responses return a clear 400 ACP error instead of a Pi login 404', async t => {
+  const { request } = await start(t, async function* () {});
+  const response = await request({ model: 'gemini/gemini-4-neon' });
+  assert.equal(response.status, 400);
+  const body = await response.json();
+  assert.match(body.error.message, /Antigravity ACP.*\/v1\/responses/);
+});
