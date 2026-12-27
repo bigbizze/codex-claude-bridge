@@ -79,6 +79,11 @@ advertised by your installation. Model availability for your account is
 checked by Antigravity when you send a prompt. The mixed-session route was
 tested with Codex 0.173.0 and agy 1.5.23 on Linux.
 
+If `agy` cannot sign in when the shared service starts, for example before the
+login keyring is unlocked, the picker shows the models from the last successful
+start. The bridge checks `agy` again when you select a missing Gemini model or
+send a Gemini prompt.
+
 Earlier Codex turns are imported into a new Gemini conversation by default.
 To turn store import off:
 
@@ -231,6 +236,20 @@ remain running as an orphan until stopped; and if a `thread/inject_items` sync
 times out after 30 s, the persistent `app-server` process stays alive across
 client reconnects, so recovering that thread requires restarting the shared
 service.
+
+New threads start in the folder where you ran `codex`. The launcher gives this
+folder to the service and does not pass `-C` to Codex, because Codex refuses
+`/resume` for sessions from other folders when a remote TUI has `-C`. For this
+reason the resume list has no `Cwd` filter and shows sessions from all folders.
+Type part of a folder path to search for its sessions. If you pass `-C` yourself,
+the filter and the restriction both return.
+
+When a folder has no saved trust decision, the launcher does pass `-C`, because a
+remote TUI asks about trust only then. `/resume` for other folders works after you
+answer and start `codex` again.
+
+With `tui.resume_cwd = "current"` in the Codex config, a remote TUI needs `-C` to
+resume. Run `codex -C .` or remove that setting.
 
 All launches share one service config, but a launch can switch an MCP server
 from that config on or off for the threads it opens:

@@ -1,5 +1,7 @@
+import { resolve } from 'node:path';
+
 const stockCommands = new Set('exec e review login logout mcp plugin app app-server remote-control completion update doctor sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help'.split(' '));
-const valueFlags = new Set(['-m', '--model', '-C', '--cd', '--image', '-i', '--enable', '--disable',
+const valueFlags = new Set(['-m', '--model', '--image', '-i', '--enable', '--disable',
   '--add-dir', '--env', '--local-provider', '--remote-auth-token-env']);
 const sandbox = { 'read-only': { type: 'readOnly', networkAccess: false },
   'workspace-write': { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
@@ -17,7 +19,7 @@ export function launchPolicy(args, { direct = false } = {}) {
     flags[name] = value;
   }
   let unsupported;
-  let positional = false, resume = false, resumeSubcommand = false, resumeTarget = false, explicitCwd = false;
+  let positional = false, resume = false, resumeSubcommand = false, resumeTarget = false, cwd;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') {
@@ -26,7 +28,7 @@ export function launchPolicy(args, { direct = false } = {}) {
       break;
     }
     const equals = arg.indexOf('=');
-    const short = /^(-[caps])(.+)$/.exec(arg);
+    const short = /^(-[capsC])(.+)$/.exec(arg);
     const flag = short ? short[1] : equals > 0 ? arg.slice(0, equals) : arg;
     const inline = short ? short[2].replace(/^=/, '') : equals > 0 ? arg.slice(equals + 1) : undefined;
     if (['--version', '-V', '--help', '-h', '--remote', '--cloud', '--no-daemon'].includes(flag) ||
@@ -69,6 +71,14 @@ export function launchPolicy(args, { direct = false } = {}) {
       if (!value) throw new Error('Missing value for ' + flag);
       continue;
     }
+    if (flag === '-C' || flag === '--cd') {
+      const value = inline ?? args[++i];
+      if (!value) throw new Error('Missing value for ' + flag);
+      // The service runs in another folder, so it cannot resolve a relative path.
+      cwd = resolve(value);
+      client.push('-C', cwd);
+      continue;
+    }
     if (!positional && ['resume','fork','agents'].includes(arg)) {
       resume = true;
       resumeSubcommand = arg === 'resume';
@@ -76,7 +86,6 @@ export function launchPolicy(args, { direct = false } = {}) {
     } else if (resumeSubcommand && (arg === '--last' || arg === '--all' || !arg.startsWith('-'))) {
       resumeTarget = true;
     }
-    if (flag === '-C' || flag === '--cd') explicitCwd = true;
     client.push(arg);
     if (valueFlags.has(flag) && equals < 0 && i + 1 < args.length) client.push(args[++i]);
     else if (!arg.startsWith('-')) positional = true;
@@ -94,9 +103,9 @@ export function launchPolicy(args, { direct = false } = {}) {
   if (bypass) Object.assign(policy, { sandbox: 'danger-full-access', approval: 'never' });
   if (Object.keys(mcp).length) policy.mcp = mcp;
   validatePolicy(policy);
-  const resumePicker = resumeSubcommand && !resumeTarget;
-  if ((!resume || resumePicker) && !explicitCwd) client.unshift('-C', process.cwd());
-  return { client, policy };
+  // With -C, a targeted resume would lose the recorded folder of the session.
+  const canAskTrust = cwd === undefined && (!resume || resumeSubcommand && !resumeTarget);
+  return { client, policy, cwd, canAskTrust };
 }
 
 export function validatePolicy(policy) {

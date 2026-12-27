@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once, on } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +18,8 @@ import { importableConversation } from './session/gemini-turn.mjs';
 import { fromResponses } from './history.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
 import { acquireWriter } from './session/writer.mjs';
-import { refreshGemini, selectModel } from './adapters/agy/models.mjs';
+import { needsGeminiRefresh, refreshGemini, selectModel, startGemini } from './adapters/agy/models.mjs';
+import { hasTrustDecision } from './session/folder-trust.mjs';
 import { launchPolicy } from './session/launch-policy.mjs';
 import { stopProcessGroup } from './session/process-group.mjs';
 import { shimLaunch } from './session/router.mjs';
@@ -28,13 +29,18 @@ test('launcher preserves backend approval policy and never attaches a noninterac
   const launch = shimLaunch([...args, 'resume', '--last'], true, true, 'anthropic/test');
   assert.deepEqual(launch.backend, ['-c', 'model="openai/test"', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="on-request"']);
   assert.deepEqual(launch.client, ['-m', 'openai/test', 'resume', '--last']);
-  assert.deepEqual(shimLaunch([], true, true, 'anthropic/test').client, ['-m', 'anthropic/test', '-C', process.cwd()]);
-  assert.deepEqual(shimLaunch(['resume'], true, true, 'anthropic/test').client, ['-C', process.cwd(), 'resume']);
+  assert.deepEqual(shimLaunch([], true, true, 'anthropic/test').client, ['-m', 'anthropic/test']);
+  assert.deepEqual(shimLaunch(['resume'], true, true, 'anthropic/test').client, ['resume']);
   assert.deepEqual(shimLaunch(['-C', '/x', 'resume'], true, true, 'anthropic/test').client, ['-C', '/x', 'resume']);
   assert.deepEqual(shimLaunch(['resume', 'abc-123'], true, true, 'anthropic/test').client, ['resume', 'abc-123']);
   assert.deepEqual(shimLaunch(['resume', '--all'], true, true, 'anthropic/test').client, ['resume', '--all']);
-  assert.deepEqual(launchPolicy([]).client, ['-C', process.cwd()]);
-  assert.deepEqual(launchPolicy(['resume']).client, ['-C', process.cwd(), 'resume']);
+  for (const args of [['-C', 'sub'], ['--cd=sub'], ['-Csub']]) {
+    assert.deepEqual(launchPolicy(args).client, ['-C', join(process.cwd(), 'sub')]);
+  }
+  assert.deepEqual([[], ['resume'], ['resume', 'abc-123'], ['fork'], ['-C', '/x']].map(args => launchPolicy(args).canAskTrust),
+    [true, true, false, false, false]);
+  assert.deepEqual(launchPolicy([]).client, []);
+  assert.deepEqual(launchPolicy(['resume']).client, ['resume']);
   assert.deepEqual(launchPolicy(['-C', '/x', 'resume']).client, ['-C', '/x', 'resume']);
   assert.deepEqual(launchPolicy(['resume', '--last']).client, ['resume', '--last']);
   assert.deepEqual(launchPolicy(['resume', 'abc-123']).client, ['resume', 'abc-123']);
@@ -998,12 +1004,105 @@ test('refreshGemini shares one concurrent discovery, updates backend in place, a
   assert.equal(backend.facts.binaryHash, 'new');
 });
 
+test('a service that starts before agy can sign in lists the saved models and recovers on the first turn', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-start-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.method(console, 'error', () => {});
+  const cacheFile = join(dir, 'gemini-models.json');
+  const stamp = () => 'v1';
+  const model = 'gemini/gemini-4-neon';
+  const found = { stamp: 'v1', facts: { binaryHash: 'verified' }, images: true, families: [{ model, ids: { low: 'neon-low' } }] };
+  const locked = async () => { throw new Error('Authentication required'); };
+  await startGemini(cacheFile, { stamp, discover: async () => found });
+
+  const backend = await startGemini(cacheFile, { stamp, discover: locked });
+  assert.equal(selectModel(backend.families, model, 'low').acpModel, 'neon-low');
+  assert.equal(backend.images, true);
+  assert.equal(needsGeminiRefresh(backend, { stamp }), true);
+  await assert.rejects(refreshGemini(backend, { stamp, discover: locked }), /Authentication required/);
+  await refreshGemini(backend, { stamp, discover: async () => found });
+  assert.equal(backend.facts.binaryHash, 'verified');
+  assert.equal(needsGeminiRefresh(backend, { stamp }), false);
+});
+
+test('Gemini startup keeps a good list, ignores a damaged one and saves a later recovery', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-cache-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.method(console, 'error', () => {});
+  const stamp = () => 'v1';
+  const found = { stamp: 'v1', facts: {}, images: true, families: [{ model: 'gemini/gemini-4-neon', ids: { low: 'neon-low' } }] };
+  const locked = async () => { throw new Error('Authentication required'); };
+  assert.deepEqual((await startGemini(dir, { stamp, discover: async () => found })).families, found.families);
+  const cacheFile = join(dir, 'gemini-models.json');
+  for (const damaged of ['{}', 'null', '{"families":[{}]}', '{']) {
+    await writeFile(cacheFile, damaged);
+    assert.deepEqual((await startGemini(cacheFile, { stamp, discover: locked })).families, []);
+  }
+  const backend = await startGemini(cacheFile, { stamp, discover: locked });
+  await refreshGemini(backend, { stamp, discover: async () => found });
+  assert.deepEqual((await startGemini(cacheFile, { stamp, discover: locked })).families, found.families);
+});
+
+test('selecting a Gemini model missing at startup checks agy again', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-select-'));
+  const model = 'gemini/gemini-4-neon', threadId = randomUUID();
+  const backend = { families: [], stamp: 'unverified' };
+  backend.refreshing = Promise.resolve().then(() => {
+    Object.assign(backend, { families: [{ model, ids: { low: 'neon-low' } }] });
+    delete backend.refreshing;
+  });
+  const router = geminiRouting({ dir, backend, send() {}, async call() { return {}; } });
+  t.after(async () => { await router.close(); await rm(dir, { recursive: true, force: true }); });
+  const result = await router.opened('thread/start', { model }, { thread: { id: threadId }, model: 'openai/test' });
+  assert.equal(result.model, model);
+});
+
+test('a folder has a trust decision only through its own entry, its repository or a registered worktree', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'folder-trust-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo'), worktree = join(dir, 'worktree'), fake = join(dir, 'fake');
+  const gitDir = join(repo, '.git', 'worktrees', 'worktree');
+  for (const folder of [join(repo, 'src'), gitDir, worktree, fake]) await mkdir(folder, { recursive: true });
+  await writeFile(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  await writeFile(join(gitDir, 'gitdir'), join(worktree, '.git') + '\n');
+  await writeFile(join(gitDir, 'commondir'), '../..\n');
+  for (const folder of [worktree, fake]) await writeFile(join(folder, '.git'), 'gitdir: ' + gitDir + '\n');
+  const projects = { [repo]: { trust_level: 'trusted' } };
+  assert.equal(hasTrustDecision(projects, join(repo, 'src')), true);
+  assert.equal(hasTrustDecision(projects, worktree), true);
+  assert.equal(hasTrustDecision(projects, fake), false);
+  assert.equal(hasTrustDecision(projects, dir), false);
+  assert.equal(hasTrustDecision(undefined, repo), false);
+});
+
+test('the bridge fills only a missing launch folder and lists indexed threads after the disk scan', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-list-'));
+  const forwarded = [];
+  let indexFails = false;
+  const h = createRouteHarness({ env: { CODEX_PI_STATE_KEY_FILE: join(dir, 'reasoning.key') }, launch: { cwd: '/launch' },
+    onWrite(message, reply) {
+      forwarded.push([message.method, message.params]);
+      if (message.method !== 'thread/list') return reply({ id: message.id, result: {} });
+      if (message.params.useStateDbOnly && indexFails) return reply({ id: message.id, error: { code: -32603, message: 'no index' } });
+      reply({ id: message.id, result: { data: [{ id: message.params.useStateDbOnly ? 'indexed' : 'scanned' }] } });
+    } });
+  t.after(async () => { await h.close(); await rm(dir, { recursive: true, force: true }); });
+  await h.rpc(1, 'config/read', { cwd: null });
+  await h.rpc(2, 'config/read', { cwd: '.' });
+  assert.deepEqual(forwarded.map(([, params]) => params.cwd), [null, '/launch']);
+  forwarded.length = 0;
+  assert.equal((await h.rpc(3, 'thread/list', { limit: 1 })).result.data[0].id, 'indexed');
+  assert.deepEqual(forwarded.map(([, params]) => params.useStateDbOnly), [undefined, true]);
+  indexFails = true;
+  assert.equal((await h.rpc(4, 'thread/list', { limit: 1 })).result.data[0].id, 'scanned');
+});
+
 function createRouteHarness({ env, gemini, explicitModel, shared, launch, onWrite }) {
   const socket = new EventEmitter();
   const sent = [];
   socket.readyState = WebSocket.OPEN;
   socket.OPEN = WebSocket.OPEN;
-  socket.send = raw => sent.push(JSON.parse(raw));
+  socket.send = (raw, done) => { sent.push(JSON.parse(raw)); done?.(); };
   socket.close = () => { socket.readyState = WebSocket.CLOSED; socket.emit('close'); };
   socket.terminate = () => socket.close();
   const lineQueue = [];

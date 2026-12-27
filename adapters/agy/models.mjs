@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { installedBinary, verifyInstallation } from './guard.mjs';
@@ -59,6 +59,42 @@ export function needsGeminiRefresh(backend, { stamp = executableStamp } = {}) {
   if (!backend?.stamp) return false;
   try { return stamp() !== backend.stamp; } catch { return true; }
 }
+function saveModels(cacheFile, { families, images }) {
+  const pending = cacheFile + '.' + process.pid + '.tmp';
+  try {
+    writeFileSync(pending, JSON.stringify({ families, images }), { mode: 0o600 });
+    renameSync(pending, cacheFile);
+  } catch (error) {
+    rmSync(pending, { force: true });
+    console.error('Cannot save the Gemini models: ' + error.message);
+  }
+}
+function savedModels(cacheFile) {
+  try {
+    const { families, images } = JSON.parse(readFileSync(cacheFile, 'utf8'));
+    if (!families.every(({ model, ids }) => model.startsWith('gemini/') && order.some(effort => typeof ids[effort] === 'string'))) {
+      throw new Error('Invalid model list');
+    }
+    return { families, images: images === true };
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error('Cannot read the saved Gemini models: ' + error.message);
+    return { families: [] };
+  }
+}
+// The service can start at boot, before the login keyring that holds the agy sign-in is unlocked.
+// Codex reads its model catalog only once, so list the last known models. The first turn verifies agy again.
+export async function startGemini(cacheFile, { discover = discoverGemini, stamp = executableStamp } = {}) {
+  try {
+    const found = await discover();
+    if (!found.families.length) throw new Error('Antigravity returned no Gemini models');
+    saveModels(cacheFile, found);
+    return { ...found, cacheFile };
+  } catch (error) {
+    console.error('Gemini unavailable at startup: ' + error.message);
+    try { stamp(); } catch { return { families: [] }; }
+    return { ...savedModels(cacheFile), stamp: 'unverified', cacheFile };
+  }
+}
 // Verify an updated agy before a new turn uses it. Concurrent callers share one discovery.
 export async function refreshGemini(backend, { discover = discoverGemini, stamp = executableStamp } = {}) {
   if (backend?.refreshing) return backend.refreshing;
@@ -68,7 +104,13 @@ export async function refreshGemini(backend, { discover = discoverGemini, stamp 
       // Keep the old stamp so the next turn tries again.
       if (!found.families.length) throw new Error('Antigravity returned no Gemini models');
       Object.assign(backend, found);
+      if (backend.cacheFile) saveModels(backend.cacheFile, found);
     })
     .finally(() => { delete backend.refreshing; });
   return backend.refreshing;
+}
+// A model can be missing because agy could not sign in at startup. Check agy again before refusing it.
+export async function findModel(backend, model, effort) {
+  if (!backend.families.some(entry => entry.model === model) && needsGeminiRefresh(backend)) await refreshGemini(backend);
+  return selectModel(backend.families, model, effort);
 }

@@ -112,7 +112,7 @@ export function routeCodex(socket, options, transport) {
   let warningSeq = 0;
   const pending = options.shared?.pending ?? new Map();
   let resumeModel = options.explicitModel;
-  const picker = new Set();
+  const picker = new Map();
   const paths = new Map();
   const internal = new Map();
   const heldGoalUpdates = new Map();
@@ -227,6 +227,12 @@ export function routeCodex(socket, options, transport) {
             params = byId;
           }
         }
+        // A config/read without a folder asks for the config outside any project. Leave it unchanged.
+        if (options.launch?.cwd && (method === 'thread/start' && params?.cwd == null ||
+            ['thread/start', 'config/read'].includes(method) && params?.cwd === '.')) {
+          params = { ...params, cwd: options.launch.cwd };
+          line = JSON.stringify({ ...message, params });
+        }
         if (gemini && await gemini.handle(message)) return;
         if (method === 'initialize' && gemini) line = JSON.stringify({ ...message, params: { ...params,
           capabilities: { ...params.capabilities, experimentalApi: true } } });
@@ -322,7 +328,7 @@ export function routeCodex(socket, options, transport) {
           if (activeGoalWarning) send({ method: 'warning', params: { threadId: thread.id, message: activeGoalWarning } });
           return;
         }
-        if (method === 'thread/list') picker.add(id);
+        if (method === 'thread/list') picker.set(id, params ?? {});
         const timeline = timelineRequest(ledgerDir, method, params, call);
         if (timeline) { send({ id, result: await timeline }); return; }
         if (isMutatingMethod(method) && validId(params?.threadId) && !gemini?.isHelper?.(params.threadId)) {
@@ -431,8 +437,15 @@ export function routeCodex(socket, options, transport) {
             internal.delete(message.id);
             continue;
           }
-          if (!message.method && picker.delete(message.id) && message.result?.data) {
-            void pickerPage(ledgerDir, message.result, call).then(
+          const listed = !message.method && picker.get(message.id);
+          if (listed) picker.delete(message.id);
+          if (listed && message.result?.data) {
+            // Codex's rollout scan omits threads with no user message near the start of the file, but adds the
+            // threads it finds to the index. After the scan, the index has both kinds.
+            const page = listed.useStateDbOnly ? Promise.resolve(message.result) :
+              call('thread/list', { ...listed, useStateDbOnly: true })
+                .then(indexed => indexed.data.length ? indexed : message.result, () => message.result);
+            void page.then(result => pickerPage(ledgerDir, result, call)).then(
               result => send({ ...message, result }),
               error => { fail(message.id, error); logRejection('thread/list', null, error); },
             );

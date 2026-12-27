@@ -39,19 +39,36 @@ test('two clients share a loaded native thread when Gemini is disabled', {
     if (line === 'Shared app-server listening on ' + socket) { ready = true; break; }
   }
   assert.ok(ready, log);
+  const launchDir = join(await realpath(dir), 'launch');
+  await mkdir(launchDir);
+  const newDir = join(await realpath(dir), 'new');
+  await mkdir(newDir);
+  await writeFile(join(home, 'config.toml'), `[projects.${JSON.stringify(launchDir)}]\ntrust_level = "trusted"\n`);
   async function launcher(args) {
     const lease = new WebSocket('ws+unix://' + socket + ':/launch');
     t.after(() => lease.close());
     await once(lease, 'open');
     const leased = once(lease, 'message');
-    lease.send(JSON.stringify({ lease: randomBytes(8).toString('base64url'), ...launchPolicy(args).policy }));
+    lease.send(JSON.stringify({ lease: randomBytes(8).toString('base64url'), cwd: launchDir, ...launchPolicy(args).policy }));
     const client = await socketClient(JSON.parse((await leased)[0]).socket);
     t.after(() => client.close());
     await client.initialize();
     return client;
   }
+  const unasked = new WebSocket('ws+unix://' + socket + ':/launch');
+  await once(unasked, 'open');
+  unasked.send(JSON.stringify({ lease: randomBytes(8).toString('base64url'), cwd: newDir }));
+  const grant = JSON.parse((await once(unasked, 'message'))[0]);
+  assert.equal(grant.askTrust, true);
+  const unaskedClient = await socketClient(grant.socket);
+  await unaskedClient.initialize();
+  assert.notEqual((await unaskedClient.call('thread/start', {})).cwd, newDir);
+  assert.ok(!(await readFile(join(home, 'config.toml'), 'utf8')).includes(newDir));
+  await unaskedClient.close();
+  unasked.close();
   const plain = await launcher([]);
-  const defaults = await plain.call('thread/start', { cwd: dir, sandbox: 'workspace-write' });
+  const defaults = await plain.call('thread/start', { sandbox: 'workspace-write' });
+  assert.equal(defaults.cwd, launchDir);
   assert.equal(defaults.sandbox.type, 'dangerFullAccess');
   assert.equal(defaults.approvalPolicy, 'never');
   const first = await launcher(['-csandbox_mode="read-only"', '--config=approval_policy=on-request']);

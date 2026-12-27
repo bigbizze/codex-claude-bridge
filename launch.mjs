@@ -10,8 +10,9 @@ import { createDiagnostics, readWarnings } from './warnings.mjs';
 import { stopProcessGroup } from './session/process-group.mjs';
 import { stockCodex } from './session/stock.mjs';
 import { shimLaunch } from './session/router.mjs';
+import { hasTrustDecision } from './session/folder-trust.mjs';
 import { validatePolicy } from './session/launch-policy.mjs';
-import { discoverGemini, withGeminiModels } from './adapters/agy/models.mjs';
+import { discoverGemini, startGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const model = process.env.CODEX_CLAUDE_MODEL || 'anthropic/claude-opus-5-6';
@@ -172,10 +173,8 @@ async function main() {
     const path = userArgs[1];
     const fullAccessDefault = userArgs.length === 3 && userArgs[2] === '--yolo';
     if ((!fullAccessDefault && userArgs.length !== 2) || !path || !isAbsolute(path)) throw new Error('Usage: --serve /absolute/path/to/socket [--yolo]');
-    const gemini = process.env.CODEX_BRIDGE_GEMINI === '0' ? undefined : await discoverGemini().catch(error => {
-      console.error('Gemini unavailable: ' + error.message);
-    });
-    if (gemini?.families?.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families, gemini.images)), { mode: 0o600 });
+    const gemini = process.env.CODEX_BRIDGE_GEMINI === '0' ? { families: [] } : await startGemini(join(stateDir, 'gemini-models.json'));
+    if (gemini.families.length) writeFileSync(catalogFile, JSON.stringify(withGeminiModels(ready.catalog, gemini.families, gemini.images)), { mode: 0o600 });
     const nativePath = join(runtimeDir, 'native.sock');
     const defaults = fullAccessDefault ? ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="danger-full-access"'] : [];
     const native = child(stock, ['--no-daemon', ...config, '-m', model, ...defaults, 'app-server', '--listen', 'unix://' + nativePath],
@@ -191,7 +190,7 @@ async function main() {
       await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, 50))]);
     }
     const { listenSharedService } = await import('./session/shared-service.mjs');
-    closeShim = await listenSharedService(path, nativePath, { env, fullAccessDefault, gemini: gemini ?? { families: [] }, writerGroup: native.process.pid, captureUrl: `http://127.0.0.1:${ready.port}` });
+    closeShim = await listenSharedService(path, nativePath, { env, fullAccessDefault, gemini, writerGroup: native.process.pid, captureUrl: `http://127.0.0.1:${ready.port}` });
     console.error('Shared app-server listening on ' + path);
     return stopped;
   }
@@ -213,7 +212,9 @@ async function main() {
         if (gemini.families.some(family => family.model === choice.model)) client[1] = choice.model;
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
-    args = ['--remote', `unix://${socket}`, ...client];
+    // With -C, the TUI asks whether to trust the folder, but refuses /resume for sessions from other folders.
+    const askTrust = overrides.canAskTrust && !hasTrustDecision(await readProjects(config, env), process.cwd());
+    args = ['--remote', `unix://${socket}`, ...(askTrust ? ['-C', process.cwd()] : []), ...client];
   } else if (overrides && process.env.CODEX_PI_DEBUG) {
     console.error('agy acp initialization unavailable. Starting Codex directly.');
   }
@@ -221,6 +222,15 @@ async function main() {
   // If Pi fails during the session, terminate the client instead of leaving it retrying a dead port.
   pi.result.then(() => { if (!closing && codex.process.exitCode === null) codex.process.kill('SIGTERM'); });
   return codex.result;
+}
+
+async function readProjects(config, env) {
+  const client = codexClient(config, { env });
+  try {
+    await client.initialize();
+    return (await client.call('config/read', { includeLayers: false })).config.projects;
+  } catch (error) { console.error('Cannot check folder trust: ' + error.message); }
+  finally { await client.close(); }
 }
 
 // Reads usage only. It makes no model request, so it uses no model quota.
