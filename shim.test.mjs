@@ -464,16 +464,8 @@ test('Gemini /goal pre-flight, activation, Leave paused edit, live pause with ed
   assert.equal(calls.some(c => c.method === 'thread/goal/set'), false);
   await badPolicy.close();
 
-  // Pre-flight 3: active native Codex turn rejects before Codex write.
   const router = await makeRouter(true);
   t.after(async () => { await router.close(); await rm(root, { recursive: true, force: true }); });
-  turnsList = [{ id: 'codex-1', status: 'inProgress' }];
-  await assert.rejects(
-    router.handle({ id: 3, method: 'thread/goal/set', params: { threadId: id, objective: 'Do work' } }),
-    /Wait for the Codex turn/,
-  );
-  assert.equal(calls.some(c => c.method === 'thread/goal/set'), false);
-  turnsList = [];
 
   codexGoal = { createdAt: 1234, tokensUsed: 90, tokenBudget: 100, status: 'budgetLimited', objective: 'Ship feature' };
   updateThreadState(dir, id, { goalUsageOffset: { createdAt: 1234, tokensUsed: 10 } });
@@ -1589,6 +1581,7 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
         onPrompt: `
           if (promptNum === 1) {
             emitUpdate({ sessionUpdate: 'available_commands_update', availableCommands: [] });
+            emitUpdate({ sessionUpdate: 'config_option_update', configOptions: [] });
             fs.writeFileSync(${JSON.stringify(prompt1Ready)}, '');
             waitFile(${JSON.stringify(gateStartup)}).then(() => {
               if (activePromptId !== myId) return;
@@ -1661,7 +1654,7 @@ test('turn/steer guards startup window and enforces permission reply ordering fo
   await startupSteer;
   await waitExists(prompt1Ready);
   await new Promise(resolve => setTimeout(resolve, 25));
-  // Prompt 1 must NOT have been cancelled during startup window (even after available_commands_update).
+  // Prompt 1 must NOT have been cancelled during startup window (even after setup updates).
   assert.equal((await h.readLog()).some(m => m.method === 'session/cancel'), false);
   await writeFile(gateStartup, '');
 
@@ -2780,7 +2773,7 @@ test('routeCodex allows active Gemini thread resume with matching cwd and reject
   assert.equal(resumeForwarded[0].cwd, undefined);
 });
 
-test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, and replies during a normal Gemini turn', async t => {
+test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex turn or a normal Gemini turn', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-goal-race-'));
   const dir = join(root, 'threads');
   await mkdir(dir);
@@ -2807,19 +2800,20 @@ test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, an
   `;
   await writeFile(fakeAgy, agyScript, { mode: 0o700 });
   const binaryHash = createHash('sha256').update(agyScript).digest('hex');
-  const makeRouter = (codexTurns) => {
+  const otherModel = 'gemini/gemini-4-carbon';
+  const makeRouter = (codexTurn = { status: 'completed' }) => {
     let codexGoal = null;
     const outputs = [];
     const sent = [];
     const router = geminiRouting({
-      backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, supportsGoal: true } },
+      backend: { families: [{ model, ids: { low: 'neon-low' } }, { model: otherModel, ids: { low: 'carbon-low' } }],
+        facts: { binary: fakeAgy, binaryHash, supportsGoal: true } },
       dir,
       ownerId: randomUUID(),
-      codexTurnWaitMs: 5_000,
       send: message => { sent.push(message); if (message.method === "turn/started") outputs.shift()?.resolve(); },
       call: async (method, params) => {
         if (method === 'skills/list') return { data: [] };
-        if (method === 'thread/turns/list') return { data: codexTurns.length ? [{ status: codexTurns.shift() }] : [] };
+        if (method === 'thread/turns/list') return { data: codexTurn.status === 'inProgress' ? [{ ...codexTurn }] : [] };
         if (method === 'thread/goal/get') return { goal: codexGoal };
         if (method === 'thread/goal/set') {
           codexGoal = { objective: params.objective ?? codexGoal?.objective, tokenBudget: null, status: params.status ?? 'paused',
@@ -2832,8 +2826,7 @@ test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, an
     const nextOutput = () => { const output = Promise.withResolvers(); outputs.push(output); return output.promise; };
     return { router, nextOutput, sent };
   };
-  const open = async router => {
-    const id = randomUUID();
+  const open = async (router, id = randomUUID()) => {
     const rolloutPath = join(root, id + '.jsonl');
     await writeFile(rolloutPath, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
     await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
@@ -2841,7 +2834,7 @@ test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, an
   };
 
   // The TUI interrupts the goal turn and sends /goal resume before the turn finishes syncing.
-  const first = makeRouter([]);
+  const first = makeRouter();
   t.after(() => first.router.close());
   const id = await open(first.router);
   let started = first.nextOutput();
@@ -2853,16 +2846,24 @@ test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, an
   await first.router.handle({ id: 3, method: 'thread/goal/set', params: { threadId: id, status: 'active' } });
   await started;
 
-  // Codex is still compacting when /goal resume arrives.
-  const second = makeRouter(['inProgress', 'inProgress', 'completed']);
+  // The TUI is frozen until it gets the reply, so the reply must arrive while Codex is still compacting.
+  const compaction = { status: 'inProgress' };
+  const second = makeRouter(compaction);
   t.after(() => second.router.close());
   const id2 = await open(second.router);
   started = second.nextOutput();
   await second.router.handle({ id: 4, method: 'thread/goal/set', params: { threadId: id2, objective: 'Work', status: 'active' } });
+  assert.equal(second.sent.find(message => message.id === 4)?.result.goal.status, 'active');
+  await new Promise(resolve => setTimeout(resolve, 600));
+  assert.ok(!second.sent.some(message => message.method === 'turn/started'));
+  // Another client that opens the thread must not cancel the waiting goal.
+  await open(second.router, id2);
+  compaction.status = 'completed';
   await started;
+  assert.ok(readState(dir, id2).goalRun);
 
-  // The TUI is frozen until it gets the reply, so the reply must arrive while the normal turn still runs.
-  const third = makeRouter([]);
+  // The reply must also arrive while a normal Gemini turn still runs.
+  const third = makeRouter();
   t.after(() => third.router.close());
   const id3 = await open(third.router);
   started = third.nextOutput();
@@ -2877,7 +2878,7 @@ test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, an
 
   // Pausing, clearing or interrupting before the normal turn ends cancels the waiting goal.
   for (const cancel of ['pause', 'clear', 'interrupt']) {
-    const waiting = makeRouter([]);
+    const waiting = makeRouter();
     t.after(() => waiting.router.close());
     const threadId = await open(waiting.router);
     await waiting.router.handle({ id: 7, method: 'turn/start', params: { threadId, input: [{ type: 'text', text: 'hello' }] } });
@@ -2891,4 +2892,58 @@ test('Gemini /goal waits for a stopping Gemini turn and a running Codex turn, an
     await new Promise(resolve => setTimeout(resolve, 400));
     assert.equal(waiting.sent.filter(message => message.method === 'turn/started').length, 1, cancel);
   }
+
+  // The same requests cancel a goal that waits for a Codex turn.
+  for (const cancel of ['pause', 'clear', 'interrupt', 'switch model']) {
+    const codexTurn = { status: 'inProgress' };
+    const waiting = makeRouter(codexTurn);
+    t.after(() => waiting.router.close());
+    const threadId = await open(waiting.router);
+    await waiting.router.handle({ id: 10, method: 'thread/goal/set', params: { threadId, objective: 'Work', status: 'active' } });
+    const request = cancel === 'pause' ? { method: 'thread/goal/set', params: { threadId, status: 'paused' } }
+      : cancel === 'clear' ? { method: 'thread/goal/clear', params: { threadId } }
+        : cancel === 'interrupt' ? { method: 'turn/interrupt', params: { threadId, turnId: 'codex-turn' } }
+          : { method: 'thread/settings/update', params: { threadId, model: otherModel } };
+    await waiting.router.handle({ id: 11, ...request });
+    codexTurn.status = 'completed';
+    await new Promise(resolve => setTimeout(resolve, 800));
+    assert.ok(!waiting.sent.some(message => message.method === 'turn/started'), cancel);
+  }
+});
+
+test('a message sent with turn/start just after a Gemini goal starts joins the goal turn', async t => {
+  const goalOutput = Promise.withResolvers();
+  const h = await createSteerHarness(t, {
+    prefix: 'bridge-goal-turn-start-',
+    supportsGoal: true,
+    script: {
+      onPrompt: `
+        if (promptNum === 1) emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } });
+        else {
+          emitUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done <!-- GOAL_COMPLETE -->' } });
+          activePromptId = null;
+          send({ id: myId, result: { stopReason: 'end_turn', usage: { totalTokens: 60 } } });
+        }
+      `,
+    },
+    onSend: message => {
+      if (message.method === 'item/agentMessage/delta') goalOutput.resolve();
+    },
+  });
+  await h.router.handle({ id: 1, method: 'thread/goal/set', params: { threadId: h.id, objective: 'Work', status: 'active' } });
+  await goalOutput.promise;
+
+  const input = [{ type: 'text', text: 'queued message' }];
+  await assert.rejects(
+    h.router.handle({ id: 2, method: 'turn/start', params: { threadId: h.id, cwd: join(h.root, 'other'), input } }),
+    /already active/,
+  );
+  await h.router.handle({ id: 3, method: 'turn/start', params: { threadId: h.id, clientUserMessageId: 'queued', input } });
+  assert.equal(h.events.find(event => event.id === 3).result.turn.id, h.turnId);
+  await h.completed;
+
+  const prompts = (await h.readLog()).filter(entry => entry.method === 'session/prompt');
+  assert.deepEqual(prompts[1].params.prompt, input);
+  assert.ok(h.events.some(event => event.method === 'item/completed' && event.params.item.clientId === 'queued'));
+  assert.equal(h.events.filter(event => event.method === 'turn/started').length, 1);
 });
