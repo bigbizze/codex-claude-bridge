@@ -16,6 +16,8 @@ import { createWarnings } from '../../warnings.mjs';
 import { mcpConfig } from '../../session/launch-policy.mjs';
 
 const warnOnError = new Set(['thread/goal/set', 'thread/goal/clear', 'thread/settings/update']);
+// The TUI must get these after the reply that opens the thread. Before it, settings still name the Codex model.
+const heldMethods = new Set(['thread/goal/updated', 'thread/settings/updated']);
 const fatalOnError = new Set(['thread/compact/start', 'review/start']);
 
 function sanitizeLogMessage(error) {
@@ -115,7 +117,7 @@ export function routeCodex(socket, options, transport) {
   const picker = new Map();
   const paths = new Map();
   const internal = new Map();
-  const heldGoalUpdates = new Map();
+  const heldUpdates = new Map();
   const ownerId = randomUUID();
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
   const gemini = ledgerDir && options.gemini && geminiRouting({ shared: options.shared, writerGroup: options.writerGroup, backend: options.gemini, dir: ledgerDir, ownerId, call, send,
@@ -261,7 +263,7 @@ export function routeCodex(socket, options, transport) {
             ? { ...(!forwarded.permissions && !forwarded.sandbox && { sandbox: 'danger-full-access' }), ...(!forwarded.approvalPolicy && { approvalPolicy: 'never' }) } : {};
           if (method === 'thread/resume' && params?.threadId) {
             holdThreadId = params.threadId;
-            heldGoalUpdates.set(holdThreadId, { latest: null });
+            heldUpdates.set(holdThreadId, new Map());
           }
           const mcp = options.launch || method !== 'thread/resume' ? launch?.mcp : savedMcp(params?.threadId);
           const resumeParams = active ? (({ cwd: _ignored, ...rest }) => rest)(forwarded) : forwarded;
@@ -274,7 +276,7 @@ export function routeCodex(socket, options, transport) {
           }
           if (method === 'thread/resume' && !holdThreadId) {
             holdThreadId = openedId;
-            heldGoalUpdates.set(holdThreadId, { latest: null });
+            heldUpdates.set(holdThreadId, new Map());
           }
           if (!active && settings && userThread(base.thread)) {
             if (method === 'thread/resume' && Object.keys(settings).length) {
@@ -319,10 +321,10 @@ export function routeCodex(socket, options, transport) {
           }
           send({ id, result });
           if (holdThreadId) {
-            const held = heldGoalUpdates.get(holdThreadId)?.latest;
-            heldGoalUpdates.delete(holdThreadId);
+            const held = heldUpdates.get(holdThreadId)?.values() ?? [];
+            heldUpdates.delete(holdThreadId);
             holdThreadId = undefined;
-            if (held) send(gemini ? gemini.notification(held) : held);
+            for (const update of held) send(gemini ? gemini.notification(update) : update);
           }
           finishAttach?.(true); finishAttach = undefined;
           if (activeGoalWarning) send({ method: 'warning', params: { threadId: thread.id, message: activeGoalWarning } });
@@ -348,7 +350,7 @@ export function routeCodex(socket, options, transport) {
             const base = await changeHistory(ledgerDir, method, launchParams(forwarded, options.launch), call, targetId => {
               openedId = targetId;
               holdThreadId = targetId;
-              heldGoalUpdates.set(holdThreadId, { latest: null });
+              heldUpdates.set(holdThreadId, new Map());
             });
             if (socket.readyState !== socket.OPEN) return;
             openedId = base.thread.id;
@@ -374,10 +376,10 @@ export function routeCodex(socket, options, transport) {
             if (merged) result.thread = { ...merged.thread, model: result.thread.model };
             send({ id, result });
             if (holdThreadId) {
-              const held = heldGoalUpdates.get(holdThreadId)?.latest;
-              heldGoalUpdates.delete(holdThreadId);
+              const held = heldUpdates.get(holdThreadId)?.values() ?? [];
+              heldUpdates.delete(holdThreadId);
               holdThreadId = undefined;
-              if (held) send(gemini ? gemini.notification(held) : held);
+              for (const update of held) send(gemini ? gemini.notification(update) : update);
             }
             return;
           }
@@ -396,7 +398,7 @@ export function routeCodex(socket, options, transport) {
     }
     finally {
       finishAttach?.(false);
-      if (holdThreadId) heldGoalUpdates.delete(holdThreadId);
+      if (holdThreadId) heldUpdates.delete(holdThreadId);
       if (openedId) options.shared?.release(openedId);
       if (!options.shared) {
         if (validId(params?.threadId)) gemini?.releaseIfDetached(params.threadId);
@@ -424,8 +426,8 @@ export function routeCodex(socket, options, transport) {
       for await (const line of lines) {
         if (ledgerDir) {
           const message = JSON.parse(line);
-          if (message.method === 'thread/goal/updated' && heldGoalUpdates.has(message.params?.threadId)) {
-            heldGoalUpdates.get(message.params.threadId).latest = message;
+          if (heldMethods.has(message.method) && heldUpdates.has(message.params?.threadId)) {
+            heldUpdates.get(message.params.threadId).set(message.method, message);
             continue;
           }
           if (message.method && gemini) {

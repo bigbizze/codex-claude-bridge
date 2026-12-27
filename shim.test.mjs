@@ -2872,6 +2872,38 @@ test('routeCodex allows active Gemini thread resume with matching cwd and reject
   assert.equal(resumeForwarded[0].cwd, undefined);
 });
 
+test('resuming a Gemini thread with launch permissions never tells the TUI that the Codex model is selected', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-resume-model-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'threads'));
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const native = { model: 'anthropic/claude', cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never', reasoningEffort: 'medium' };
+  const h = createRouteHarness({
+    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key') },
+    gemini: { families: [{ model, ids: { low: 'neon-low' } }], facts: {} },
+    explicitModel: model,
+    launch: { sandbox: 'danger-full-access', settings: { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' } },
+    onWrite(msg, reply) {
+      if (msg.method === 'thread/resume') {
+        reply({ id: msg.id, result: { ...native, thread: { id, path: join(root, 'rollout.jsonl'), turns: [] } } });
+      } else if (msg.method === 'thread/settings/update') {
+        reply({ id: msg.id, result: {} });
+        reply({ method: 'thread/settings/updated', params: { threadId: id, threadSettings: { ...native, effort: 'medium' } } });
+      } else {
+        reply({ id: msg.id, result: { goal: null, data: [] } });
+      }
+    },
+  });
+  t.after(() => h.close());
+
+  const resumed = await h.rpc(1, 'thread/resume', { threadId: id, excludeTurns: true });
+  assert.equal(resumed.result?.model, model);
+  const updates = h.sent.filter(message => message.method === 'thread/settings/updated');
+  assert.deepEqual(updates.map(message => message.params.threadSettings.model), [model]);
+  assert.ok(h.sent.indexOf(updates[0]) > h.sent.indexOf(resumed));
+});
+
 test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex turn or a normal Gemini turn', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-goal-race-'));
   const dir = join(root, 'threads');
