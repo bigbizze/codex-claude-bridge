@@ -22,8 +22,8 @@ export function createCodec(key) {
       if (part.address !== address) throw new RequestError('Provider state belongs to another part');
       return part.value;
     },
-    seal(block, model) {
-      return 'pi1.' + encrypt({ model, block });
+    seal(block, model, progress = undefined) {
+      return 'pi1.' + encrypt({ model, block, progress });
     },
     open(value) {
       try {

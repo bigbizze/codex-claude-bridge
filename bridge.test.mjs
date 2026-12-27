@@ -314,6 +314,30 @@ test('streams text before completion and counts cached input tokens', async t =>
   assert.deepEqual(data.map(event => event.sequence_number), data.map((_, index) => index));
 });
 
+test('Claude updates appear before tools and replay only as signed blocks', async t => {
+  const signed = [
+    { type: 'thinking', thinking: '', thinkingSignature: 'private' },
+    { type: 'thinking', thinking: 'Checking file two.\n\n', thinkingSignature: 'update' },
+  ];
+  const call = { type: 'toolCall', id: 'read2', name: 'read', arguments: {} };
+  const { request } = await start(t, async function* (_model, _context, options) {
+    const payload = options.onPayload({ thinking: { type: 'adaptive' }, betas: ['existing'] });
+    assert.equal(payload.thinking.display, 'updates');
+    assert.deepEqual(payload.betas, ['existing', 'thinking-display-updates-2026-08-18']);
+    const partial = assistant([...signed, call]);
+    for (const contentIndex of [0, 1]) yield { type: 'thinking_end', contentIndex, partial };
+    yield { type: 'toolcall_start', contentIndex: 2, partial };
+    yield { type: 'done', reason: 'toolUse', message: partial };
+  });
+  const stream = events(await (await request({ stream: true, reasoning: { summary: 'none' } })).text());
+  const output = stream.at(-1).response.output;
+  assert.deepEqual(output.map(item => item.type), ['reasoning', 'reasoning', 'message', 'function_call']);
+  assert.equal(output[2].phase, 'commentary');
+  assert.deepEqual(stream.filter(event => event.type === 'response.output_text.delta').map(event => event.delta), ['Checking file two.']);
+  const replay = translate({ input: [...output, { type: 'function_call_output', call_id: call.id, output: 'ok' }] }, model, codec);
+  assert.deepEqual(replay.context.messages[0].content, [...signed, call]);
+});
+
 test('custom calls and signed reasoning survive a complete response and replay', async t => {
   const tools = [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'apply_patch' }] }];
   const { request } = await start(t, async function* (_model, context) {

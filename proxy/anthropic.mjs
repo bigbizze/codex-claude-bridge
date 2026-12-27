@@ -132,9 +132,9 @@ function usage(value) {
     output_tokens_details: { reasoning_tokens: value.reasoning || 0 } };
 }
 
-function outputItem(block, id, custom, toolMap, codec, model, final, showReasoning, phase = 'commentary', incompleteThinking = false) {
+function outputItem(block, id, custom, toolMap, codec, model, final, showReasoning, phase = 'commentary', incompleteThinking = false, progress) {
   if (block.type === 'text') return { id, type: 'message', role: 'assistant', phase, status: final ? 'completed' : 'in_progress', content: final ? [{ type: 'output_text', text: block.text, annotations: [] }] : [] };
-  if (block.type === 'thinking') return { id, type: 'reasoning', summary: final && showReasoning && !block.redacted ? [{ type: 'summary_text', text: block.thinking }] : [], ...(final && !incompleteThinking ? { encrypted_content: codec.seal(block, model) } : {}) };
+  if (block.type === 'thinking') return { id, type: 'reasoning', summary: final && showReasoning && !block.redacted ? [{ type: 'summary_text', text: block.thinking }] : [], ...(final && !incompleteThinking ? { encrypted_content: codec.seal(block, model, progress) } : {}) };
   if (block.type !== 'toolCall') throw new Error(`Unsupported provider block: ${block.type}`);
   // Codex answers an unknown name with an "unsupported call" tool result, so the
   // model can correct the name in the same turn. Never guess a declared tool.
@@ -159,7 +159,15 @@ async function serveClaude({ request, history, response: res, controller, resetI
   try {
     const { context, custom, toolMap, options } = translate(request, model, codec, history, Date.now());
     if (process.env.CODEX_PI_DEBUG) console.error(`[pi-codex] effort=${options.reasoning || 'none'} requested=${request.reasoning?.effort || 'absent'}`);
-    const showReasoning = request.reasoning?.summary !== 'none';
+    let updates = false;
+    let showReasoning = request.reasoning?.summary !== 'none';
+    const onPayload = payload => {
+      updates = ['adaptive', 'enabled'].includes(payload.thinking?.type);
+      showReasoning = !updates && request.reasoning?.summary !== 'none';
+      if (!updates) return;
+      return { ...payload, thinking: { ...payload.thinking, display: 'updates' },
+        betas: [...new Set([...(payload.betas ?? []), 'thinking-display-updates-2026-08-18'])] };
+    };
     const response = { id: responseId, object: 'response', created_at: Math.floor(Date.now() / 1000), model: request.model, status: 'in_progress', output: [], usage: null };
     const emit = (type, fields) => {
       if (!request.stream || res.destroyed) return;
@@ -180,10 +188,11 @@ async function serveClaude({ request, history, response: res, controller, resetI
     // held until the usage limit resets. Codex waits for response headers with
     // no timeout, so the hold sends nothing.
     const blocks = new Map();
+    let nextOutput = 0;
     const start = (index, block) => {
       if (blocks.has(index)) return blocks.get(index);
       const prefix = block.type === 'thinking' ? 'rs' : block.type === 'text' ? 'msg' : custom.has(block.name) ? 'ctc' : 'fc';
-      const state = { id: `${prefix}_${randomUUID()}`, output_index: blocks.size, block, ended: false, customInput: '' };
+      const state = { id: `${prefix}_${randomUUID()}`, output_index: nextOutput++, block, ended: false, customInput: '' };
       blocks.set(index, state);
       emit('response.output_item.added', { output_index: state.output_index, item: outputItem(block, state.id, custom, toolMap, codec, request.model, false, showReasoning) });
       if (block.type === 'text') emit('response.content_part.added', { item_id: state.id, output_index: state.output_index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
@@ -203,7 +212,8 @@ async function serveClaude({ request, history, response: res, controller, resetI
       const state = start(index, block);
       if (state.ended) return;
       state.ended = true;
-      const item = outputItem(block, state.id, custom, toolMap, codec, request.model, true, showReasoning, phase, incompleteThinking);
+      const progress = updates && block.type === 'thinking' && !block.redacted && !incompleteThinking && block.thinking?.trim();
+      const item = outputItem(block, state.id, custom, toolMap, codec, request.model, true, showReasoning, phase, incompleteThinking, progress ? true : undefined);
       const fields = { item_id: state.id, output_index: state.output_index };
       if (block.type === 'text') {
         emit('response.output_text.done', { ...fields, content_index: 0, text: block.text });
@@ -220,6 +230,14 @@ async function serveClaude({ request, history, response: res, controller, resetI
       response.output[state.output_index] = item;
       record(item, { refusal: refusalExplanation });
       emit('response.output_item.done', { output_index: state.output_index, item });
+      if (progress) {
+        const key = Symbol();
+        const text = { type: 'text', text: progress };
+        const update = start(key, text);
+        emit('response.output_text.delta', { item_id: update.id, output_index: update.output_index, content_index: 0, delta: progress });
+        finish(key, text);
+        blocks.delete(key);
+      }
     };
     let complete = false;
     let pendingText;
@@ -231,7 +249,7 @@ async function serveClaude({ request, history, response: res, controller, resetI
     // Pi defaults to no retries. Use its provider retry policy, which honors
     // Retry-After and cancellation and only retries before response streaming.
     try {
-      for await (const event of registry.streamSimple(model, context, { ...options, maxRetries: 2, signal: controller.signal })) {
+      for await (const event of registry.streamSimple(model, context, { ...options, onPayload, maxRetries: 2, signal: controller.signal })) {
         if (controller.signal.aborted) throw controller.signal.reason;
         resetIdleTimeout();
         if (event.type === 'error') {
