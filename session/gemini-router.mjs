@@ -100,6 +100,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     dropNextGoal(threadId, thread);
     if (!closed) notify('warning', { threadId, message: 'Could not start the Gemini goal: ' + (error?.message ?? String(error)) });
   }
+  // Return true if Codex started another turn, so the goal must wait again.
   async function startNextGoal(threadId, thread) {
     // Wait outside the thread queue, so other requests on this thread get their replies.
     try {
@@ -107,14 +108,14 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         await new Promise(resolve => setTimeout(resolve, 250));
       }
     } catch (error) { failNextGoal(threadId, thread, error); }
-    if (!thread.nextGoal) return;
+    if (!thread.nextGoal) return false;
     // The TUI sends queued input after turn/completed. Let that turn run before the goal.
     await new Promise(resolve => setTimeout(resolve, 250));
-    await enqueue(threadId, async () => {
-      if (!thread.nextGoal || running.has(threadId) || activatingGoals.has(threadId)) return;
-      if (closed || threads.get(threadId) !== thread || !thread.choice) { dropNextGoal(threadId, thread); return; }
+    return enqueue(threadId, async () => {
+      if (!thread.nextGoal || running.has(threadId) || activatingGoals.has(threadId)) return false;
+      if (closed || threads.get(threadId) !== thread || !thread.choice) { dropNextGoal(threadId, thread); return false; }
       try {
-        if (await codexTurnRunning(threadId)) { scheduleNextGoal(threadId, thread); return; }
+        if (await codexTurnRunning(threadId)) return true;
         await recover?.(threadId);
         await reconcileGoalRun(threadId, call);
         const { goal: existing } = await call('thread/goal/get', { threadId });
@@ -123,10 +124,18 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         if (running.get(threadId)?.isGoal) thread.nextGoal = null;
         else dropNextGoal(threadId, thread);
       } catch (error) { failNextGoal(threadId, thread, error); }
+      return false;
     });
   }
+  // Keep one waiter for each thread. It reads thread.nextGoal, so it also picks up later edits.
+  async function waitForNextGoal(threadId, thread) {
+    if (!thread.nextGoal || thread.goalWaiting) return;
+    thread.goalWaiting = true;
+    try { while (await startNextGoal(threadId, thread)); }
+    finally { thread.goalWaiting = false; }
+  }
   function scheduleNextGoal(threadId, thread) {
-    void startNextGoal(threadId, thread).catch(error => console.error('Could not start the Gemini goal: ' + error.message));
+    void waitForNextGoal(threadId, thread).catch(error => console.error('Could not start the Gemini goal: ' + error.message));
   }
   // The TUI cannot draw or read keys until this reply arrives, so do not wait for the running turn.
   async function saveNextGoal(id, params, thread, existing) {
@@ -651,7 +660,15 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       personality: null };
     if (choice || saved || state.segments.length || state.terminal || state.goalRun || state.goalUsageOffset) own(threadId);
     if (choice || saved) updateThreadState(dir, threadId, { selection: choice });
-    threads.set(threadId, { path: base.thread.path, settings: threadSettings, choice, mcp });
+    const opening = { path: base.thread.path, settings: threadSettings, choice, mcp };
+    const current = threads.get(threadId);
+    if (current?.nextGoal && current.choice?.model === choice?.model) {
+      // Another client can open the thread while a goal waits for a Codex turn. Keep that goal.
+      Object.assign(current, opening);
+    } else {
+      if (current) dropNextGoal(threadId, current);
+      threads.set(threadId, opening);
+    }
     const warning = !choice ? await injectPausedGoalNote(threadId) : null;
     if (closed) {
       shared?.release(threadId);
@@ -663,8 +680,11 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
   }
   const steerEnded = (threadId, active) =>
     running.get(threadId) !== active || active.controller.signal.aborted || active.steer.closed;
+  const sameEffort = (params, active) => effortOf(params) == null ||
+    selectModel(backend.families, active.choice.model, effortOf(params)).effort === active.choice.effort;
   const sameTurnSettings = (params, active) =>
     (selected(params) ?? active.choice.model) === active.choice.model &&
+    sameEffort(params, active) &&
     (params.cwd ?? active.cwd) === active.cwd &&
     (params.approvalPolicy ?? active.approvalPolicy) === active.approvalPolicy &&
     (params.sandboxPolicy?.type ?? active.sandbox?.type) === active.sandbox?.type;
@@ -846,6 +866,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       if (method === 'turn/start' && isGemini(selected(params) ?? thread.choice?.model)) {
         // The TUI can send queued input before it learns that the bridge started a goal turn.
         if (active?.isGoal && sameTurnSettings(params, active)) {
+          assertSharedPolicy({ sandbox: active.sandbox, approvalPolicy: active.approvalPolicy,
+            reviewer: params.approvalsReviewer ?? thread.settings.approvalsReviewer, permissions: params.permissions });
           try { await queueSteer(params, active); }
           catch (error) {
             if (!steerEnded(params.threadId, active)) throw error;
@@ -887,6 +909,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
         const { threadId, model: ignored, effort, collaborationMode, serviceTier, ...other } = params;
         if (Object.keys(other).length) await call(method, { threadId, ...other });
         updateThreadState(dir, threadId, { selection: choice });
+        if (thread.choice?.model !== choice.model) dropNextGoal(threadId, thread);
         thread.choice = choice;
         reply(id, {}); notify('thread/settings/updated', { threadId, threadSettings: settings(thread.settings, choice) });
         return true;

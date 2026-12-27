@@ -2800,12 +2800,14 @@ test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex 
   `;
   await writeFile(fakeAgy, agyScript, { mode: 0o700 });
   const binaryHash = createHash('sha256').update(agyScript).digest('hex');
+  const otherModel = 'gemini/gemini-4-carbon';
   const makeRouter = (codexTurn = { status: 'completed' }) => {
     let codexGoal = null;
     const outputs = [];
     const sent = [];
     const router = geminiRouting({
-      backend: { families: [{ model, ids: { low: 'neon-low' } }], facts: { binary: fakeAgy, binaryHash, supportsGoal: true } },
+      backend: { families: [{ model, ids: { low: 'neon-low' } }, { model: otherModel, ids: { low: 'carbon-low' } }],
+        facts: { binary: fakeAgy, binaryHash, supportsGoal: true } },
       dir,
       ownerId: randomUUID(),
       send: message => { sent.push(message); if (message.method === "turn/started") outputs.shift()?.resolve(); },
@@ -2824,8 +2826,7 @@ test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex 
     const nextOutput = () => { const output = Promise.withResolvers(); outputs.push(output); return output.promise; };
     return { router, nextOutput, sent };
   };
-  const open = async router => {
-    const id = randomUUID();
+  const open = async (router, id = randomUUID()) => {
     const rolloutPath = join(root, id + '.jsonl');
     await writeFile(rolloutPath, JSON.stringify({ type: 'session_meta', payload: { id } }) + '\n');
     await router.opened('thread/start', { model }, { thread: { id, path: rolloutPath }, cwd: root, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request' });
@@ -2855,6 +2856,8 @@ test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex 
   assert.equal(second.sent.find(message => message.id === 4)?.result.goal.status, 'active');
   await new Promise(resolve => setTimeout(resolve, 600));
   assert.ok(!second.sent.some(message => message.method === 'turn/started'));
+  // Another client that opens the thread must not cancel the waiting goal.
+  await open(second.router, id2);
   compaction.status = 'completed';
   await started;
   assert.ok(readState(dir, id2).goalRun);
@@ -2891,7 +2894,7 @@ test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex 
   }
 
   // The same requests cancel a goal that waits for a Codex turn.
-  for (const cancel of ['pause', 'clear', 'interrupt']) {
+  for (const cancel of ['pause', 'clear', 'interrupt', 'switch model']) {
     const codexTurn = { status: 'inProgress' };
     const waiting = makeRouter(codexTurn);
     t.after(() => waiting.router.close());
@@ -2899,7 +2902,8 @@ test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex 
     await waiting.router.handle({ id: 10, method: 'thread/goal/set', params: { threadId, objective: 'Work', status: 'active' } });
     const request = cancel === 'pause' ? { method: 'thread/goal/set', params: { threadId, status: 'paused' } }
       : cancel === 'clear' ? { method: 'thread/goal/clear', params: { threadId } }
-        : { method: 'turn/interrupt', params: { threadId, turnId: 'codex-turn' } };
+        : cancel === 'interrupt' ? { method: 'turn/interrupt', params: { threadId, turnId: 'codex-turn' } }
+          : { method: 'thread/settings/update', params: { threadId, model: otherModel } };
     await waiting.router.handle({ id: 11, ...request });
     codexTurn.status = 'completed';
     await new Promise(resolve => setTimeout(resolve, 800));

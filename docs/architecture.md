@@ -657,8 +657,8 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   methods remain rejected during an active Gemini turn, while read-only
   `thread/queue/list` passes through.
 - The TUI can send queued input as `turn/start` before it learns that the bridge
-  started a goal turn. If the model, cwd, approval policy and sandbox type match
-  the goal turn, the router queues the input as a steer and replies with the goal
+  started a goal turn. If the model, effort, cwd, approval policy and sandbox type
+  match the goal turn, the router queues the input as a steer and replies with the goal
   turn. If the goal turn is ending, the router waits for it and then starts a
   normal turn.
 - Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`; otherwise `600000` ms for
