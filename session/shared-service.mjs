@@ -3,6 +3,7 @@ import { chmod, lstat, realpath, rm, stat } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:http';
+import { hasTrustDecision } from './folder-trust.mjs';
 import { validatePolicy } from './launch-policy.mjs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
@@ -56,6 +57,27 @@ async function removeStaleSocket(path) {
   await rm(path, { force: true });
 }
 
+async function readProjects(nativePath) {
+  const client = new WebSocket('ws+unix://' + nativePath + ':/', { handshakeTimeout: 3000 });
+  const timer = setTimeout(() => client.terminate(), 3000);
+  try {
+    return await new Promise((resolve, reject) => {
+      client.on('error', reject);
+      client.on('close', () => reject(new Error('Codex did not return its project list')));
+      client.on('open', () => client.send(JSON.stringify({ id: 1, method: 'initialize',
+        params: { clientInfo: { name: 'codex-claude-bridge', version: '1' } } })));
+      client.on('message', data => {
+        const { id, result, error } = JSON.parse(data.toString());
+        if (error) reject(new Error(error.message));
+        else if (id === 1) {
+          client.send(JSON.stringify({ method: 'initialized', params: {} }));
+          client.send(JSON.stringify({ id: 2, method: 'config/read', params: { includeLayers: false } }));
+        } else if (id === 2) resolve(result.config.projects);
+      });
+    });
+  } finally { clearTimeout(timer); client.terminate(); }
+}
+
 async function listen(path, nativePath, serviceOptions, allowLaunch) {
   const server = createServer((_request, response) => response.writeHead(404).end());
   const leases = new Set();
@@ -82,9 +104,15 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
           if (previous) { previous.client.terminate(); await previous.lease; }
           if (client.readyState !== WebSocket.OPEN) return;
           const socket = join(dirname(path), id);
-          const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { cwd, settings, sandbox: policy.sandbox, mcp: policy.mcp } }, false);
+          // Codex saves a folder as trusted when a full-access thread starts there. Without a saved decision,
+          // do not supply the folder. The launcher passes -C instead, so the TUI asks first.
+          const projects = cwd && await readProjects(nativePath).catch(error => {
+            console.error('Cannot check folder trust: ' + error.message);
+          });
+          const askTrust = Boolean(cwd) && !hasTrustDecision(projects, cwd);
+          const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { cwd: askTrust ? undefined : cwd, settings, sandbox: policy.sandbox, mcp: policy.mcp } }, false);
           try {
-            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket }));
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket, askTrust }));
             await closed;
           } finally { await stop(); }
         })().catch(refuse);

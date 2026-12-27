@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { setImmediate as yieldImmediate } from 'node:timers/promises';
 import { beginTurn, endTurn } from '../adapters/agy/events.mjs';
-import { needsGeminiRefresh, refreshGemini, selectModel } from '../adapters/agy/models.mjs';
+import { findModel, needsGeminiRefresh, refreshGemini, selectModel } from '../adapters/agy/models.mjs';
 import { acpPrompt } from '../adapters/agy/prompt.mjs';
 import { storeInlineImages } from '../image-data.mjs';
 import { validId } from './ledger.mjs';
@@ -629,6 +629,8 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       helpers.set(base.thread.id, base.model);
       return base;
     }
+    if (isGemini(params.model)) await findModel(backend, params.model);
+    if (closed) return base;
     const threadId = base.thread.id;
     function subscribe() {
       attached.add(threadId);
@@ -710,7 +712,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
       const edit = params.edits?.find(edit => edit.keyPath === 'model');
       if (isGemini(edit?.value)) {
         const effort = params.edits.find(edit => edit.keyPath === 'model_reasoning_effort')?.value;
-        const choice = selectModel(backend.families, edit.value, effort);
+        const choice = await findModel(backend, edit.value, effort);
         const edits = params.edits.filter(edit => !['model','model_reasoning_effort'].includes(edit.keyPath));
         const result = edits.length ? await call(method, { ...params, edits }) :
           { status: 'ok', version: randomUUID(), filePath: defaultFile, overriddenMetadata: null };
@@ -903,7 +905,7 @@ export function geminiRouting({ backend, dir, ownerId, call, send, url, token, s
     if (method === 'thread/settings/update') {
       const model = selected(params) ?? thread.choice?.model;
       if (isGemini(model)) {
-        const choice = selectModel(backend.families, model, effortOf(params) ?? thread.choice?.effort);
+        const choice = await findModel(backend, model, effortOf(params) ?? thread.choice?.effort);
         if (!thread.choice) await guardActiveCodexGoal(params.threadId, call);
         own(params.threadId);
         const { threadId, model: ignored, effort, collaborationMode, serviceTier, ...other } = params;

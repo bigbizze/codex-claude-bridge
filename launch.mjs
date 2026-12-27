@@ -10,6 +10,7 @@ import { createDiagnostics, readWarnings } from './warnings.mjs';
 import { stopProcessGroup } from './session/process-group.mjs';
 import { stockCodex } from './session/stock.mjs';
 import { shimLaunch } from './session/router.mjs';
+import { hasTrustDecision } from './session/folder-trust.mjs';
 import { validatePolicy } from './session/launch-policy.mjs';
 import { discoverGemini, startGemini, withGeminiModels } from './adapters/agy/models.mjs';
 
@@ -211,7 +212,9 @@ async function main() {
         if (gemini.families.some(family => family.model === choice.model)) client[1] = choice.model;
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
-    args = ['--remote', `unix://${socket}`, ...client];
+    // With -C, the TUI asks whether to trust the folder, but refuses /resume for sessions from other folders.
+    const askTrust = overrides.canAskTrust && !hasTrustDecision(await readProjects(config, env), process.cwd());
+    args = ['--remote', `unix://${socket}`, ...(askTrust ? ['-C', process.cwd()] : []), ...client];
   } else if (overrides && process.env.CODEX_PI_DEBUG) {
     console.error('agy acp initialization unavailable. Starting Codex directly.');
   }
@@ -219,6 +222,15 @@ async function main() {
   // If Pi fails during the session, terminate the client instead of leaving it retrying a dead port.
   pi.result.then(() => { if (!closing && codex.process.exitCode === null) codex.process.kill('SIGTERM'); });
   return codex.result;
+}
+
+async function readProjects(config, env) {
+  const client = codexClient(config, { env });
+  try {
+    await client.initialize();
+    return (await client.call('config/read', { includeLayers: false })).config.projects;
+  } catch (error) { console.error('Cannot check folder trust: ' + error.message); }
+  finally { await client.close(); }
 }
 
 // Reads usage only. It makes no model request, so it uses no model quota.

@@ -25,9 +25,9 @@ async function requestLease(socket, request, signal) {
       if (timeout.aborted) throw new Error('Timed out waiting for the bridge launch socket');
       throw error;
     }).finally(() => handshake.abort());
-    const { socket: granted } = JSON.parse(data);
+    const { socket: granted, askTrust } = JSON.parse(data);
     if (typeof granted !== 'string' || !granted) throw new Error('The bridge did not return a launch socket');
-    return { lease, socket: granted };
+    return { lease, socket: granted, askTrust };
   } catch (error) { lease.on('error', () => {}); lease.terminate(); throw error; }
 }
 
@@ -37,8 +37,9 @@ async function main() {
   const service = process.env.CODEX_BRIDGE_SOCKET || join(platform.runtimeDir(), 'codex-bridge', 'app.sock');
   // The service names the lease socket after this ID. A renewed lease gets the same path,
   // so the TUI reconnects by itself after a service restart.
-  // The service starts new threads in cwd. With -C instead, the TUI refuses /resume for sessions from other folders.
-  const request = { lease: randomBytes(8).toString('base64url'), cwd: process.cwd(), ...launch.policy };
+  // The service starts new threads in cwd. With -C, the TUI refuses /resume for sessions from other folders,
+  // so add it only when Codex must ask whether to trust the folder.
+  const request = { lease: randomBytes(8).toString('base64url'), cwd: launch.cwd ?? process.cwd(), ...launch.policy };
   const exited = new AbortController();
   let lease, child, socket;
   // Renew the lease until the service accepts it again or Codex exits.
@@ -64,6 +65,7 @@ async function main() {
     if (!launch.stock) {
       const granted = await requestLease(service, request, exited.signal);
       socket = granted.socket;
+      if (granted.askTrust && launch.canAskTrust) launch.client.unshift('-C', process.cwd());
       keep(granted.lease);
     }
     child = spawn(stock, launch.stock ? args : ['--remote', 'unix://' + socket, ...launch.client], { stdio: 'inherit' });

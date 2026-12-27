@@ -39,11 +39,10 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
     } else return;
   }
   // One parser resolves permissions for both launch paths: order rules, conflicts and repeats are the same.
-  const { policy } = launchPolicy(args, { direct: true });
+  const { policy, canAskTrust } = launchPolicy(args, { direct: true });
   if (policy.sandbox) backend.push('-c', `sandbox_mode=${JSON.stringify(policy.sandbox)}`);
   if (policy.approval) backend.push('-c', `approval_policy=${JSON.stringify(policy.approval)}`);
-  // Do not add -C: a remote TUI with -C refuses /resume for sessions from other folders.
-  // The app-server child runs in the launch folder, so new threads start there.
-  return { backend: ['-c', `model=${JSON.stringify(model.startsWith('gemini/') ? defaultModel : model)}`, ...backend], client: resume && !explicitModel ? client : ['-m', model, ...client], cwd, explicitModel: resume ? explicitModel : undefined,
+  // The app-server child runs in the launch folder, so new threads start there without -C.
+  return { backend: ['-c', `model=${JSON.stringify(model.startsWith('gemini/') ? defaultModel : model)}`, ...backend], client: resume && !explicitModel ? client : ['-m', model, ...client], cwd, canAskTrust, explicitModel: resume ? explicitModel : undefined,
     policy: Object.keys(policy).length ? policy : undefined };
 }
