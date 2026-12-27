@@ -93,6 +93,8 @@ async function openSegment(ctx, backend, lastTurn, ask, signal) {
 const defaultIdleMs = 600000;
 const backgroundIdleMs = 180000;
 const contentUpdates = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update']);
+// agy sends these after session/set_model, before it starts the prompt. It does not answer a cancel sent that early.
+const setupUpdates = new Set(['available_commands_update', 'config_option_update']);
 
 function geminiIdleMs() {
   const raw = process.env.CODEX_GEMINI_IDLE_MS;
@@ -241,7 +243,7 @@ export async function runGeminiTurn(ctx, backend, selection, initial, signal, em
             reply = await call('session/prompt', { sessionId, prompt: currentPrompt }, {
               signal: AbortSignal.any([signal, promptController.signal]),
               update: update => {
-                if (update?.sessionUpdate && update.sessionUpdate !== 'available_commands_update') {
+                if (update?.sessionUpdate && !setupUpdates.has(update.sessionUpdate)) {
                   sawUpdate = true;
                 }
                 if (contentUpdates.has(update?.sessionUpdate)) {

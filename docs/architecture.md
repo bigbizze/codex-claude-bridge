@@ -638,7 +638,9 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   validation), enqueues the steer, and replies `{ turnId }` without emitting
   `userMessage` items yet. `runGeminiTurn` holds steers during the startup window
   (before the first prompt `session/update`, up to `2x CODEX_GEMINI_IDLE_MS` if
-  no update arrives), while any foreground tool calls
+  no update arrives; `available_commands_update` and `config_option_update` do
+  not count, because `agy` sends them before it starts the prompt and does not
+  answer a cancel sent that early), while any foreground tool calls
   are in flight (a backgrounded `run_command` does not block a steer),
   and while a permission modal is open (`Allow once` waits for the approved tool
   to complete; `Deny once` flushes the permission reply before sending
@@ -654,6 +656,11 @@ cannot go to another provider (for example an OpenAI `compaction` item with
   or goal guardrails) always preempts queued steers. Mutating `thread/queue/*`
   methods remain rejected during an active Gemini turn, while read-only
   `thread/queue/list` passes through.
+- The TUI can send queued input as `turn/start` before it learns that the bridge
+  started a goal turn. If the model, cwd, approval policy and sandbox type match
+  the goal turn, the router queues the input as a steer and replies with the goal
+  turn. If the goal turn is ending, the router waits for it and then starts a
+  normal turn.
 - Idle check-in and timeout (`CODEX_GEMINI_IDLE_MS`; otherwise `600000` ms for
   ordinary silent generation and `180000` ms after a backgrounded `run_command`;
   `2x` that threshold if a prompt receives no `session/update` at all) reuse
