@@ -438,6 +438,10 @@ PI_ANTHROPIC_MODULE=/absolute/path/to/pi-ai/dist/api/anthropic-messages.js \
   node --test pi-history.integration.test.mjs
 ```
 
+For Claude requests with thinking enabled, the bridge requests Anthropic's
+`updates` display mode. Codex shows progress as commentary. This mode omits
+reasoning summaries. The bridge keeps the signed blocks for replay.
+
 Assistant text before a tool call is marked as commentary so Codex can show its
 working indicator while the tool input is generated. Final responses are marked
 as final answers.

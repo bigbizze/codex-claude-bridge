@@ -201,6 +201,7 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
   const toolOwners = new Map();
   const resultsByOwner = new Map();
   const answeredCalls = new Set();
+  let pendingProgress;
   const assistant = () => {
     if (messages.at(-1)?.role !== 'assistant') messages.push({ role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, usage: emptyUsage(), stopReason: 'stop', timestamp });
     return messages.at(-1);
@@ -208,6 +209,12 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
   let origin;
   for (let entry of canonical.entries) {
     if (entry.kind === 'origin') { origin = entry; continue; }
+    if (pendingProgress) {
+      const matches = entry.kind === 'message' && entry.role === 'assistant' && entry.content.length === 1 &&
+        entry.content[0].text === pendingProgress && original(canonical, entry)?.phase === 'commentary';
+      pendingProgress = undefined;
+      if (matches) continue;
+    }
     if (entry.kind === 'message' && entry.role === 'assistant') {
       const parts = entry.content.filter(part => part.kind !== 'refusal');
       if (parts.length !== entry.content.length) {
@@ -236,6 +243,7 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
         message.provider = 'anthropic';
         message.model = sourceModel || 'unknown-source-model';
         message.content.push(clone(restored.block));
+        if (restored.progress) pendingProgress = restored.block.thinking.trim();
       } else {
         const summary = entry.summaries.filter(part => part.type === 'summary_text').map(part => part.text).join('\n');
         if (summary) assistant().content.push({ type: 'text', text: `Historical reasoning summary:\n${summary}` });
