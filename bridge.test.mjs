@@ -10,8 +10,8 @@ const modelId = 'anthropic/claude-test';
 const codec = createCodec(randomBytes(32));
 const usage = { input: 12, output: 5, cacheRead: 20, cacheWrite: 3, totalTokens: 40 };
 const assistant = content => ({ role: 'assistant', content, api: model.api, provider: model.provider, model: model.id, stopReason: 'stop', usage, timestamp: Date.now() });
-async function start(t, streamSimple, timeout) {
-  const bridge = createBridge({ registry: { getAvailable: () => [model], streamSimple }, token: 'test-token', codec, requestTimeoutMs: timeout });
+async function start(t, streamSimple, timeout, available = model) {
+  const bridge = createBridge({ registry: { getAvailable: () => [available], streamSimple }, token: 'test-token', codec, requestTimeoutMs: timeout });
   bridge.server.listen(0, '127.0.0.1'); await once(bridge.server, 'listening');
   t.after(() => bridge.close());
   const url = `http://127.0.0.1:${bridge.server.address().port}`;
@@ -315,6 +315,8 @@ test('streams text before completion and counts cached input tokens', async t =>
 });
 
 test('Claude updates appear before tools and replay only as signed blocks', async t => {
+  const hold = Promise.withResolvers();
+  t.after(hold.resolve);
   const signed = [
     { type: 'thinking', thinking: '', thinkingSignature: 'private' },
     { type: 'thinking', thinking: 'Checking file two.\n\n', thinkingSignature: 'update' },
@@ -325,17 +327,103 @@ test('Claude updates appear before tools and replay only as signed blocks', asyn
     assert.equal(payload.thinking.display, 'updates');
     assert.deepEqual(payload.betas, ['existing', 'thinking-display-updates-2026-08-18']);
     const partial = assistant([...signed, call]);
-    for (const contentIndex of [0, 1]) yield { type: 'thinking_end', contentIndex, partial };
+    yield { type: 'thinking_end', contentIndex: 0, partial };
+    yield { type: 'thinking_start', contentIndex: 1, partial };
+    yield { type: 'thinking_delta', contentIndex: 1, delta: signed[1].thinking, partial };
+    yield { type: 'thinking_end', contentIndex: 1, partial };
     yield { type: 'toolcall_start', contentIndex: 2, partial };
+    await hold.promise;
     yield { type: 'done', reason: 'toolUse', message: partial };
   });
-  const stream = events(await (await request({ stream: true, reasoning: { summary: 'none' } })).text());
+  const response = await request({ stream: true }, { signal: AbortSignal.timeout(5000) });
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let text = '';
+  while (!text.includes('function_call')) {
+    const part = await reader.read();
+    assert.equal(part.done, false);
+    text += part.value;
+  }
+  const early = events(text);
+  const update = early.findIndex(event => event.type === 'response.output_item.done' && event.item.phase === 'commentary');
+  assert.ok(update >= 0 && update < early.findIndex(event => event.item?.type === 'function_call'));
+  hold.resolve();
+  for (;;) {
+    const part = await reader.read();
+    if (part.done) break;
+    text += part.value;
+  }
+  const stream = events(text);
+  assert.ok(!stream.some(event => event.type.startsWith('response.reasoning_summary')));
   const output = stream.at(-1).response.output;
   assert.deepEqual(output.map(item => item.type), ['reasoning', 'reasoning', 'message', 'function_call']);
   assert.equal(output[2].phase, 'commentary');
   assert.deepEqual(stream.filter(event => event.type === 'response.output_text.delta').map(event => event.delta), ['Checking file two.']);
   const replay = translate({ input: [...output, { type: 'function_call_output', call_id: call.id, output: 'ok' }] }, model, codec);
   assert.deepEqual(replay.context.messages[0].content, [...signed, call]);
+});
+
+test('overlapping Claude updates replay once in output and completion order', async t => {
+  const signed = { type: 'thinking', thinking: 'Checking.\n', thinkingSignature: 'sig' };
+  const call = { type: 'toolCall', id: 'read1', name: 'read', arguments: {} };
+  const { request } = await start(t, async function* (_model, _context, options) {
+    options.onPayload({ thinking: { type: 'adaptive' } });
+    const partial = assistant([signed, call]);
+    yield { type: 'thinking_start', contentIndex: 0, partial };
+    yield { type: 'toolcall_start', contentIndex: 1, partial };
+    yield { type: 'thinking_end', contentIndex: 0, partial };
+    yield { type: 'toolcall_end', contentIndex: 1, partial };
+    yield { type: 'done', reason: 'toolUse', message: partial };
+  });
+  const stream = events(await (await request({ stream: true })).text());
+  const completed = stream.filter(event => event.type === 'response.output_item.done').map(event => event.item);
+  const output = stream.at(-1).response.output;
+  const result = { type: 'function_call_output', call_id: call.id, output: 'ok' };
+  for (const items of [output, output.map(({ id, ...item }) => item), completed.map(({ id, ...item }) => item)]) {
+    const replay = translate({ input: [...items, result] }, model, codec);
+    assert.deepEqual(replay.context.messages[0].content, [signed, call]);
+  }
+  const [reasoning, tool, update] = output;
+  const genuine = { ...update, id: 'msg_real' };
+  const replay = translate({ input: [reasoning, genuine, tool, update, result] }, model, codec);
+  assert.deepEqual(replay.context.messages[0].content, [signed, { type: 'text', text: 'Checking.' }, call]);
+  const legacy = { ...reasoning, encrypted_content: codec.seal(signed, modelId, true) };
+  const old = translate({ input: [legacy, update, genuine, tool, result] }, model, codec);
+  assert.deepEqual(old.context.messages, replay.context.messages);
+});
+
+test('a length limit keeps signed Claude updates and discards unsigned fragments', async t => {
+  const signed = { type: 'thinking', thinking: 'Checking.', thinkingSignature: 'sig' };
+  const text = { type: 'text', text: 'Starting.' };
+  const fragment = { type: 'thinking', thinking: 'Still chec', thinkingSignature: '' };
+  const { request } = await start(t, async function* (_model, _context, options) {
+    const payload = options.onPayload({ thinking: { type: 'enabled', budget_tokens: 2048 } });
+    assert.deepEqual(payload.thinking, { type: 'enabled', budget_tokens: 2048, display: 'updates' });
+    const partial = assistant([signed, text, fragment]);
+    yield { type: 'thinking_end', contentIndex: 0, partial };
+    yield { type: 'text_end', contentIndex: 1, partial };
+    yield { type: 'thinking_start', contentIndex: 2, partial };
+    yield { type: 'thinking_delta', contentIndex: 2, delta: fragment.thinking, partial };
+    yield { type: 'done', reason: 'length', message: partial };
+  });
+  const stream = events(await (await request({ stream: true })).text());
+  assert.equal(stream.at(-1).type, 'response.incomplete');
+  assert.ok(!JSON.stringify(stream).includes(fragment.thinking));
+  const output = stream.at(-1).response.output;
+  assert.equal(output.at(-1).type, 'reasoning');
+  assert.equal(output.at(-1).encrypted_content, undefined);
+  assert.deepEqual(translate({ input: output }, model, codec).context.messages[0].content, [signed, text]);
+});
+
+test('Claude updates respect a model that explicitly disables Anthropic betas', async t => {
+  const { request } = await start(t, async function* (_model, _context, options) {
+    assert.equal(options.onPayload({ thinking: { type: 'adaptive', display: 'summarized' } }), undefined);
+    yield { type: 'done', reason: 'stop', message: assistant([
+      { type: 'thinking', thinking: 'Summary', thinkingSignature: 'sig' }, { type: 'text', text: 'Done' },
+    ]) };
+  }, undefined, { ...model, headers: { 'Anthropic-Beta': null } });
+  const { output } = await (await request({})).json();
+  assert.deepEqual(output.map(item => item.type), ['reasoning', 'message']);
+  assert.equal(output[0].summary[0].text, 'Summary');
 });
 
 test('custom calls and signed reasoning survive a complete response and replay', async t => {
