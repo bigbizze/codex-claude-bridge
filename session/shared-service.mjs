@@ -4,7 +4,7 @@ import { createConnection } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:http';
 import { validatePolicy } from './launch-policy.mjs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
 
 import { sharedGeminiRuntime } from './control.mjs';
@@ -70,10 +70,11 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
       const closed = once(client, 'close').catch(() => {});
       const refuse = error => client.close(1008, Buffer.from(error.message).subarray(0, 120).toString('utf8'));
       client.once('message', data => {
-        let id, policy, settings;
+        let id, cwd, policy, settings;
         try {
-          ({ lease: id, ...policy } = JSON.parse(data.toString()));
+          ({ lease: id, cwd, ...policy } = JSON.parse(data.toString()));
           if (typeof id !== 'string' || !/^[\w-]{11}$/.test(id) || id === basename(path)) throw new Error('Invalid lease ID');
+          if (cwd !== undefined && (typeof cwd !== 'string' || !isAbsolute(cwd))) throw new Error('Invalid launch folder');
           settings = validatePolicy(policy);
         } catch (error) { refuse(error); return; }
         const previous = byId.get(id);
@@ -81,7 +82,7 @@ async function listen(path, nativePath, serviceOptions, allowLaunch) {
           if (previous) { previous.client.terminate(); await previous.lease; }
           if (client.readyState !== WebSocket.OPEN) return;
           const socket = join(dirname(path), id);
-          const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { settings, sandbox: policy.sandbox, mcp: policy.mcp } }, false);
+          const stop = await listen(socket, nativePath, { ...serviceOptions, launch: { cwd, settings, sandbox: policy.sandbox, mcp: policy.mcp } }, false);
           try {
             if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ socket }));
             await closed;

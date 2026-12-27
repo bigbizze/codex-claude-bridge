@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { installedBinary, verifyInstallation } from './guard.mjs';
@@ -58,6 +58,23 @@ export function needsGeminiRefresh(backend, { stamp = executableStamp } = {}) {
   if (backend?.refreshing) return true;
   if (!backend?.stamp) return false;
   try { return stamp() !== backend.stamp; } catch { return true; }
+}
+// The service can start at boot, before the login keyring that holds the agy sign-in is unlocked.
+// Codex reads its model catalog only once, so list the last known models. The first turn verifies agy again.
+export async function startGemini(cacheFile, { discover = discoverGemini, stamp = executableStamp } = {}) {
+  try {
+    const found = await discover();
+    if (!found.families.length) throw new Error('Antigravity returned no Gemini models');
+    writeFileSync(cacheFile, JSON.stringify({ families: found.families, images: found.images }), { mode: 0o600 });
+    return found;
+  } catch (error) {
+    console.error('Gemini unavailable at startup: ' + error.message);
+    try { stamp(); } catch { return { families: [] }; }
+    let known = { families: [] };
+    try { known = JSON.parse(readFileSync(cacheFile, 'utf8')); }
+    catch (cacheError) { if (cacheError.code !== 'ENOENT') console.error('Cannot read the saved Gemini models: ' + cacheError.message); }
+    return { ...known, stamp: 'unverified' };
+  }
 }
 // Verify an updated agy before a new turn uses it. Concurrent callers share one discovery.
 export async function refreshGemini(backend, { discover = discoverGemini, stamp = executableStamp } = {}) {

@@ -227,6 +227,15 @@ export function routeCodex(socket, options, transport) {
             params = byId;
           }
         }
+        if (options.launch?.cwd && (method === 'thread/start' || method === 'config/read') && (params?.cwd ?? '.') === '.') {
+          params = { ...params, cwd: options.launch.cwd };
+          line = JSON.stringify({ ...message, params });
+        }
+        // Codex's rollout scan omits threads with no user message near the start of the file. The index has them.
+        if (options.launch && method === 'thread/list') {
+          params = { ...params, useStateDbOnly: true };
+          line = JSON.stringify({ ...message, params });
+        }
         if (gemini && await gemini.handle(message)) return;
         if (method === 'initialize' && gemini) line = JSON.stringify({ ...message, params: { ...params,
           capabilities: { ...params.capabilities, experimentalApi: true } } });

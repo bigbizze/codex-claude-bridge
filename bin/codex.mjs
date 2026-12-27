@@ -37,7 +37,8 @@ async function main() {
   const service = process.env.CODEX_BRIDGE_SOCKET || join(platform.runtimeDir(), 'codex-bridge', 'app.sock');
   // The service names the lease socket after this ID. A renewed lease gets the same path,
   // so the TUI reconnects by itself after a service restart.
-  const request = { lease: randomBytes(8).toString('base64url'), ...launch.policy };
+  // The service starts new threads in cwd. With -C instead, the TUI refuses /resume for sessions from other folders.
+  const request = { lease: randomBytes(8).toString('base64url'), cwd: process.cwd(), ...launch.policy };
   const exited = new AbortController();
   let lease, child, socket;
   // Renew the lease until the service accepts it again or Codex exits.

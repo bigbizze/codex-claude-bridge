@@ -17,11 +17,10 @@ export function launchPolicy(args, { direct = false } = {}) {
     flags[name] = value;
   }
   let unsupported;
-  let positional = false, resume = false, resumeSubcommand = false, resumeTarget = false, explicitCwd = false;
+  let positional = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') {
-      if (resumeSubcommand && i + 1 < args.length) resumeTarget = true;
       client.push(...args.slice(i));
       break;
     }
@@ -70,13 +69,8 @@ export function launchPolicy(args, { direct = false } = {}) {
       continue;
     }
     if (!positional && ['resume','fork','agents'].includes(arg)) {
-      resume = true;
-      resumeSubcommand = arg === 'resume';
       seen = new Set();
-    } else if (resumeSubcommand && (arg === '--last' || arg === '--all' || !arg.startsWith('-'))) {
-      resumeTarget = true;
     }
-    if (flag === '-C' || flag === '--cd') explicitCwd = true;
     client.push(arg);
     if (valueFlags.has(flag) && equals < 0 && i + 1 < args.length) client.push(args[++i]);
     else if (!arg.startsWith('-')) positional = true;
@@ -94,8 +88,6 @@ export function launchPolicy(args, { direct = false } = {}) {
   if (bypass) Object.assign(policy, { sandbox: 'danger-full-access', approval: 'never' });
   if (Object.keys(mcp).length) policy.mcp = mcp;
   validatePolicy(policy);
-  const resumePicker = resumeSubcommand && !resumeTarget;
-  if ((!resume || resumePicker) && !explicitCwd) client.unshift('-C', process.cwd());
   return { client, policy };
 }
 

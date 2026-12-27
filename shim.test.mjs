@@ -18,7 +18,7 @@ import { importableConversation } from './session/gemini-turn.mjs';
 import { fromResponses } from './history.mjs';
 import { readState, updateThreadState } from './session/sync.mjs';
 import { acquireWriter } from './session/writer.mjs';
-import { refreshGemini, selectModel } from './adapters/agy/models.mjs';
+import { needsGeminiRefresh, refreshGemini, selectModel, startGemini } from './adapters/agy/models.mjs';
 import { launchPolicy } from './session/launch-policy.mjs';
 import { stopProcessGroup } from './session/process-group.mjs';
 import { shimLaunch } from './session/router.mjs';
@@ -28,13 +28,13 @@ test('launcher preserves backend approval policy and never attaches a noninterac
   const launch = shimLaunch([...args, 'resume', '--last'], true, true, 'anthropic/test');
   assert.deepEqual(launch.backend, ['-c', 'model="openai/test"', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="on-request"']);
   assert.deepEqual(launch.client, ['-m', 'openai/test', 'resume', '--last']);
-  assert.deepEqual(shimLaunch([], true, true, 'anthropic/test').client, ['-m', 'anthropic/test', '-C', process.cwd()]);
-  assert.deepEqual(shimLaunch(['resume'], true, true, 'anthropic/test').client, ['-C', process.cwd(), 'resume']);
+  assert.deepEqual(shimLaunch([], true, true, 'anthropic/test').client, ['-m', 'anthropic/test']);
+  assert.deepEqual(shimLaunch(['resume'], true, true, 'anthropic/test').client, ['resume']);
   assert.deepEqual(shimLaunch(['-C', '/x', 'resume'], true, true, 'anthropic/test').client, ['-C', '/x', 'resume']);
   assert.deepEqual(shimLaunch(['resume', 'abc-123'], true, true, 'anthropic/test').client, ['resume', 'abc-123']);
   assert.deepEqual(shimLaunch(['resume', '--all'], true, true, 'anthropic/test').client, ['resume', '--all']);
-  assert.deepEqual(launchPolicy([]).client, ['-C', process.cwd()]);
-  assert.deepEqual(launchPolicy(['resume']).client, ['-C', process.cwd(), 'resume']);
+  assert.deepEqual(launchPolicy([]).client, []);
+  assert.deepEqual(launchPolicy(['resume']).client, ['resume']);
   assert.deepEqual(launchPolicy(['-C', '/x', 'resume']).client, ['-C', '/x', 'resume']);
   assert.deepEqual(launchPolicy(['resume', '--last']).client, ['resume', '--last']);
   assert.deepEqual(launchPolicy(['resume', 'abc-123']).client, ['resume', 'abc-123']);
@@ -996,6 +996,27 @@ test('refreshGemini shares one concurrent discovery, updates backend in place, a
   );
   assert.equal(backend.stamp, 'v2');
   assert.equal(backend.facts.binaryHash, 'new');
+});
+
+test('a service that starts before agy can sign in lists the saved models and recovers on the first turn', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-start-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.method(console, 'error', () => {});
+  const cacheFile = join(dir, 'gemini-models.json');
+  const stamp = () => 'v1';
+  const model = 'gemini/gemini-4-neon';
+  const found = { stamp: 'v1', facts: { binaryHash: 'verified' }, images: true, families: [{ model, ids: { low: 'neon-low' } }] };
+  const locked = async () => { throw new Error('Authentication required'); };
+  await startGemini(cacheFile, { stamp, discover: async () => found });
+
+  const backend = await startGemini(cacheFile, { stamp, discover: locked });
+  assert.equal(selectModel(backend.families, model, 'low').acpModel, 'neon-low');
+  assert.equal(backend.images, true);
+  assert.equal(needsGeminiRefresh(backend, { stamp }), true);
+  await assert.rejects(refreshGemini(backend, { stamp, discover: locked }), /Authentication required/);
+  await refreshGemini(backend, { stamp, discover: async () => found });
+  assert.equal(backend.facts.binaryHash, 'verified');
+  assert.equal(needsGeminiRefresh(backend, { stamp }), false);
 });
 
 function createRouteHarness({ env, gemini, explicitModel, shared, launch, onWrite }) {

@@ -9,11 +9,9 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
   let explicitModel;
   let cwd;
   let resume = false;
-  let resumeTarget = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--') {
-      if (resume && index + 1 < args.length) resumeTarget = true;
       client.push(...args.slice(index));
       break;
     }
@@ -37,7 +35,6 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
       client.push(arg);
     } else if (arg === '--no-alt-screen' || (resume && !arg.startsWith('-')) ||
       (resume && ['--last', '--all'].includes(arg)) || (!arg.startsWith('-') && /\s/.test(arg))) {
-      if (resume && arg !== '--no-alt-screen') resumeTarget = true;
       client.push(arg);
     } else return;
   }
@@ -45,9 +42,8 @@ export function shimLaunch(args, enabled, interactive, defaultModel) {
   const { policy } = launchPolicy(args, { direct: true });
   if (policy.sandbox) backend.push('-c', `sandbox_mode=${JSON.stringify(policy.sandbox)}`);
   if (policy.approval) backend.push('-c', `approval_policy=${JSON.stringify(policy.approval)}`);
-  // client is used for the --remote TUI launch, which drops the cwd filter unless given -C.
-  // Keep -C off targeted resume invocations so Codex preserves the resumed session's recorded cwd.
-  if (!cwd && (!resume || !resumeTarget)) client.unshift('-C', process.cwd());
+  // Do not add -C: a remote TUI with -C refuses /resume for sessions from other folders.
+  // The app-server child runs in the launch folder, so new threads start there.
   return { backend: ['-c', `model=${JSON.stringify(model.startsWith('gemini/') ? defaultModel : model)}`, ...backend], client: resume && !explicitModel ? client : ['-m', model, ...client], cwd, explicitModel: resume ? explicitModel : undefined,
     policy: Object.keys(policy).length ? policy : undefined };
 }
