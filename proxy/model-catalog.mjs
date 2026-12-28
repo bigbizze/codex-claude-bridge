@@ -64,7 +64,9 @@ export function mergeCatalogs(claude, openai) {
     const slug = entry.slug.startsWith(`${provider}/`) ? entry.slug : `${provider}/${entry.slug}`;
     if (seen.has(slug)) throw new Error(`Duplicate model in bridge catalog: ${slug}`);
     seen.add(slug);
-    return { ...entry, slug, display_name: slug };
+    // Codex replaces /goal with a persistent-mode model picker when any model offers this effort level.
+    const levels = entry.supported_reasoning_levels?.filter(level => level.effort !== 'persistent');
+    return { ...entry, slug, display_name: slug, ...(levels && { supported_reasoning_levels: levels }) };
   });
   return sortCatalog([...qualify(claude.models, 'anthropic'), ...qualify(openai.models, 'openai')]);
 }

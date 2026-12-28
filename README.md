@@ -149,7 +149,8 @@ Use `/model` and choose an OpenAI model such as `openai/gpt-6-astra`, or choose 
 The bridge routes the next request to the selected provider without creating
 a new conversation. OpenAI model names, context limits, instructions, and effort
 choices come from the installed Codex binary's bundled catalog. Upgrade Codex
-and restart the bridge to update that list.
+and restart the bridge to update that list. The bridge removes the `persistent`
+effort, because Codex changes `/goal` for every model when one model offers it.
 
 Picker names are the exact provider-prefixed slugs (`anthropic/claude-opus-5-5`,
 `openai/gpt-6-astra`). The picker starts with the latest available release of each
