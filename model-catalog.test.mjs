@@ -67,7 +67,7 @@ test('latest groups are inferred from available models without inventing missing
   assert.equal(models.length, claude.models.length + openai.models.length);
 });
 
-test('catalog customization retains provider metadata, uses provider priority for older OpenAI models and does not mutate sources', () => {
+test('catalog customization retains provider metadata except persistent effort, uses provider priority for older OpenAI models and does not mutate sources', () => {
   const claude = catalog(['anthropic/claude-opus-5-5']);
   const openai = { models: [
     { slug: 'gpt-5.6-luna', priority: 9 },
