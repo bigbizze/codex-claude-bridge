@@ -122,6 +122,15 @@ export function routeCodex(socket, options, transport) {
   const send = value => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value)); };
   const gemini = ledgerDir && options.gemini && geminiRouting({ shared: options.shared, writerGroup: options.writerGroup, backend: options.gemini, dir: ledgerDir, ownerId, call, send,
     url: options.captureUrl, token: options.env.CODEX_PI_BRIDGE_TOKEN, recover, enqueue });
+  function sendHeld(threadId, failed = false) {
+    const held = heldUpdates.get(threadId) ?? [];
+    heldUpdates.delete(threadId);
+    for (const [method, update] of held) {
+      // Codex keeps new permissions even if the open fails later. A goal update needs state that may not be ready.
+      if (failed && method !== 'thread/settings/updated') continue;
+      send(gemini ? gemini.notification(update) : update);
+    }
+  }
   function enqueue(threadId, task) {
     const previous = pending.get(threadId);
     const next = previous ? previous.then(task, task) : task();
@@ -320,12 +329,7 @@ export function routeCodex(socket, options, transport) {
             if (merged.initialTurnsPage) result.initialTurnsPage = merged.initialTurnsPage;
           }
           send({ id, result });
-          if (holdThreadId) {
-            const held = heldUpdates.get(holdThreadId)?.values() ?? [];
-            heldUpdates.delete(holdThreadId);
-            holdThreadId = undefined;
-            for (const update of held) send(gemini ? gemini.notification(update) : update);
-          }
+          if (holdThreadId) sendHeld(holdThreadId);
           finishAttach?.(true); finishAttach = undefined;
           if (activeGoalWarning) send({ method: 'warning', params: { threadId: thread.id, message: activeGoalWarning } });
           return;
@@ -375,12 +379,7 @@ export function routeCodex(socket, options, transport) {
             }
             if (merged) result.thread = { ...merged.thread, model: result.thread.model };
             send({ id, result });
-            if (holdThreadId) {
-              const held = heldUpdates.get(holdThreadId)?.values() ?? [];
-              heldUpdates.delete(holdThreadId);
-              holdThreadId = undefined;
-              for (const update of held) send(gemini ? gemini.notification(update) : update);
-            }
+            if (holdThreadId) sendHeld(holdThreadId);
             return;
           }
           if (options.shared?.writers.has(params.threadId)) {
@@ -398,7 +397,7 @@ export function routeCodex(socket, options, transport) {
     }
     finally {
       finishAttach?.(false);
-      if (holdThreadId) heldUpdates.delete(holdThreadId);
+      if (holdThreadId) sendHeld(holdThreadId, true);
       if (openedId) options.shared?.release(openedId);
       if (!options.shared) {
         if (validId(params?.threadId)) gemini?.releaseIfDetached(params.threadId);
