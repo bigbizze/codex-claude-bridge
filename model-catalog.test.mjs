@@ -71,7 +71,7 @@ test('catalog customization retains provider metadata, uses provider priority fo
   const claude = catalog(['anthropic/claude-opus-5-5']);
   const openai = { models: [
     { slug: 'gpt-5.6-luna', priority: 9 },
-    { slug: 'gpt-6-astra', priority: 2, context_window: 400000, supported_reasoning_levels: [{ effort: 'max' }], model_messages: { instructions_template: 'Native instructions' } },
+    { slug: 'gpt-6-astra', priority: 2, context_window: 400000, supported_reasoning_levels: [{ effort: 'max' }, { effort: 'persistent' }], model_messages: { instructions_template: 'Native instructions' } },
     { slug: 'gpt-5.6-sol', priority: 5 },
   ] };
   const before = structuredClone({ claude, openai });
@@ -82,14 +82,6 @@ test('catalog customization retains provider metadata, uses provider priority fo
   assert.deepEqual(models[1].model_messages, openai.models[1].model_messages);
   assert.deepEqual({ claude, openai }, before);
   assert.throws(() => mergeCatalogs(claude, catalog(['gpt-6-astra', 'openai/gpt-6-astra'])), /Duplicate/);
-});
-
-test('no OpenAI model offers persistent effort, which would replace /goal with a model picker', () => {
-  const levels = ['low', 'max', 'persistent'].map(effort => ({ effort }));
-  const openai = { models: [{ slug: 'gpt-6-astra', supported_reasoning_levels: levels }, { slug: 'future-model', supported_reasoning_levels: levels }] };
-  const { models } = mergeCatalogs(catalog([]), openai);
-  assert.deepEqual(models.map(entry => entry.supported_reasoning_levels.map(level => level.effort)), [['low', 'max'], ['low', 'max']]);
-  assert.equal(levels.length, 3);
 });
 
 test('picker places one visible release of each family ahead of older releases across providers', () => {

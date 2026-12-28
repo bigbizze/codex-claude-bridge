@@ -58,21 +58,17 @@ function ordered(models, provider) {
   return { top, featured: featured.filter(entry => !top.includes(entry)), unclassified, remaining };
 }
 
-// Codex replaces /goal with a persistent-mode model picker when any model offers this effort level.
-function withoutPersistentMode(entry) {
-  if (!entry.supported_reasoning_levels) return entry;
-  return { ...entry, supported_reasoning_levels: entry.supported_reasoning_levels.filter(level => level.effort !== 'persistent') };
-}
-
 export function mergeCatalogs(claude, openai) {
   const seen = new Set();
   const qualify = (models, provider) => models.map(entry => {
     const slug = entry.slug.startsWith(`${provider}/`) ? entry.slug : `${provider}/${entry.slug}`;
     if (seen.has(slug)) throw new Error(`Duplicate model in bridge catalog: ${slug}`);
     seen.add(slug);
-    return { ...entry, slug, display_name: slug };
+    // Codex replaces /goal with a persistent-mode model picker when any model offers this effort level.
+    const levels = entry.supported_reasoning_levels?.filter(level => level.effort !== 'persistent');
+    return { ...entry, slug, display_name: slug, ...(levels && { supported_reasoning_levels: levels }) };
   });
-  return sortCatalog([...qualify(claude.models, 'anthropic'), ...qualify(openai.models.map(withoutPersistentMode), 'openai')]);
+  return sortCatalog([...qualify(claude.models, 'anthropic'), ...qualify(openai.models, 'openai')]);
 }
 
 export function sortCatalog(models) {
