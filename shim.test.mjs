@@ -741,6 +741,7 @@ test('cold resume holds thread/goal/updated until after reconcile, keeps native 
       if (method === 'thread/resume') {
         const tid = params.threadId;
         send({ id, result: { model: 'anthropic/claude', cwd: process.cwd(), thread: { id: tid, path: process.cwd() + '/rollout-' + tid, turns: [] } } });
+        send({ method: 'thread/settings/updated', params: { threadId: tid, threadSettings: { model: 'anthropic/claude' } } });
         // Immediately emit snapshot right after thread/resume reply (matching real Codex 0.174.0).
         send({ method: 'thread/goal/updated', params: { threadId: tid, turnId: null, goal: goals[tid] } });
       } else if (method === 'thread/goal/get') {
@@ -793,6 +794,9 @@ test('cold resume holds thread/goal/updated until after reconcile, keeps native 
   assert.ok(reply1Idx >= 0 && goalUpdate1Idx > reply1Idx);
   assert.equal(received[goalUpdate1Idx].params.goal.status, 'complete');
   assert.equal(received[goalUpdate1Idx].params.goal.tokensUsed, 350);
+  const settingsUpdate1Idx = received.findIndex(m => m.method === 'thread/settings/updated' && m.params.threadId === id1);
+  assert.ok(settingsUpdate1Idx > reply1Idx);
+  assert.equal(received[settingsUpdate1Idx].params.threadSettings.model, model);
 
   // Resume thread 2 with active Codex goal (even with explicitModel / saved Gemini selection):
   // keeps native model and emits a warning.
@@ -811,6 +815,10 @@ test('cold resume holds thread/goal/updated until after reconcile, keeps native 
   assert.equal(received[forkGoalUpdateIdx].params.goal.status, 'paused');
   const forkGoal = await rpc(4, 'thread/goal/get', { threadId: forkId });
   assert.equal(forkGoal.result.goal.status, 'paused');
+
+  // Updates that arrive after a thread is open are not held.
+  await rpc(5, 'thread/goal/set', { threadId: id2, status: 'paused' });
+  assert.ok(received.some(m => m.method === 'thread/goal/updated' && m.params.threadId === id2 && m.params.goal.status === 'paused'));
 });
 
 test('sharedGeminiRuntime syncDetachTimer handles detach, subscribe cancel, failed stageAttach, early-return stageAttach, and turnId match', async t => {
@@ -2870,6 +2878,32 @@ test('routeCodex allows active Gemini thread resume with matching cwd and reject
   assert.equal(ok.result.model, model);
   assert.equal(resumeForwarded.length, 1);
   assert.equal(resumeForwarded[0].cwd, undefined);
+});
+
+test('a resume that fails after changing permissions still reports the new permissions', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-resume-failed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const id = randomUUID();
+  const model = 'gemini/gemini-4-neon';
+  const settings = { sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' };
+  const h = createRouteHarness({
+    env: { CODEX_PI_STATE_KEY_FILE: join(root, 'reasoning.key') },
+    gemini: { families: [{ model, ids: { low: 'neon-low' } }], facts: {} },
+    explicitModel: model,
+    launch: { sandbox: 'danger-full-access', settings },
+    onWrite(msg, reply) {
+      if (msg.method === 'thread/resume') {
+        reply({ id: msg.id, result: { model: 'anthropic/claude', cwd: root, sandbox: settings.sandboxPolicy, approvalPolicy: 'never', thread: { id, path: join(root, 'rollout.jsonl'), turns: [] } } });
+      } else if (msg.method === 'thread/settings/update') {
+        reply({ id: msg.id, result: {} });
+        reply({ method: 'thread/settings/updated', params: { threadId: id, threadSettings: { model: 'anthropic/claude', ...settings } } });
+      } else reply({ id: msg.id, error: { code: -32000, message: 'goal store is busy' } });
+    },
+  });
+  t.after(() => h.close());
+
+  assert.match((await h.rpc(1, 'thread/resume', { threadId: id })).error.message, /goal store is busy/);
+  assert.equal(h.sent.find(message => message.method === 'thread/settings/updated')?.params.threadSettings.approvalPolicy, 'never');
 });
 
 test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex turn or a normal Gemini turn', async t => {
