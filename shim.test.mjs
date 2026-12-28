@@ -815,6 +815,10 @@ test('cold resume holds thread/goal/updated until after reconcile, keeps native 
   assert.equal(received[forkGoalUpdateIdx].params.goal.status, 'paused');
   const forkGoal = await rpc(4, 'thread/goal/get', { threadId: forkId });
   assert.equal(forkGoal.result.goal.status, 'paused');
+
+  // Updates that arrive after a thread is open are not held.
+  await rpc(5, 'thread/goal/set', { threadId: id2, status: 'paused' });
+  assert.ok(received.some(m => m.method === 'thread/goal/updated' && m.params.threadId === id2 && m.params.goal.status === 'paused'));
 });
 
 test('sharedGeminiRuntime syncDetachTimer handles detach, subscribe cancel, failed stageAttach, early-return stageAttach, and turnId match', async t => {
@@ -2899,8 +2903,7 @@ test('a resume that fails after changing permissions still reports the new permi
   t.after(() => h.close());
 
   assert.match((await h.rpc(1, 'thread/resume', { threadId: id })).error.message, /goal store is busy/);
-  await until(() => h.sent.some(message => message.method === 'thread/settings/updated'));
-  assert.equal(h.sent.find(message => message.method === 'thread/settings/updated').params.threadSettings.approvalPolicy, 'never');
+  assert.equal(h.sent.find(message => message.method === 'thread/settings/updated')?.params.threadSettings.approvalPolicy, 'never');
 });
 
 test('Gemini /goal waits for a stopping Gemini turn, and replies during a Codex turn or a normal Gemini turn', async t => {
