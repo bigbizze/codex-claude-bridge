@@ -201,7 +201,9 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
   const toolOwners = new Map();
   const resultsByOwner = new Map();
   const answeredCalls = new Set();
-  let pendingProgress;
+  // Concurrent provider blocks can separate reasoning from its commentary in
+  // output order. For ID-less history, match only within this run of blocks.
+  const pendingProgress = [];
   const assistant = () => {
     if (messages.at(-1)?.role !== 'assistant') messages.push({ role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, usage: emptyUsage(), stopReason: 'stop', timestamp });
     return messages.at(-1);
@@ -209,21 +211,27 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
   let origin;
   for (let entry of canonical.entries) {
     if (entry.kind === 'origin') { origin = entry; continue; }
-    if (pendingProgress) {
-      const matches = entry.kind === 'message' && entry.role === 'assistant' && entry.content.length === 1 &&
-        entry.content[0].text === pendingProgress && original(canonical, entry)?.phase === 'commentary';
-      pendingProgress = undefined;
-      if (matches) continue;
-    }
+    if (entry.kind === 'tool_definitions') continue;
     if (entry.kind === 'message' && entry.role === 'assistant') {
+      if (pendingProgress.length && canonical.source.format === 'responses' && Array.isArray(entry.origin)) {
+        const source = original(canonical, entry);
+        if (source?.phase === 'commentary' && entry.content.length === 1 && entry.content[0].kind === 'text') {
+          const index = pendingProgress.findIndex(({ id, text }) =>
+            (!source.id || !id || source.id === id) && entry.content[0].text === text);
+          if (index >= 0) {
+            pendingProgress.splice(index, 1);
+            continue;
+          }
+        }
+        if (!source?.id) pendingProgress.length = 0;
+      }
       const parts = entry.content.filter(part => part.kind !== 'refusal');
       if (parts.length !== entry.content.length) {
         if (!parts.length) continue;
         entry = { ...entry, content: parts };
       } else if (entry.refusal && entry.refusal.provider !== 'anthropic') continue;
       entry = { ...entry, content: attributedContent(entry, origin) };
-    }
-    if (entry.kind === 'tool_definitions') continue;
+    } else if (entry.kind !== 'reasoning' && entry.kind !== 'tool_call') pendingProgress.length = 0;
     if (entry.kind === 'goal_objective') {
       messages.push({ role: 'user', content: [{ type: 'text', text: 'Goal objective update:' }, ...piContent(entry.content)], timestamp });
       continue;
@@ -243,7 +251,11 @@ export function toAnthropic(canonical, model, { codec, toolName = name => name, 
         message.provider = 'anthropic';
         message.model = sourceModel || 'unknown-source-model';
         message.content.push(clone(restored.block));
-        if (restored.progress) pendingProgress = restored.block.thinking.trim();
+        if (restored.progress) {
+          // The first version sealed a boolean instead of the commentary ID.
+          const id = typeof restored.progress === 'string' ? restored.progress : undefined;
+          pendingProgress.push({ id, text: restored.block.thinking.trim() });
+        }
       } else {
         const summary = entry.summaries.filter(part => part.type === 'summary_text').map(part => part.text).join('\n');
         if (summary) assistant().content.push({ type: 'text', text: `Historical reasoning summary:\n${summary}` });

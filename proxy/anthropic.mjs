@@ -161,8 +161,10 @@ async function serveClaude({ request, history, response: res, controller, resetI
     if (process.env.CODEX_PI_DEBUG) console.error(`[pi-codex] effort=${options.reasoning || 'none'} requested=${request.reasoning?.effort || 'absent'}`);
     let updates = false;
     let showReasoning = request.reasoning?.summary !== 'none';
+    const betasDisabled = Object.entries(model.headers ?? {}).some(([name, value]) =>
+      name.toLowerCase() === 'anthropic-beta' && value === null);
     const onPayload = payload => {
-      updates = ['adaptive', 'enabled'].includes(payload.thinking?.type);
+      updates = !betasDisabled && ['adaptive', 'enabled'].includes(payload.thinking?.type);
       showReasoning = !updates && request.reasoning?.summary !== 'none';
       if (!updates) return;
       return { ...payload, thinking: { ...payload.thinking, display: 'updates' },
@@ -189,10 +191,10 @@ async function serveClaude({ request, history, response: res, controller, resetI
     // no timeout, so the hold sends nothing.
     const blocks = new Map();
     let nextOutput = 0;
-    const start = (index, block) => {
+    const start = (index, block, id) => {
       if (blocks.has(index)) return blocks.get(index);
       const prefix = block.type === 'thinking' ? 'rs' : block.type === 'text' ? 'msg' : custom.has(block.name) ? 'ctc' : 'fc';
-      const state = { id: `${prefix}_${randomUUID()}`, output_index: nextOutput++, block, ended: false, customInput: '' };
+      const state = { id: id ?? `${prefix}_${randomUUID()}`, output_index: nextOutput++, block, ended: false, customInput: '' };
       blocks.set(index, state);
       emit('response.output_item.added', { output_index: state.output_index, item: outputItem(block, state.id, custom, toolMap, codec, request.model, false, showReasoning) });
       if (block.type === 'text') emit('response.content_part.added', { item_id: state.id, output_index: state.output_index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
@@ -212,8 +214,11 @@ async function serveClaude({ request, history, response: res, controller, resetI
       const state = start(index, block);
       if (state.ended) return;
       state.ended = true;
-      const progress = updates && block.type === 'thinking' && !block.redacted && !incompleteThinking && block.thinking?.trim();
-      const item = outputItem(block, state.id, custom, toolMap, codec, request.model, true, showReasoning, phase, incompleteThinking, progress ? true : undefined);
+      // Pi turns unsigned thinking into ordinary assistant text on replay.
+      if (updates && block.type === 'thinking' && !block.thinkingSignature?.trim()) incompleteThinking = true;
+      const progress = updates && block.type === 'thinking' && !block.redacted && !incompleteThinking ? block.thinking.trim() : '';
+      const progressId = progress ? `msg_${randomUUID()}` : undefined;
+      const item = outputItem(block, state.id, custom, toolMap, codec, request.model, true, showReasoning, phase, incompleteThinking, progressId);
       const fields = { item_id: state.id, output_index: state.output_index };
       if (block.type === 'text') {
         emit('response.output_text.done', { ...fields, content_index: 0, text: block.text });
@@ -233,7 +238,7 @@ async function serveClaude({ request, history, response: res, controller, resetI
       if (progress) {
         const key = Symbol();
         const text = { type: 'text', text: progress };
-        const update = start(key, text);
+        const update = start(key, text, progressId);
         emit('response.output_text.delta', { item_id: update.id, output_index: update.output_index, content_index: 0, delta: progress });
         finish(key, text);
         blocks.delete(key);
